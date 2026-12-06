@@ -12,6 +12,7 @@ export default defineConfig({
       "@harsi/workflows": resolve(import.meta.dirname, "packages/workflows/src/index.ts"),
       "@harsi/memory": resolve(import.meta.dirname, "packages/memory/src/index.ts"),
       "@harsi/rsi": resolve(import.meta.dirname, "packages/rsi/src/index.ts"),
+      "@harsi/cli": resolve(import.meta.dirname, "packages/cli/src/index.ts"),
     },
   },
   test: {

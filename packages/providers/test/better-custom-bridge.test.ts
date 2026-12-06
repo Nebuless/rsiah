@@ -1,0 +1,255 @@
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createModels, DEFAULT_HARNESS_MANIFEST } from "@harsi/core";
+import {
+  createHarsiModels,
+  discoverCustomProviderModels,
+  type FetchLike,
+  FileModelsStore,
+  getBetterCustomPaths,
+  resolveModelAlias,
+  syncCustomProvidersIntoModels,
+  syncModelsDevMetadata,
+  toCustomProviderId,
+  upsertCustomProvider,
+} from "@harsi/providers";
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(
+    tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
+  );
+});
+
+describe("better-custom-bridge, FileModelsStore, and alias resolution", () => {
+  it("keeps secrets strictly separate from harness config, supports all 4 protocols + compat, syncs models.dev & /models, and hot-reloads MutableModels", async () => {
+    const piHome = await mkdtemp(path.join(os.tmpdir(), "harsi-bcb-"));
+    tempDirs.push(piHome);
+
+    // Register 4 custom providers covering all 4 protocols with compat flags.
+    await upsertCustomProvider(piHome, {
+      slug: "ollama-local",
+      name: "Ollama Local",
+      protocol: "openai-completions",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      authMode: "none",
+      compat: {
+        supportsStore: false,
+        supportsDeveloperRole: false,
+        maxTokensField: "max_tokens",
+      },
+      models: [{ id: "qwen3-8b", name: "Qwen3 8B", reasoning: true }],
+    });
+
+    await upsertCustomProvider(
+      piHome,
+      {
+        slug: "proxy-responses",
+        name: "OpenAI Responses Proxy",
+        protocol: "openai-responses",
+        baseUrl: "https://proxy.example.test/v1",
+        authMode: "bearer",
+        compat: {
+          sessionAffinityFormat: "openai",
+        },
+        models: [{ id: "gpt-proxy-1", name: "GPT Proxy 1" }],
+      },
+      { apiKey: "sk-secret-responses-1234" },
+    );
+
+    await upsertCustomProvider(
+      piHome,
+      {
+        slug: "claude-proxy",
+        name: "Anthropic Messages Proxy",
+        protocol: "anthropic-messages",
+        baseUrl: "https://anthropic-proxy.example.test/v1",
+        authMode: "x-api-key",
+        compat: {
+          forceAdaptiveThinking: true,
+        },
+        models: [{ id: "claude-custom-sonnet", reasoning: true }],
+      },
+      { apiKey: "sk-ant-secret-claude-5678" },
+    );
+
+    await upsertCustomProvider(
+      piHome,
+      {
+        slug: "gemini-proxy",
+        name: "Google Gemini Proxy",
+        protocol: "google-generative-ai",
+        baseUrl: "https://gemini-proxy.example.test/v1beta",
+        authMode: "api_key",
+        compat: {
+          supportsStrictMode: true,
+        },
+        models: [{ id: "gemini-custom-flash" }],
+      },
+      { headers: { "x-goog-api-key": "gem-secret-9999" } },
+    );
+
+    const paths = getBetterCustomPaths(piHome);
+    const configRaw = await readFile(paths.configPath, "utf8");
+    const authRaw = await readFile(paths.authPath, "utf8");
+    const authStat = await stat(paths.authPath);
+    expect(authStat.mode & 0o777).toBe(0o600);
+
+    // Non-secret config in harness must NEVER contain API keys.
+    expect(configRaw).not.toContain("sk-secret-responses-1234");
+    expect(configRaw).not.toContain("sk-ant-secret-claude-5678");
+    expect(configRaw).not.toContain("gem-secret-9999");
+    expect(authRaw).toContain("sk-secret-responses-1234");
+    expect(authRaw).toContain("sk-ant-secret-claude-5678");
+    expect(authRaw).toContain("gem-secret-9999");
+
+    // Mock fetch for /models discovery and models.dev sync.
+    const mockFetch: FetchLike = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/models")) {
+        return new Response(
+          JSON.stringify({
+            data: [{ id: "qwen3-14b" }, { id: "llama3.3-70b" }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("models.dev")) {
+        return new Response(
+          JSON.stringify({
+            ollama: {
+              models: {
+                "qwen3-14b": {
+                  name: "Qwen3 14B (models.dev)",
+                  reasoning: true,
+                  limit: { context: 65536, output: 16384 },
+                  cost: { input: 0, output: 0 },
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const discovered = await discoverCustomProviderModels(
+      piHome,
+      "ollama-local",
+      { fetchImpl: mockFetch },
+    );
+    expect(discovered.map((m) => m.id)).toEqual(["qwen3-14b", "llama3.3-70b"]);
+
+    const syncedMeta = await syncModelsDevMetadata(piHome, {
+      fetchImpl: mockFetch,
+    });
+    expect(syncedMeta.providers["custom.ollama-local"]).toBeDefined();
+
+    // Hot-reload into MutableModels and check all 4 custom.* providers & compat flags.
+    const models = createModels();
+    await syncCustomProvidersIntoModels(models, piHome);
+
+    expect(models.getProvider(toCustomProviderId("ollama-local"))).toBeDefined();
+    expect(
+      models.getProvider(toCustomProviderId("proxy-responses")),
+    ).toBeDefined();
+    expect(models.getProvider(toCustomProviderId("claude-proxy"))).toBeDefined();
+    expect(models.getProvider(toCustomProviderId("gemini-proxy"))).toBeDefined();
+
+    const qwen8b = models.getModel("custom.ollama-local", "qwen3-8b");
+    expect(qwen8b?.api).toBe("openai-completions");
+    if (qwen8b?.api === "openai-completions") {
+      expect(qwen8b.compat?.supportsStore).toBe(false);
+    }
+    const qwen14b = models.getModel("custom.ollama-local", "qwen3-14b");
+    expect(qwen14b?.id).toBe("qwen3-14b");
+
+    const claudeModel = models.getModel(
+      "custom.claude-proxy",
+      "claude-custom-sonnet",
+    );
+    expect(claudeModel?.api).toBe("anthropic-messages");
+    if (claudeModel?.api === "anthropic-messages") {
+      expect(claudeModel.compat?.forceAdaptiveThinking).toBe(true);
+    }
+
+    const geminiModel = models.getModel(
+      "custom.gemini-proxy",
+      "gemini-custom-flash",
+    );
+    expect(geminiModel?.api).toBe("google-generative-ai");
+    if (geminiModel?.api === "google-generative-ai") {
+      expect(geminiModel.compat?.supportsStrictMode).toBe(true);
+    }
+
+    // Verify FileModelsStore roundtrip + createHarsiModels builtin registration.
+    const modelsStore = new FileModelsStore(piHome);
+    await modelsStore.write("custom.ollama-local", {
+      models: qwen8b ? [qwen8b] : [],
+      checkedAt: 123456,
+    });
+    const readBack = await modelsStore.read("custom.ollama-local");
+    expect(readBack?.checkedAt).toBe(123456);
+    expect(readBack?.models).toHaveLength(1);
+
+    const fullRegistry = await createHarsiModels({ piHome });
+    expect(fullRegistry.models.getProvider("anthropic")).toBeDefined();
+    expect(fullRegistry.models.getProvider("openai-codex")).toBeDefined();
+    expect(
+      fullRegistry.models.getProvider("custom.ollama-local"),
+    ).toBeDefined();
+  });
+
+  it("resolves model aliases in strict precedence: perCall -> roleFrontmatter -> conversation -> defaultModel", () => {
+    const manifest = {
+      ...DEFAULT_HARNESS_MANIFEST,
+      defaultModel: "oracle",
+      aliases: {
+        fast: "anthropic/claude-haiku-4-5",
+        coder: "openai-codex/gpt-5.3-codex",
+        reviewer: "anthropic/claude-sonnet-4-5",
+        oracle: "openai/o3",
+        optimizer: "anthropic/claude-opus-4-6",
+        "local-small": "custom.ollama-local/qwen3-8b",
+      },
+    };
+
+    const resolved1 = resolveModelAlias({
+      perCallModel: "fast",
+      roleFrontmatterModel: "coder",
+      conversationModel: "reviewer",
+      manifest,
+    });
+    expect(resolved1).toEqual({
+      requested: "fast",
+      resolvedTarget: "anthropic/claude-haiku-4-5",
+      providerId: "anthropic",
+      modelId: "claude-haiku-4-5",
+      source: "perCall",
+    });
+
+    const resolved2 = resolveModelAlias({
+      roleFrontmatterModel: "coder",
+      conversationModel: "reviewer",
+      manifest,
+    });
+    expect(resolved2.source).toBe("roleFrontmatter");
+    expect(resolved2.providerId).toBe("openai-codex");
+
+    const resolved3 = resolveModelAlias({
+      conversationModel: "custom.ollama-local/qwen3-8b",
+      manifest,
+    });
+    expect(resolved3.source).toBe("conversation");
+    expect(resolved3.providerId).toBe("custom.ollama-local");
+    expect(resolved3.modelId).toBe("qwen3-8b");
+
+    const resolved4 = resolveModelAlias({ manifest });
+    expect(resolved4.source).toBe("defaultModel");
+    expect(resolved4.resolvedTarget).toBe("openai/o3");
+  });
+});

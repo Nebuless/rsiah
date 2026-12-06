@@ -27,6 +27,7 @@ export {
   createFauxCore,
   createModels,
   createProvider,
+  defaultProviderAuthContext,
   envApiKeyAuth,
   fauxAssistantMessage,
   fauxProvider,
@@ -73,6 +74,7 @@ export {
   type ClassifierOptions,
   type ClassifierResult,
   type ConstrainedSamplingConfig,
+  type AnthropicMessagesCompat,
   type Context as AiContext,
   type CreateModelsOptions,
   type CreateProviderOptions,
@@ -90,6 +92,7 @@ export {
   type FauxResponseFactory,
   type FauxResponseStep,
   type FetchFunction,
+  type GoogleCompat,
   type ImageApi,
   type ImageContent,
   type ImageModel,
@@ -112,6 +115,7 @@ export {
   type ModelsRefreshResult,
   type ModelsStore,
   type ModelsStoreEntry,
+  type ModelsStoreOperationOptions,
   type ModelThinkingLevel,
   type ModelType,
   type ModelTypeMap,
@@ -121,6 +125,8 @@ export {
   type OAuthAuth,
   type OAuthCredential,
   type OAuthCredentials,
+  type OpenAICompletionsCompat,
+  type OpenAIResponsesCompat,
   type Provider,
   type ProviderAuth,
   type ProviderEnv,
@@ -153,6 +159,20 @@ export {
 } from "@earendil-works/pi-ai";
 
 export type { ClientIdentity } from "@earendil-works/pi-ai/utils/identity";
+
+export { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+export { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.lazy";
+export { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
+export { googleGenerativeAIApi } from "@earendil-works/pi-ai/api/google-generative-ai.lazy";
+
+export { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
+export { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+export { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
+export { githubCopilotProvider } from "@earendil-works/pi-ai/providers/github-copilot";
+export { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
+export { googleProvider } from "@earendil-works/pi-ai/providers/google";
+export { googleVertexProvider } from "@earendil-works/pi-ai/providers/google-vertex";
+export { amazonBedrockProvider } from "@earendil-works/pi-ai/providers/amazon-bedrock";
 
 /**
  * Paired `MutableModels` registry and `FauxProviderHandle` for deterministic

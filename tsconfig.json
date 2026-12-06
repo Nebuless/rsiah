@@ -8,6 +8,7 @@
     { "path": "packages/roles" },
     { "path": "packages/workflows" },
     { "path": "packages/memory" },
-    { "path": "packages/rsi" }
+    { "path": "packages/rsi" },
+    { "path": "packages/cli" }
   ]
 }

@@ -12,6 +12,10 @@
     }
   },
   "dependencies": {
-    "@harsi/core": "0.1.0"
+    "@harsi/core": "0.1.0",
+    "proper-lockfile": "^4.1.2"
+  },
+  "devDependencies": {
+    "@types/proper-lockfile": "^4.1.4"
   }
 }

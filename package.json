@@ -9,10 +9,14 @@
   "workspaces": [
     "packages/*"
   ],
+  "bin": {
+    "harsi": "./packages/cli/dist/main.js"
+  },
   "scripts": {
     "build": "tsc -b tsconfig.json",
     "typecheck": "tsc -b tsconfig.json && tsc -p packages/core/tsconfig.test.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "doctor": "node ./packages/cli/dist/main.js doctor"
   },
   "devDependencies": {
     "@types/node": "26.6.11",
