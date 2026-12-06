@@ -90,6 +90,11 @@ export interface CustomProviderSyncFile {
   readonly providers: Readonly<Record<string, CustomProviderSyncEntry>>;
 }
 
+export interface ModelsDevSyncResult extends CustomProviderSyncFile {
+  readonly offline: boolean;
+  readonly warning?: string;
+}
+
 export type CustomProvidersAuthFile = Record<string, CustomProviderSecret>;
 
 export interface BetterCustomPaths {
@@ -550,6 +555,8 @@ function indexModelsDevCatalog(
 /**
  * Sync model limits, cost, and capability metadata from `models.dev` JSON
  * into `custom-provider-sync.json` (non-secret store).
+ * Degrades gracefully when offline or when `models.dev` returns an HTTP/parse error,
+ * returning the existing sync state with `offline: true` and a `warning`.
  */
 export async function syncModelsDevMetadata(
   piHome: string,
@@ -558,21 +565,32 @@ export async function syncModelsDevMetadata(
     readonly url?: string;
     readonly signal?: AbortSignal;
   } = {},
-): Promise<CustomProviderSyncFile> {
+): Promise<ModelsDevSyncResult> {
   const fetchFn = options.fetchImpl ?? fetch;
   const url = options.url ?? "https://models.dev/api.json";
 
-  const response = await fetchFn(url, {
-    method: "GET",
-    ...(options.signal ? { signal: options.signal } : {}),
-  });
-  if (!response.ok) {
-    throw new Error(
-      `models.dev sync failed (${response.status} ${response.statusText})`,
-    );
+  let rawCatalog: unknown;
+  try {
+    const response = await fetchFn(url, {
+      method: "GET",
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    if (!response.ok) {
+      throw new Error(
+        `models.dev sync failed (${response.status} ${response.statusText})`,
+      );
+    }
+    rawCatalog = (await response.json()) as unknown;
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    const existingSync = await readCustomProviderSyncFile(piHome);
+    return {
+      ...existingSync,
+      offline: true,
+      warning: `models.dev sync unavailable (${detail}); using existing sync state`,
+    };
   }
 
-  const rawCatalog = (await response.json()) as unknown;
   const catalogIndex = indexModelsDevCatalog(rawCatalog);
 
   const config = await readCustomProvidersConfig(piHome);
@@ -645,16 +663,19 @@ export async function syncModelsDevMetadata(
         };
       }
 
-      const result: CustomProviderSyncFile = {
+      const syncedFile: CustomProviderSyncFile = {
         version: 1,
         providers: nextProviders,
       };
       await writeFileAtomic(
         syncPath,
-        `${JSON.stringify(result, null, 2)}\n`,
+        `${JSON.stringify(syncedFile, null, 2)}\n`,
         0o644,
       );
-      return result;
+      return {
+        ...syncedFile,
+        offline: false,
+      };
     },
     { initialContent: '{\n  "version": 1,\n  "providers": {}\n}\n', mode: 0o644 },
   );

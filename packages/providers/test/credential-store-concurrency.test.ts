@@ -33,7 +33,7 @@ describe("FileCredentialStore concurrency & single-flight OAuth refresh", () => 
     tempDirs.push(piHome);
 
     const store = new FileCredentialStore(piHome);
-    await store.modify("openai-codex", () => ({
+    await store.modify("openai-codex", async () => ({
       type: "oauth",
       access: "stale-access-token",
       refresh: "refresh-token-v0",
@@ -48,7 +48,7 @@ describe("FileCredentialStore concurrency & single-flight OAuth refresh", () => 
       const store = new FileCredentialStore(piHome);
 
       // Race an API key write for this worker's unique provider.
-      await store.modify("worker-" + workerId, () => ({
+      await store.modify("worker-" + workerId, async () => ({
         type: "api_key",
         key: "key-from-worker-" + workerId,
       }));
@@ -63,7 +63,13 @@ describe("FileCredentialStore concurrency & single-flight OAuth refresh", () => 
           expires: Date.now() + 3_600_000,
         };
       });
-      process.stdout.write(JSON.stringify({ workerId, expires: result.credential.expires }));
+      process.stdout.write(
+        JSON.stringify({
+          workerId,
+          refreshed: result.refreshed,
+          expires: result.credential.expires,
+        }),
+      );
     `;
 
     const results = await Promise.all(
@@ -80,6 +86,19 @@ describe("FileCredentialStore concurrency & single-flight OAuth refresh", () => 
     );
 
     expect(results).toHaveLength(8);
+    const workerOutputs = results.map(
+      (res) =>
+        JSON.parse(res.stdout) as {
+          workerId: number;
+          refreshed: boolean;
+          expires: number;
+        },
+    );
+    const refreshedWorkers = workerOutputs.filter((w) => w.refreshed === true);
+    expect(refreshedWorkers).toHaveLength(1);
+    for (const worker of workerOutputs) {
+      expect(worker.expires).toBeGreaterThan(Date.now() + 300_000);
+    }
 
     const authPath = store.filePath;
     const fileStat = await stat(authPath);
@@ -107,7 +126,7 @@ describe("FileCredentialStore concurrency & single-flight OAuth refresh", () => 
     tempDirs.push(piHome);
 
     const store = new FileCredentialStore(piHome);
-    await store.modify("anthropic", () => ({
+    await store.modify("anthropic", async () => ({
       type: "oauth",
       access: "expiring-soon",
       refresh: "refresh-1",

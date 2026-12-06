@@ -147,6 +147,8 @@ describe("better-custom-bridge, FileModelsStore, and alias resolution", () => {
     const syncedMeta = await syncModelsDevMetadata(piHome, {
       fetchImpl: mockFetch,
     });
+    expect(syncedMeta.offline).toBe(false);
+    expect(syncedMeta.warning).toBeUndefined();
     expect(syncedMeta.providers["custom.ollama-local"]).toBeDefined();
 
     // Hot-reload into MutableModels and check all 4 custom.* providers & compat flags.
@@ -162,9 +164,11 @@ describe("better-custom-bridge, FileModelsStore, and alias resolution", () => {
 
     const qwen8b = models.getModel("custom.ollama-local", "qwen3-8b");
     expect(qwen8b?.api).toBe("openai-completions");
-    if (qwen8b?.api === "openai-completions") {
-      expect(qwen8b.compat?.supportsStore).toBe(false);
-    }
+    const qwenCompat =
+      qwen8b?.compat && "supportsStore" in qwen8b.compat
+        ? qwen8b.compat
+        : undefined;
+    expect(qwenCompat?.supportsStore).toBe(false);
     const qwen14b = models.getModel("custom.ollama-local", "qwen3-14b");
     expect(qwen14b?.id).toBe("qwen3-14b");
 
@@ -173,18 +177,22 @@ describe("better-custom-bridge, FileModelsStore, and alias resolution", () => {
       "claude-custom-sonnet",
     );
     expect(claudeModel?.api).toBe("anthropic-messages");
-    if (claudeModel?.api === "anthropic-messages") {
-      expect(claudeModel.compat?.forceAdaptiveThinking).toBe(true);
-    }
+    const claudeCompat =
+      claudeModel?.compat && "forceAdaptiveThinking" in claudeModel.compat
+        ? claudeModel.compat
+        : undefined;
+    expect(claudeCompat?.forceAdaptiveThinking).toBe(true);
 
     const geminiModel = models.getModel(
       "custom.gemini-proxy",
       "gemini-custom-flash",
     );
     expect(geminiModel?.api).toBe("google-generative-ai");
-    if (geminiModel?.api === "google-generative-ai") {
-      expect(geminiModel.compat?.supportsStrictMode).toBe(true);
-    }
+    const geminiCompat =
+      geminiModel?.compat && "supportsStrictMode" in geminiModel.compat
+        ? geminiModel.compat
+        : undefined;
+    expect(geminiCompat?.supportsStrictMode).toBe(true);
 
     // Verify FileModelsStore roundtrip + createHarsiModels builtin registration.
     const modelsStore = new FileModelsStore(piHome);
@@ -251,5 +259,68 @@ describe("better-custom-bridge, FileModelsStore, and alias resolution", () => {
     const resolved4 = resolveModelAlias({ manifest });
     expect(resolved4.source).toBe("defaultModel");
     expect(resolved4.resolvedTarget).toBe("openai/o3");
+  });
+
+  it("degrades gracefully in syncModelsDevMetadata when fetch fails offline or returns HTTP error", async () => {
+    const piHome = await mkdtemp(path.join(os.tmpdir(), "harsi-bcb-offline-"));
+    tempDirs.push(piHome);
+
+    await upsertCustomProvider(piHome, {
+      slug: "ollama-offline",
+      name: "Ollama Offline",
+      protocol: "openai-completions",
+      baseUrl: "http://127.0.0.1:11434/v1",
+      authMode: "none",
+      models: [{ id: "qwen3-8b", name: "Qwen3 8B" }],
+    });
+
+    // Seed existing sync metadata via an initial online sync.
+    const onlineFetch: FetchLike = async () =>
+      new Response(
+        JSON.stringify({
+          ollama: {
+            models: {
+              "qwen3-8b": {
+                name: "Qwen3 8B Cached",
+                limit: { context: 32768, output: 8192 },
+              },
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    const initial = await syncModelsDevMetadata(piHome, {
+      fetchImpl: onlineFetch,
+    });
+    expect(initial.offline).toBe(false);
+    expect(initial.providers["custom.ollama-offline"]?.modelsDevMatchedCount).toBe(1);
+
+    // Network failure rejects fetchImpl -> returns cached sync state with offline=true and warning.
+    const networkFailFetch: FetchLike = async () => {
+      throw new Error("ENOTFOUND models.dev");
+    };
+    const offlineNetworkResult = await syncModelsDevMetadata(piHome, {
+      fetchImpl: networkFailFetch,
+    });
+    expect(offlineNetworkResult.offline).toBe(true);
+    expect(offlineNetworkResult.warning).toContain("ENOTFOUND models.dev");
+    expect(
+      offlineNetworkResult.providers["custom.ollama-offline"],
+    ).toEqual(initial.providers["custom.ollama-offline"]);
+
+    // HTTP 503 failure -> returns cached sync state with offline=true and warning.
+    const httpErrorFetch: FetchLike = async () =>
+      new Response("Service Unavailable", {
+        status: 503,
+        statusText: "Service Unavailable",
+      });
+    const offlineHttpResult = await syncModelsDevMetadata(piHome, {
+      fetchImpl: httpErrorFetch,
+    });
+    expect(offlineHttpResult.offline).toBe(true);
+    expect(offlineHttpResult.warning).toContain("503");
+    expect(
+      offlineHttpResult.providers["custom.ollama-offline"],
+    ).toEqual(initial.providers["custom.ollama-offline"]);
   });
 });

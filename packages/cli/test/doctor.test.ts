@@ -138,4 +138,47 @@ describe("harsi doctor [--fix]", () => {
       "warn",
     );
   });
+
+  it("fails credentials_split with exit code 1 when auth.json has 0600 permissions but corrupted JSON", async () => {
+    const piHome = await mkdtemp(path.join(os.tmpdir(), "harsi-doc-bad-auth-"));
+    tempDirs.push(piHome);
+
+    const repaired = await runDoctor({ piHome, fix: true, noSandbox: true });
+    expect(repaired.exitCode).toBe(0);
+    expect(
+      repaired.checks.find((c) => c.id === "credentials_split")?.status,
+    ).toBe("pass");
+
+    const authJsonPath = path.join(piHome, "credentials", "auth.json");
+    await writeFile(authJsonPath, "{corrupted-json", "utf8");
+    await chmod(authJsonPath, 0o600);
+
+    const corruptedReport = await runDoctor({ piHome, noSandbox: true });
+    expect(corruptedReport.exitCode).toBe(1);
+    expect(corruptedReport.ok).toBe(false);
+    const credsCheck = corruptedReport.checks.find(
+      (c) => c.id === "credentials_split",
+    );
+    expect(credsCheck?.status).toBe("fail");
+    expect(credsCheck?.message).toContain("auth.json");
+
+    // Restore valid auth.json and verify non-object JSON in custom-providers-auth.json also fails.
+    await writeFile(authJsonPath, "{}\n", "utf8");
+    await chmod(authJsonPath, 0o600);
+    const customAuthPath = path.join(
+      piHome,
+      "credentials",
+      "custom-providers-auth.json",
+    );
+    await writeFile(customAuthPath, "[]", "utf8");
+    await chmod(customAuthPath, 0o600);
+
+    const customArrayReport = await runDoctor({ piHome, noSandbox: true });
+    expect(customArrayReport.exitCode).toBe(1);
+    const customCredsCheck = customArrayReport.checks.find(
+      (c) => c.id === "credentials_split",
+    );
+    expect(customCredsCheck?.status).toBe("fail");
+    expect(customCredsCheck?.message).toContain("custom-providers-auth.json");
+  }, 30_000);
 });

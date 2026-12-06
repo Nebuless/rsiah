@@ -318,6 +318,11 @@ async function checkCredentialsAndSplit(
   let fixed = false;
   const issues: string[] = [];
 
+  const credentialTargets = [
+    ["auth.json", authPath],
+    ["custom-providers-auth.json", customAuthPath],
+  ] as const;
+
   if (process.platform !== "win32") {
     if (existsSync(credentialsDir)) {
       const dirStat = await stat(credentialsDir);
@@ -336,10 +341,7 @@ async function checkCredentialsAndSplit(
       issues.push("credentials/ directory missing");
     }
 
-    for (const [label, targetFile] of [
-      ["auth.json", authPath],
-      ["custom-providers-auth.json", customAuthPath],
-    ] as const) {
+    for (const [label, targetFile] of credentialTargets) {
       if (existsSync(targetFile)) {
         const fileStat = await stat(targetFile);
         const fileMode = fileStat.mode & 0o777;
@@ -354,6 +356,26 @@ async function checkCredentialsAndSplit(
           }
         }
       }
+    }
+  }
+
+  for (const [label, targetFile] of credentialTargets) {
+    if (!existsSync(targetFile)) {
+      continue;
+    }
+    try {
+      const raw = await readFile(targetFile, "utf8");
+      const parsed: unknown = JSON.parse(raw);
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Array.isArray(parsed)
+      ) {
+        issues.push(`${label} must contain a JSON object`);
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      issues.push(`${label} contains invalid JSON: ${msg}`);
     }
   }
 
