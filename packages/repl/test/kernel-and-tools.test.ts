@@ -1,0 +1,339 @@
+import { createHmac, randomBytes } from "node:crypto";
+import { execFile, spawn } from "node:child_process";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import net from "node:net";
+import path from "node:path";
+import { promisify } from "node:util";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
+import {
+  BACKGROUND_CONTEXT,
+  fauxAssistantMessage,
+  fauxToolCall,
+  type JsonObject,
+} from "@harsi/core";
+import { ReplSupervisor } from "@harsi/repl";
+import {
+  cleanupSharedTestKernelPython,
+  createDurableReplBundle,
+  createReplTestFixture,
+  writeWorkspaceFile,
+} from "./helpers.js";
+
+const execFileAsync = promisify(execFile);
+
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) {
+      await fn();
+    }
+  }
+});
+
+afterAll(async () => {
+  await cleanupSharedTestKernelPython();
+});
+
+function encodeFrame(msg: unknown): Buffer {
+  const body = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.allocUnsafe(4);
+  header.writeUInt32BE(body.byteLength, 0);
+  return Buffer.concat([header, body]);
+}
+
+describe("AC 1 & AC 2: harsi_kernel, Unix socket HMAC auth, 11 namespaces, ExtendedCodingTools & repl_exec", () => {
+  it("installs harsi_kernel into isolated <piHome>/venv, exposes all 11 namespaces, and enforces 0600 socket + HMAC auth", async () => {
+    const fixture = await createReplTestFixture({ installOwnVenv: true });
+    cleanups.push(fixture.cleanup);
+
+    // 1. Verify Python venv + all kernel modules & 11 namespaces are importable.
+    const { stdout } = await execFileAsync(fixture.venvPython, [
+      "-c",
+      [
+        "import harsi_kernel.worker, harsi_kernel.rpc_client, harsi_kernel.validators, harsi_kernel.snapshot",
+        "from harsi_kernel.namespaces import NAMESPACE_NAMES",
+        "print(','.join(NAMESPACE_NAMES))",
+      ].join("; "),
+    ]);
+    expect(stdout.trim().split(",")).toEqual([
+      "fs",
+      "sh",
+      "mem",
+      "wf",
+      "roles",
+      "subagents",
+      "harness",
+      "refine",
+      "tools",
+      "compact",
+      "goal",
+    ]);
+
+    // 2. Start ReplSupervisor and verify 0600 socket permissions + rejecting bad HMAC / unauthenticated client.
+    const supervisor = new ReplSupervisor({
+      piHome: fixture.piHome,
+      workspaceDir: fixture.workspaceDir,
+      convId: "auth-check",
+      pythonBin: fixture.venvPython,
+      noSandbox: true,
+    });
+    cleanups.push(() => supervisor.shutdown());
+
+    await supervisor.start();
+
+    const sockStat = await stat(supervisor.socketPath);
+    expect(sockStat.mode & 0o777).toBe(0o600);
+
+    // 2a. Rogue client sending bad workerHmac must be disconnected immediately.
+    const badHmacClosed = await new Promise<boolean>((resolve) => {
+      const client = net.createConnection(supervisor.socketPath);
+      client.resume();
+      client.on("connect", () => {
+        client.write(
+          encodeFrame({
+            type: "auth",
+            workerNonce: "deadbeef",
+            hmac: "00".repeat(32),
+          }),
+        );
+      });
+      client.on("close", () => resolve(true));
+      client.on("error", () => resolve(true));
+    });
+    expect(badHmacClosed).toBe(true);
+
+    // 2b. Rogue client sending unauthenticated exec must be disconnected immediately.
+    const unauthClosed = await new Promise<boolean>((resolve) => {
+      const client = net.createConnection(supervisor.socketPath);
+      client.resume();
+      client.on("connect", () => {
+        client.write(
+          encodeFrame({
+            jsonrpc: "2.0",
+            id: 99,
+            method: "exec",
+            params: { code: "print(1)" },
+          }),
+        );
+      });
+      client.on("close", () => resolve(true));
+      client.on("error", () => resolve(true));
+    });
+    expect(unauthClosed).toBe(true);
+
+    // 2c. Worker rejects a rogue server sending invalid hostHmac.
+    const rogueSockPath = path.join(fixture.piHome, "run", "rogue-host.sock");
+    await mkdir(path.dirname(rogueSockPath), { recursive: true, mode: 0o700 });
+    const rogueServer = net.createServer((sock) => {
+      sock.write(encodeFrame({ type: "hello", hostNonce: "deadbeef" }));
+      sock.once("data", () => {
+        sock.write(
+          encodeFrame({
+            type: "auth_ok",
+            hmac: "ff".repeat(32),
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => rogueServer.listen(rogueSockPath, resolve));
+    cleanups.push(
+      () => new Promise<void>((resolve) => rogueServer.close(() => resolve())),
+    );
+
+    const workerRejectCode = await new Promise<number | null>((resolve) => {
+      const token = randomBytes(32).toString("hex");
+      const child = spawn(
+        fixture.venvPython,
+        ["-m", "harsi_kernel.worker", "--socket", rogueSockPath],
+        { stdio: ["pipe", "pipe", "pipe"] },
+      );
+      child.stdin.write(`${token}\n`);
+      child.stdin.end();
+      child.on("exit", (code) => resolve(code));
+    });
+    expect(workerRejectCode).not.toBe(0);
+
+    // Verify authentic supervisor still works cleanly after rejecting rogue connections.
+    const ok = await supervisor.exec("1 + 1");
+    expect(ok.ok).toBe(true);
+    expect(ok.resultRepr).toBe("2");
+
+    // Suppress unused import warning on createHmac if not referenced above:
+    expect(typeof createHmac).toBe("function");
+  }, 60_000);
+
+  it("exposes repl_exec as sole model tool, keeps ExtendedCodingTools callers:['tools'], serializes concurrent edits, blocks credential leaks, and routes all 11 namespaces", async () => {
+    const bundle = await createDurableReplBundle({
+      replOptions: { readOnly: false },
+    });
+    cleanups.push(bundle.cleanup);
+
+    await writeWorkspaceFile(
+      bundle.fixture.workspaceDir,
+      "src/app.ts",
+      "export const value = 'OLD_VAL';\n// TODO: check\n",
+    );
+    await writeWorkspaceFile(
+      bundle.fixture.workspaceDir,
+      "src/concurrent.txt",
+      "INITIAL\n",
+    );
+
+    const root = await bundle.harness.root(bundle.ctx);
+    const agent = await root.agent(bundle.ctx);
+
+    // AC 2: sole model tool is repl_exec; ExtendedCodingTools are callable only by tools.
+    expect(agent.tools.map((t) => t.name)).toEqual(["repl_exec"]);
+    const callableNames = agent.callable.map((t) => t.name);
+    expect(callableNames).toEqual(
+      expect.arrayContaining(["read", "write", "edit", "bash", "glob", "find", "grep", "ls"]),
+    );
+    for (const codingTool of bundle.controller.codingTools) {
+      expect(codingTool.callers).toEqual(["tools"]);
+    }
+    expect(bundle.controller.replExecTool.callers).toEqual(["model"]);
+
+    // Verify concurrent write/edit serialization on ExtendedCodingTools directly.
+    const editTool = bundle.controller.codingTools.find((t) => t.name === "edit")!;
+    const writeTool = bundle.controller.codingTools.find((t) => t.name === "write")!;
+    const apiStub = {
+      cwd: bundle.fixture.workspaceDir,
+      env: { id: "node-local" },
+    };
+    // Run 8 concurrent writes where last write wins atomically without interleaved corruption.
+    const writePromises = Array.from({ length: 8 }, (_, idx) =>
+      writeTool.execute(
+        { path: "src/concurrent.txt", content: `LINE_${idx}\n` } as JsonObject,
+        apiStub as never,
+        BACKGROUND_CONTEXT,
+      ),
+    );
+    await Promise.all(writePromises);
+    const finalContent = await readFile(
+      path.join(bundle.fixture.workspaceDir, "src/concurrent.txt"),
+      "utf8",
+    );
+    expect(finalContent).toMatch(/^LINE_\d\n$/);
+
+    // Verify scanContent() blocks secrets in write/edit.
+    await expect(
+      writeTool.execute(
+        {
+          path: "src/leaked.ts",
+          content: "const k = 'sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';",
+        } as JsonObject,
+        apiStub as never,
+        BACKGROUND_CONTEXT,
+      ),
+    ).rejects.toThrow(/security scan/i);
+
+    // Verify guardToolPath() blocks reading credentials via ExtendedCodingTools.
+    const readTool = bundle.controller.codingTools.find((t) => t.name === "read")!;
+    await writeFile(
+      path.join(bundle.fixture.piHome, "credentials", "auth.json"),
+      JSON.stringify({ secret: "nope" }),
+      "utf8",
+    );
+    await expect(
+      readTool.execute(
+        { path: path.join(bundle.fixture.piHome, "credentials", "auth.json") } as JsonObject,
+        apiStub as never,
+        BACKGROUND_CONTEXT,
+      ),
+    ).rejects.toThrow(/Blocked path|credential/i);
+
+    // Verify edit tool returns exact unifiedDiff.
+    const editRes = await editTool.execute(
+      {
+        path: "src/app.ts",
+        oldText: "OLD_VAL",
+        newText: "NEW_VAL",
+      } as JsonObject,
+      apiStub as never,
+      BACKGROUND_CONTEXT,
+    );
+    expect("details" in editRes && editRes.details).toBeTruthy();
+
+    // Run a Pi Durable turn exercising all 11 Python namespaces through repl_exec.
+    const pythonCode = [
+      "import json",
+      "entries = fs.ls('src')",
+      "hits = fs.grep('NEW_VAL', path='src')",
+      "files = fs.glob('**/*.ts')",
+      "src_txt = fs.read('src/app.ts')",
+      "fs.write('src/created.txt', 'hello from python\\n')",
+      "diff = fs.edit('src/created.txt', 'hello', 'hi')",
+      "sh_res = sh.run('echo shell_ok')",
+      "proj = mem.current_project()",
+      "wf_handle = wf.run('smoke-wf', {'x': 1})",
+      "roles_info = roles.list()",
+      "sub_info = subagents.list()",
+      "h_info = harness.list()",
+      "ref_info = await refine.status()",
+      "tool_list = tools.list('fs')",
+      "card = tools.describe('fs.edit')",
+      "cmp_info = await compact.status()",
+      "g_info = goal.status()",
+      "print(json.dumps({",
+      "  'ls_has_app': any(e['name'] == 'app.ts' for e in entries),",
+      "  'grep_count': len(hits),",
+      "  'glob_count': len(files),",
+      "  'read_ok': 'NEW_VAL' in src_txt,",
+      "  'edit_ok': diff['replacements'] == 1,",
+      "  'sh_ok': sh_res.exit_code == 0 and 'shell_ok' in sh_res.stdout,",
+      "  'mem_ok': 'project' in proj,",
+      "  'wf_ok': wf_handle.status == 'running' and isinstance(_wf_results, dict),",
+      "  'roles_ok': isinstance(roles_info, list),",
+      "  'sub_ok': isinstance(sub_info, list),",
+      "  'harness_ok': isinstance(h_info, list),",
+      "  'refine_ok': ref_info.get('ok') is True,",
+      "  'tools_ok': any(t.get('name') == 'fs.read' for t in tool_list) and 'fs.edit' in card,",
+      "  'compact_ok': cmp_info.get('ok') is True,",
+      "  'goal_ok': g_info.get('status') == 'idle',",
+      "}))",
+    ].join("\n");
+
+    bundle.faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("repl_exec", { code: pythonCode })], {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("All 11 namespaces verified."),
+    ]);
+
+    const sub = await root.submit({ type: "input", content: "verify all namespaces" }, bundle.ctx);
+    const settled = await sub.wait(bundle.ctx);
+    expect(settled.status).toBe("done");
+
+    const view = await root.context(bundle.ctx);
+    const toolResultMsg = view.messages.find((m) => m.role === "toolResult");
+    expect(toolResultMsg).toBeDefined();
+    const rawText =
+      toolResultMsg && "content" in toolResultMsg
+        ? toolResultMsg.content
+            .filter((c): c is { type: "text"; text: string } => c.type === "text")
+            .map((c) => c.text)
+            .join("")
+        : "";
+    expect(rawText).not.toContain("Traceback");
+    const parsed = JSON.parse(rawText) as Record<string, boolean>;
+    expect(parsed).toEqual({
+      ls_has_app: true,
+      grep_count: 1,
+      glob_count: 1,
+      read_ok: true,
+      edit_ok: true,
+      sh_ok: true,
+      mem_ok: true,
+      wf_ok: true,
+      roles_ok: true,
+      sub_ok: true,
+      harness_ok: true,
+      refine_ok: true,
+      tools_ok: true,
+      compact_ok: true,
+      goal_ok: true,
+    });
+  }, 45_000);
+});

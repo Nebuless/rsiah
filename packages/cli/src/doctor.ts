@@ -23,6 +23,7 @@ import {
   readCustomProvidersConfig,
   readCustomProviderSyncFile,
 } from "@harsi/providers";
+import { ensureKernelVenv } from "@harsi/repl";
 
 const execFileAsync = promisify(execFile);
 
@@ -140,27 +141,39 @@ async function checkPythonAndVenv(
   }
 
   const venvDir = path.join(piHome, "venv");
-  const venvPython =
-    process.platform === "win32"
-      ? path.join(venvDir, "Scripts", "python.exe")
-      : path.join(venvDir, "bin", "python");
+  const preCheck = await ensureKernelVenv({
+    piHome,
+    pythonBin,
+    fix: false,
+  });
 
   let fixed = false;
-  if (!existsSync(venvPython)) {
+  if (!preCheck.ok) {
     if (!fix) {
       return {
         id: "python_venv",
         title: "Python >= 3.12 + venv",
         status: "fail",
         fixed: false,
-        message: `${pyVersionStr} detected, but virtualenv missing at ${venvDir} (run with --fix)`,
+        message: `${pyVersionStr} detected, but ${preCheck.summary} (run with --fix)`,
       };
     }
     try {
-      await execFileAsync(pythonBin, ["-m", "venv", venvDir], {
-        timeout: 30_000,
+      const installResult = await ensureKernelVenv({
+        piHome,
+        pythonBin,
+        fix: true,
       });
-      fixed = true;
+      if (!installResult.ok) {
+        return {
+          id: "python_venv",
+          title: "Python >= 3.12 + venv",
+          status: "fail",
+          fixed: false,
+          message: installResult.summary,
+        };
+      }
+      fixed = installResult.fixed;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       return {
@@ -168,7 +181,7 @@ async function checkPythonAndVenv(
         title: "Python >= 3.12 + venv",
         status: "fail",
         fixed: false,
-        message: `Failed to create virtualenv at ${venvDir}: ${msg}`,
+        message: `Failed to set up virtualenv / harsi_kernel at ${venvDir}: ${msg}`,
       };
     }
   }
@@ -179,8 +192,8 @@ async function checkPythonAndVenv(
     status: "pass",
     fixed,
     message: fixed
-      ? `${pyVersionStr}; created virtualenv at ${venvDir}`
-      : `${pyVersionStr}; virtualenv ready at ${venvDir}`,
+      ? `${pyVersionStr}; installed harsi_kernel in virtualenv at ${venvDir}`
+      : `${pyVersionStr}; virtualenv + harsi_kernel ready at ${venvDir}`,
   };
 }
 

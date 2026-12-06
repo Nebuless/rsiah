@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "harsi-kernel"
+version = "0.1.0"
+description = "Sandboxed IPython REPL worker and typed namespace SDK for harsi"
+requires-python = ">=3.12"
+dependencies = [
+  "ipython>=8.29",
+  "cloudpickle>=3.1",
+  "pydantic>=2.10",
+  "zstandard>=0.23; python_version < '3.14'",
+]
+
+[tool.setuptools]
+package-dir = { "harsi_kernel" = "." }
+packages = ["harsi_kernel", "harsi_kernel.namespaces"]
