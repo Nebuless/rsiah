@@ -1,0 +1,14 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/core" },
+    { "path": "packages/providers" },
+    { "path": "packages/guardrails" },
+    { "path": "packages/repl" },
+    { "path": "packages/roles" },
+    { "path": "packages/workflows" },
+    { "path": "packages/memory" },
+    { "path": "packages/rsi" },
+    { "path": "packages/cli" }
+  ]
+}

@@ -1,0 +1,46 @@
+/**
+ * Adapter boundary for `@earendil-works/pi-schema` (`1.8.0`).
+ */
+
+export {
+  arr,
+  bigint,
+  bool,
+  bytes,
+  CoercingValidator,
+  compile,
+  equal,
+  int,
+  lit,
+  map,
+  nul,
+  nullable,
+  num,
+  obj,
+  oneOf,
+  opt,
+  Optional,
+  recursive,
+  str,
+  tuple,
+  union,
+  unknown,
+  unsafe,
+  Validator,
+  type Annotations,
+  type BigintBounds,
+  type Check,
+  type CompileOptions,
+  type FormatCheck,
+  type JsonSchema,
+  type LengthBounds,
+  type NumberBounds,
+  type ParseResult,
+  type Properties,
+  type Schema,
+  type Static,
+  type StaticObject,
+  type ValidationError,
+} from "@earendil-works/pi-schema";
+
+export * as schemaFormats from "@earendil-works/pi-schema/formats";

@@ -1,0 +1,33 @@
+{
+  "project": "harsi",
+  "projectId": "prj_7ed5d7eb7710",
+  "url": "https://ezxboard.apps.tech4x.org",
+  "defaultChannel": "general",
+  "orchestration": {
+    "schemaVersion": 3,
+    "dispatcherMode": "thin-worktree",
+    "surface": "t3-code",
+    "webhookName": "t3-code",
+    "events": [
+      "ticket.created",
+      "ticket.updated",
+      "ticket.released",
+      "message.posted"
+    ],
+    "bindToCurrentThread": true,
+    "signatureHeader": "x-ezxboard-signature",
+    "signaturePrefix": "sha256=",
+    "concurrency": {
+      "maxInProgress": null
+    },
+    "leases": {
+      "defaultTtlSeconds": 1800,
+      "maxAttempts": 5
+    },
+    "gitPolicy": {
+      "branchPrefix": "ezxb/",
+      "requirePrForInReview": true,
+      "allowDirectMainPush": false
+    }
+  }
+}

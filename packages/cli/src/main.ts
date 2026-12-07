@@ -1,0 +1,656 @@
+#!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { BACKGROUND_CONTEXT, type HostConversationUpdate } from "@harsi/core";
+import { HarsiTuiApp } from "./app.js";
+import { formatDoctorReport, runDoctor } from "./doctor.js";
+import {
+  bootLiveHarsiHost,
+  type LiveHarsiHostOptions,
+  type LiveHarsiHostRuntime,
+} from "./live-runtime.js";
+import { formatReplayReport, runReplay } from "./replay.js";
+import { ProcessTerminal, type Terminal } from "./tui-adapter.js";
+
+export interface CliRunResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export interface InteractiveCliOptions {
+  readonly model?: string;
+  readonly role?: string;
+  readonly piHome?: string;
+  readonly workspaceDir?: string;
+  readonly noSandbox: boolean;
+  readonly prompt?: string;
+  readonly print: boolean;
+  readonly sessionDbPath?: string;
+  readonly engramUrl?: string;
+}
+
+export interface CliRunHooks {
+  readonly terminal?: Terminal;
+  readonly bootRuntime?: (
+    options: LiveHarsiHostOptions,
+  ) => Promise<Pick<
+    LiveHarsiHostRuntime,
+    "piHome" | "workspaceDir" | "sessionDbPath" | "conversationId" | "hostClient" | "dispose"
+  > & { readonly harness?: LiveHarsiHostRuntime["harness"] }>;
+}
+
+export const CLI_USAGE_LINES = [
+  "Usage:",
+  "  harsi [--model <id>] [--role <name>] [--pi-home <dir>] [--workspace <dir>] [--no-sandbox] [--prompt <text>] [--print] [--session-db <path>] [--engram-url <url>]",
+  "  harsi doctor [--fix] [--json] [--pi-home <path>] [--no-sandbox] [--engram-url <url>]",
+  "  harsi replay <convId> --from <entryId> [--model <alias>] [--role <role>] [--dry-run] [--pi-home <dir>] [--workspace <dir>] [--session-db <path>] [--prompt <text>] [--json]",
+] as const;
+
+function formatUsage(): string {
+  return CLI_USAGE_LINES.join("\n");
+}
+
+function readNextFlagValue(
+  args: readonly string[],
+  index: number,
+  flag: string,
+): { readonly ok: true; readonly value: string } | { readonly ok: false; readonly stderr: string } {
+  const next = args[index + 1];
+  if (!next) {
+    return {
+      ok: false,
+      stderr: `Missing value for ${flag}\n`,
+    };
+  }
+  return { ok: true, value: next };
+}
+
+export type ParsedInteractiveCliArgs =
+  | {
+      readonly ok: true;
+      readonly help: boolean;
+      readonly options: InteractiveCliOptions;
+    }
+  | {
+      readonly ok: false;
+      readonly stderr: string;
+    };
+
+/**
+ * Parse top-level interactive / headless `--prompt --print` flags for `harsi`.
+ */
+export function parseInteractiveCliArgs(
+  args: readonly string[],
+): ParsedInteractiveCliArgs {
+  let model: string | undefined;
+  let role: string | undefined;
+  let piHome: string | undefined;
+  let workspaceDir: string | undefined;
+  let noSandbox = false;
+  let prompt: string | undefined;
+  let print = false;
+  let sessionDbPath: string | undefined;
+  let engramUrl: string | undefined;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const rawArg = args[i];
+    if (rawArg === undefined) {
+      continue;
+    }
+    const eqIndex = rawArg.startsWith("--") ? rawArg.indexOf("=") : -1;
+    const arg = eqIndex > 0 ? rawArg.slice(0, eqIndex) : rawArg;
+    const inlineValue = eqIndex > 0 ? rawArg.slice(eqIndex + 1) : undefined;
+    const takeValue = (
+      flag: string,
+    ):
+      | { readonly ok: true; readonly value: string; readonly consumedNext: boolean }
+      | { readonly ok: false; readonly stderr: string } => {
+      if (inlineValue !== undefined) {
+        if (inlineValue.length === 0) {
+          return { ok: false, stderr: `Missing value for ${flag}\n` };
+        }
+        return { ok: true, value: inlineValue, consumedNext: false };
+      }
+      const next = readNextFlagValue(args, i, flag);
+      if (!next.ok) {
+        return next;
+      }
+      return { ok: true, value: next.value, consumedNext: true };
+    };
+
+    if (arg === "--help" || arg === "-h") {
+      return {
+        ok: true,
+        help: true,
+        options: { noSandbox, print },
+      };
+    }
+    if (arg === "--no-sandbox" && inlineValue === undefined) {
+      noSandbox = true;
+    } else if (arg === "--print" && inlineValue === undefined) {
+      print = true;
+    } else if (arg === "--model") {
+      const val = takeValue("--model");
+      if (!val.ok) {
+        return { ok: false, stderr: val.stderr };
+      }
+      model = val.value;
+      if (val.consumedNext) i += 1;
+    } else if (arg === "--role") {
+      const val = takeValue("--role");
+      if (!val.ok) {
+        return { ok: false, stderr: val.stderr };
+      }
+      role = val.value;
+      if (val.consumedNext) i += 1;
+    } else if (arg === "--pi-home") {
+      const val = takeValue("--pi-home");
+      if (!val.ok) {
+        return { ok: false, stderr: val.stderr };
+      }
+      piHome = val.value;
+      if (val.consumedNext) i += 1;
+    } else if (arg === "--workspace") {
+      const val = takeValue("--workspace");
+      if (!val.ok) {
+        return { ok: false, stderr: val.stderr };
+      }
+      workspaceDir = val.value;
+      if (val.consumedNext) i += 1;
+    } else if (arg === "--prompt") {
+      const val = takeValue("--prompt");
+      if (!val.ok) {
+        return { ok: false, stderr: val.stderr };
+      }
+      prompt = val.value;
+      if (val.consumedNext) i += 1;
+    } else if (arg === "--session-db") {
+      const val = takeValue("--session-db");
+      if (!val.ok) {
+        return { ok: false, stderr: val.stderr };
+      }
+      sessionDbPath = val.value;
+      if (val.consumedNext) i += 1;
+    } else if (arg === "--engram-url") {
+      const val = takeValue("--engram-url");
+      if (!val.ok) {
+        return { ok: false, stderr: val.stderr };
+      }
+      engramUrl = val.value;
+      if (val.consumedNext) i += 1;
+    } else {
+      return {
+        ok: false,
+        stderr: `Unknown option: '${rawArg}'\n${formatUsage()}\n`,
+      };
+    }
+  }
+
+  if (print && (!prompt || prompt.trim().length === 0)) {
+    return {
+      ok: false,
+      stderr: "--print requires --prompt <text>\n",
+    };
+  }
+
+  return {
+    ok: true,
+    help: false,
+    options: {
+      ...(model !== undefined ? { model } : {}),
+      ...(role !== undefined ? { role } : {}),
+      ...(piHome !== undefined ? { piHome } : {}),
+      ...(workspaceDir !== undefined ? { workspaceDir } : {}),
+      noSandbox,
+      ...(prompt !== undefined ? { prompt } : {}),
+      print,
+      ...(sessionDbPath !== undefined ? { sessionDbPath } : {}),
+      ...(engramUrl !== undefined ? { engramUrl } : {}),
+    },
+  };
+}
+
+function toBootOptions(options: InteractiveCliOptions): LiveHarsiHostOptions {
+  return {
+    ...(options.model !== undefined ? { model: options.model } : {}),
+    ...(options.role !== undefined ? { role: options.role } : {}),
+    ...(options.piHome !== undefined ? { piHome: options.piHome } : {}),
+    ...(options.workspaceDir !== undefined
+      ? { workspaceDir: options.workspaceDir }
+      : {}),
+    noSandbox: options.noSandbox,
+    ...(options.sessionDbPath !== undefined
+      ? { sessionDbPath: options.sessionDbPath }
+      : {}),
+    ...(options.engramUrl !== undefined ? { engramUrl: options.engramUrl } : {}),
+  };
+}
+
+function extractLatestAssistantReply(
+  update: HostConversationUpdate,
+  baselineCount: number,
+): { readonly text: string; readonly errorMessage?: string } {
+  const recentEntries = update.entries.slice(baselineCount);
+  const candidates = recentEntries.length > 0 ? recentEntries : update.entries;
+
+  let text = "";
+  let errorMessage: string | undefined = update.turnError;
+
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const entry = candidates[i];
+    const msg = entry?.message;
+    if (!msg || msg.role !== "assistant") {
+      continue;
+    }
+    const textParts: string[] = [];
+    for (const part of msg.content) {
+      if (part.type === "text" && part.text.length > 0) {
+        textParts.push(part.text);
+      }
+    }
+    if (textParts.length > 0) {
+      text = textParts.join("\n");
+    }
+    if (!errorMessage && msg.errorMessage) {
+      errorMessage = msg.errorMessage;
+    }
+    if (text.length > 0 || errorMessage) {
+      break;
+    }
+  }
+
+  return {
+    text,
+    ...(errorMessage ? { errorMessage } : {}),
+  };
+}
+
+async function runHeadlessPrompt(
+  options: InteractiveCliOptions,
+  hooks?: CliRunHooks,
+): Promise<CliRunResult> {
+  const promptText = options.prompt ?? "";
+  const boot = hooks?.bootRuntime ?? bootLiveHarsiHost;
+  const runtime = await boot(toBootOptions(options));
+  let latestUpdate: HostConversationUpdate = {
+    conversationId: runtime.conversationId,
+    entries: [],
+    nestedTools: [],
+  };
+  let initialCountSet = false;
+  let baselineCount = 0;
+
+  const watch = runtime.hostClient.watchConversation(
+    runtime.conversationId,
+    (update) => {
+      latestUpdate = update;
+      if (!initialCountSet) {
+        baselineCount = update.entries.length;
+        initialCountSet = true;
+      }
+    },
+  );
+
+  try {
+    const conv = runtime.harness
+      ? await runtime.harness.conversation(
+          runtime.conversationId,
+          BACKGROUND_CONTEXT,
+        )
+      : undefined;
+    await runtime.hostClient.submitPrompt(promptText);
+    if (conv) {
+      await conv.waitForIdle(BACKGROUND_CONTEXT);
+    }
+    if (runtime.harness) {
+      await runtime.harness.waitForIdle(BACKGROUND_CONTEXT);
+    }
+
+    // Allow watch microtasks to flush latest durable state
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const reply = extractLatestAssistantReply(latestUpdate, baselineCount);
+    if (reply.errorMessage && reply.text.length === 0) {
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: `${reply.errorMessage}\n`,
+      };
+    }
+
+    const output = reply.text.endsWith("\n")
+      ? reply.text
+      : reply.text.length > 0
+        ? `${reply.text}\n`
+        : "";
+    return {
+      exitCode: reply.errorMessage ? 1 : 0,
+      stdout: output,
+      stderr: reply.errorMessage ? `${reply.errorMessage}\n` : "",
+    };
+  } finally {
+    watch.stop();
+    await runtime.dispose();
+  }
+}
+
+async function runInteractiveTui(
+  options: InteractiveCliOptions,
+  hooks?: CliRunHooks,
+): Promise<CliRunResult> {
+  const boot = hooks?.bootRuntime ?? bootLiveHarsiHost;
+  const runtime = await boot(toBootOptions(options));
+  const terminal = hooks?.terminal ?? new ProcessTerminal();
+
+  let exitCode = 0;
+  let resolveDone!: () => void;
+  const donePromise = new Promise<void>((resolve) => {
+    resolveDone = resolve;
+  });
+
+  let closed = false;
+  const finish = (code: number): void => {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    exitCode = code;
+    resolveDone();
+  };
+
+  const app = new HarsiTuiApp({
+    terminal,
+    piHome: runtime.piHome,
+    workspaceRoot: runtime.workspaceDir,
+    hostClient: runtime.hostClient,
+    conversationId: runtime.conversationId,
+    onExit: () => finish(0),
+  });
+
+  const onSigInt = () => finish(0);
+  const onSigTerm = () => finish(0);
+  process.once("SIGINT", onSigInt);
+  process.once("SIGTERM", onSigTerm);
+
+  try {
+    app.start();
+    if (options.prompt && options.prompt.trim().length > 0) {
+      void app.submitInput(options.prompt);
+    }
+    await donePromise;
+  } finally {
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    app.stop();
+    await runtime.dispose();
+  }
+
+  return {
+    exitCode,
+    stdout: "",
+    stderr: "",
+  };
+}
+
+async function runDoctorCommand(rest: readonly string[]): Promise<CliRunResult> {
+  let fix = false;
+  let json = false;
+  let noSandbox = false;
+  let piHome: string | undefined;
+  let engramUrl: string | undefined;
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === "--fix") {
+      fix = true;
+    } else if (arg === "--json") {
+      json = true;
+    } else if (arg === "--no-sandbox") {
+      noSandbox = true;
+    } else if (arg === "--pi-home") {
+      const val = readNextFlagValue(rest, i, "--pi-home");
+      if (!val.ok) {
+        return { exitCode: 1, stdout: "", stderr: val.stderr };
+      }
+      piHome = val.value;
+      i += 1;
+    } else if (arg === "--engram-url") {
+      const val = readNextFlagValue(rest, i, "--engram-url");
+      if (!val.ok) {
+        return { exitCode: 1, stdout: "", stderr: val.stderr };
+      }
+      engramUrl = val.value;
+      i += 1;
+    } else {
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: `Unknown option for doctor: '${arg}'\n`,
+      };
+    }
+  }
+
+  const report = await runDoctor({
+    fix,
+    noSandbox,
+    ...(piHome ? { piHome } : {}),
+    ...(engramUrl ? { engramUrl } : {}),
+  });
+
+  const stdout = json
+    ? `${JSON.stringify(report, null, 2)}\n`
+    : `${formatDoctorReport(report)}\n`;
+
+  return {
+    exitCode: report.exitCode,
+    stdout,
+    stderr: "",
+  };
+}
+
+async function runReplayCommand(rest: readonly string[]): Promise<CliRunResult> {
+  let convId: string | undefined;
+  let fromEntryId: string | undefined;
+  let model: string | undefined;
+  let role: string | undefined;
+  let dryRun = false;
+  let json = false;
+  let piHome: string | undefined;
+  let workspaceDir: string | undefined;
+  let sessionDbPath: string | undefined;
+  let prompt: string | undefined;
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i];
+    if (arg === undefined) {
+      continue;
+    }
+    if (arg === "--dry-run") {
+      dryRun = true;
+    } else if (arg === "--json") {
+      json = true;
+    } else if (arg === "--from") {
+      const val = readNextFlagValue(rest, i, "--from");
+      if (!val.ok) {
+        return { exitCode: 1, stdout: "", stderr: val.stderr };
+      }
+      fromEntryId = val.value;
+      i += 1;
+    } else if (arg === "--model") {
+      const val = readNextFlagValue(rest, i, "--model");
+      if (!val.ok) {
+        return { exitCode: 1, stdout: "", stderr: val.stderr };
+      }
+      model = val.value;
+      i += 1;
+    } else if (arg === "--role") {
+      const val = readNextFlagValue(rest, i, "--role");
+      if (!val.ok) {
+        return { exitCode: 1, stdout: "", stderr: val.stderr };
+      }
+      role = val.value;
+      i += 1;
+    } else if (arg === "--pi-home") {
+      const val = readNextFlagValue(rest, i, "--pi-home");
+      if (!val.ok) {
+        return { exitCode: 1, stdout: "", stderr: val.stderr };
+      }
+      piHome = val.value;
+      i += 1;
+    } else if (arg === "--workspace") {
+      const val = readNextFlagValue(rest, i, "--workspace");
+      if (!val.ok) {
+        return { exitCode: 1, stdout: "", stderr: val.stderr };
+      }
+      workspaceDir = val.value;
+      i += 1;
+    } else if (arg === "--session-db") {
+      const val = readNextFlagValue(rest, i, "--session-db");
+      if (!val.ok) {
+        return { exitCode: 1, stdout: "", stderr: val.stderr };
+      }
+      sessionDbPath = val.value;
+      i += 1;
+    } else if (arg === "--prompt") {
+      const val = readNextFlagValue(rest, i, "--prompt");
+      if (!val.ok) {
+        return { exitCode: 1, stdout: "", stderr: val.stderr };
+      }
+      prompt = val.value;
+      i += 1;
+    } else if (!arg.startsWith("-") && convId === undefined) {
+      convId = arg;
+    } else {
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: `Unknown option for replay: '${arg}'\n`,
+      };
+    }
+  }
+
+  if (!convId || !fromEntryId) {
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr:
+        "Missing required arguments for replay: harsi replay <convId> --from <entryId>\n",
+    };
+  }
+
+  try {
+    const result = await runReplay({
+      convId,
+      fromEntryId,
+      dryRun,
+      ...(model ? { model } : {}),
+      ...(role ? { role } : {}),
+      ...(piHome ? { piHome } : {}),
+      ...(workspaceDir ? { workspaceDir } : {}),
+      ...(sessionDbPath ? { sessionDbPath } : {}),
+      ...(prompt ? { prompt } : {}),
+    });
+
+    const stdout = json
+      ? `${JSON.stringify(result, null, 2)}\n`
+      : `${formatReplayReport(result)}\n`;
+
+    return {
+      exitCode: result.ok ? 0 : 1,
+      stdout,
+      stderr: "",
+    };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: `Replay failed: ${msg}\n`,
+    };
+  }
+}
+
+export async function runCli(
+  argv: readonly string[],
+  hooks?: CliRunHooks,
+): Promise<CliRunResult> {
+  const [subcommand, ...rest] = argv;
+  if (
+    subcommand === "--help" ||
+    subcommand === "-h" ||
+    subcommand === "help"
+  ) {
+    return {
+      exitCode: 0,
+      stdout: `${formatUsage()}\n`,
+      stderr: "",
+    };
+  }
+
+  if (subcommand === "doctor") {
+    return await runDoctorCommand(rest);
+  }
+  if (subcommand === "replay") {
+    return await runReplayCommand(rest);
+  }
+  if (subcommand !== undefined && !subcommand.startsWith("-")) {
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: `Unknown command '${subcommand}'.\n${formatUsage()}\n`,
+    };
+  }
+
+  const parsed = parseInteractiveCliArgs(argv);
+  if (!parsed.ok) {
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: parsed.stderr,
+    };
+  }
+  if (parsed.help) {
+    return {
+      exitCode: 0,
+      stdout: `${formatUsage()}\n`,
+      stderr: "",
+    };
+  }
+
+  if (parsed.options.print) {
+    return await runHeadlessPrompt(parsed.options, hooks);
+  }
+
+  return await runInteractiveTui(parsed.options, hooks);
+}
+
+function isExecutedAsEntrypoint(): boolean {
+  const entry = process.argv[1];
+  if (!entry) {
+    return false;
+  }
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+  } catch {
+    return import.meta.url === pathToFileURL(entry).href;
+  }
+}
+
+if (isExecutedAsEntrypoint()) {
+  runCli(process.argv.slice(2))
+    .then((result) => {
+      if (result.stdout.length > 0) {
+        process.stdout.write(result.stdout);
+      }
+      if (result.stderr.length > 0) {
+        process.stderr.write(result.stderr);
+      }
+      process.exitCode = result.exitCode;
+    })
+    .catch((error) => {
+      const msg = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`harsi error: ${msg}\n`);
+      process.exitCode = 1;
+    });
+}

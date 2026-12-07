@@ -1,0 +1,1889 @@
+import os from "node:os";
+import path from "node:path";
+import type {
+  AutocompleteIndex,
+  ContextPreviewResult,
+  ConversationId,
+  HarsiHostClient,
+  HostConversationUpdate,
+  HostStatusSnapshot,
+  HostTaskGraphNode,
+  HostTaskGraphSnapshot,
+  SimRecordSummary,
+  WatchHandle,
+} from "@harsi/core";
+import { Watch } from "@harsi/core";
+import {
+  CommandDispatcher,
+  type CommandDispatchResult,
+  type CommandViewHooks,
+  type CommandViewOpenRequest,
+} from "./commands/handlers.js";
+import { AutocompleteEngine } from "./components/autocomplete.js";
+import { EditorBar } from "./components/editor-bar.js";
+import {
+  HeaderPillBar,
+  StatusFooter,
+  createDefaultHostStatus,
+  createEmptyTaskGraph,
+} from "./components/status-footer.js";
+import { TranscriptView } from "./components/transcript.js";
+import { AgentsDashboard } from "./dashboards/agents-dashboard.js";
+import { ContextInspectorDashboard } from "./dashboards/context-inspector.js";
+import type { DashboardComponent } from "./dashboards/shared.js";
+import { SimInspectorDashboard } from "./dashboards/sim-inspector.js";
+import { WorkflowDashboard } from "./dashboards/workflow-dashboard.js";
+import {
+  CustomProviderDrawer,
+} from "./drawers/custom-provider-drawer.js";
+import { SkillsDrawer } from "./drawers/skills-drawer.js";
+import type { HarsiKeyAction, KeyScope } from "./keymap/defaults.js";
+import {
+  DEFAULT_KEYMAP_DEBOUNCE_MS,
+  KeymapManager,
+  type KeymapLoadResult,
+} from "./keymap/loader.js";
+import {
+  CheckpointModal,
+  extractPendingCheckpointsFromTaskGraph,
+} from "./overlays/checkpoint-modal.js";
+import {
+  CommandPaletteOverlay,
+  buildCommandPaletteItems,
+} from "./overlays/command-palette.js";
+import {
+  ModelSwitcherOverlay,
+  buildBuiltinModelCatalog,
+  extractCustomModelsFromHostPayload,
+  type ModelSwitcherEntry,
+} from "./overlays/model-switcher.js";
+import {
+  isEscapeKey,
+  type OverlayLifecycleComponent,
+} from "./overlays/overlay-frame.js";
+import { RoleSwitcherOverlay } from "./overlays/role-switcher.js";
+import { TuiSlotRegistry } from "./slots/registry.js";
+import type { BuiltinThemeName } from "./theme/defaults.js";
+import {
+  DEFAULT_THEME_DEBOUNCE_MS,
+  ThemeManager,
+  type ResolvedTheme,
+  type ThemeLoadResult,
+} from "./theme/loader.js";
+import {
+  Container,
+  ProcessTerminal,
+  TuiAltScreen,
+  TuiMainScreen,
+  piMatchesKey,
+  truncateToWidth,
+  type Component,
+  type OverlayHandle,
+  type OverlayOptions,
+  type Terminal,
+  type TerminalColorMode,
+  type TuiMainScreenRenderState,
+} from "./tui-adapter.js";
+
+function isRefineTaskNode(node: HostTaskGraphNode): boolean {
+  if (node.kind === "checkpoint") {
+    return false;
+  }
+  const meta = node.metadata;
+  const haystack = [
+    node.label,
+    node.id,
+    typeof meta?.taskKind === "string" ? meta.taskKind : "",
+    typeof meta?.kind === "string" ? meta.kind : "",
+    typeof meta?.name === "string" ? meta.name : "",
+  ]
+    .join(" ")
+    .toLowerCase();
+  return (
+    haystack.includes("refine_plan") ||
+    haystack.includes("refine.run") ||
+    haystack.includes("refineplantask") ||
+    /\brefine\b/.test(haystack)
+  );
+}
+
+function extractRefineOverlayKey(node: HostTaskGraphNode): string | undefined {
+  const meta = node.metadata;
+  if (!meta) {
+    return undefined;
+  }
+  for (const field of ["overlayKey", "appliedKey", "snapId", "key"] as const) {
+    const val = meta[field];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractRefineFailureReason(node: HostTaskGraphNode): string | undefined {
+  const meta = node.metadata;
+  if (!meta) {
+    return undefined;
+  }
+  for (const field of ["error", "rejectedReason", "reason", "message"] as const) {
+    const val = meta[field];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+export type TuiScreenMode = "main" | "alt";
+
+export type ActiveOverlayKind =
+  | "command-palette"
+  | "model-switcher"
+  | "role-switcher"
+  | "checkpoint-modal"
+  | "custom-provider"
+  | "skills"
+  | "custom";
+
+interface ActiveOverlayState {
+  readonly kind: ActiveOverlayKind;
+  readonly component: OverlayLifecycleComponent;
+  readonly handle: OverlayHandle;
+}
+
+function asRecord(
+  data: unknown,
+): Readonly<Record<string, unknown>> | undefined {
+  if (typeof data === "object" && data !== null && !Array.isArray(data)) {
+    return data as Readonly<Record<string, unknown>>;
+  }
+  return undefined;
+}
+
+function isCtrlM(data: string): boolean {
+  // Legacy terminals encode Enter as '\r' (0x0d), which piMatchesKey also matches as ctrl+m.
+  return data !== "\r" && data !== "\n" && piMatchesKey(data, "ctrl+m");
+}
+
+function isCtrlR(data: string): boolean {
+  return data === "\x12" || piMatchesKey(data, "ctrl+r");
+}
+
+function isCtrlW(data: string): boolean {
+  return data === "\x17" || piMatchesKey(data, "ctrl+w");
+}
+
+function isCtrlA(data: string): boolean {
+  return data === "\x01" || piMatchesKey(data, "ctrl+a");
+}
+
+function isCtrlC(data: string): boolean {
+  return data === "\x03" || piMatchesKey(data, "ctrl+c");
+}
+
+function isDashboardComponent(
+  component: Component,
+): component is DashboardComponent {
+  return "capturesViewportInput" in component;
+}
+
+function createNoopWatch<T>(initial: T): WatchHandle<T> {
+  const watch = new Watch<T>(initial, () => undefined, () => undefined);
+  watch.start(async () => undefined);
+  return watch;
+}
+
+function createFallbackHostClient(
+  getStatus: () => HostStatusSnapshot,
+  getTaskGraph: () => HostTaskGraphSnapshot,
+  getConversationId: () => ConversationId,
+): HarsiHostClient {
+  return {
+    watchConversation: (convId, onUpdate) => {
+      const initial: HostConversationUpdate = {
+        conversationId: convId,
+        entries: [],
+        nestedTools: [],
+      };
+      onUpdate(initial);
+      return createNoopWatch(initial);
+    },
+    watchTaskGraph: (onUpdate) => {
+      const graph = getTaskGraph();
+      onUpdate(graph);
+      return createNoopWatch(graph);
+    },
+    watchStatus: (onUpdate) => {
+      const snap = getStatus();
+      onUpdate(snap);
+      return createNoopWatch(snap);
+    },
+    submitPrompt: async () => undefined,
+    switchModel: async () => undefined,
+    switchRole: async () => undefined,
+    resolveCheckpoint: async () => undefined,
+    steerSubagent: async () => undefined,
+    stopSubagent: async () => undefined,
+    retrySubagent: async () => undefined,
+    getHarnessDiff: async () => "",
+    undoLastHarnessEdit: async () => undefined,
+    setRsiPaused: async () => undefined,
+    previewContext: async () => ({
+      conversationId: getConversationId(),
+      sections: [],
+      cacheBoundarySectionIndex: -1,
+      totalTokens: 0,
+    }),
+    listSimRecords: async () => [],
+    getAutocompleteIndex: async () => ({
+      commands: [],
+      workflows: [],
+      skills: [],
+      roles: [],
+      workspaceFiles: [],
+      engramTopics: [],
+    }),
+    manageCustomProviders: async () => ({}),
+    manageSkills: async () => ({}),
+    runOAuthLogin: async () => undefined,
+  };
+}
+
+export interface AltScreenViewOptions {
+  readonly title?: string;
+  readonly root?: Component;
+  readonly lines?: readonly string[];
+}
+
+export interface KeyActionEvent {
+  readonly action: HarsiKeyAction;
+  readonly mode: TuiScreenMode;
+  readonly scope: KeyScope;
+  readonly rawInput: string;
+}
+
+export interface HarsiTuiAppOptions {
+  readonly piHome?: string;
+  readonly workspaceRoot?: string;
+  readonly hostClient?: HarsiHostClient;
+  readonly conversationId?: ConversationId;
+  readonly terminal?: Terminal;
+  readonly slots?: TuiSlotRegistry;
+  readonly defaultTheme?: BuiltinThemeName;
+  readonly colorMode?: TerminalColorMode;
+  readonly watchConfig?: boolean;
+  readonly themeDebounceMs?: number;
+  readonly keymapDebounceMs?: number;
+  readonly initialStatus?: HostStatusSnapshot;
+  readonly initialTaskGraph?: HostTaskGraphSnapshot;
+  readonly initialConversation?: HostConversationUpdate;
+  readonly initialAutocompleteIndex?: AutocompleteIndex;
+  readonly initialModels?: readonly ModelSwitcherEntry[];
+  readonly viewHooks?: CommandViewHooks;
+  readonly onCommandResult?: (result: CommandDispatchResult) => void;
+  readonly onAction?: (event: KeyActionEvent) => boolean | void;
+  readonly onThemeReload?: (result: ThemeLoadResult) => void;
+  readonly onKeymapReload?: (result: KeymapLoadResult) => void;
+  readonly onExit?: () => void;
+}
+
+function formatViewDataLines(request: CommandViewOpenRequest): string[] {
+  const lines: string[] = [];
+  if (request.args && request.args.length > 0) {
+    lines.push(`args: ${request.args}`);
+  }
+  if (typeof request.data === "string") {
+    for (const line of request.data.split(/\r?\n/)) {
+      lines.push(line);
+    }
+  } else if (request.data !== undefined) {
+    lines.push(JSON.stringify(request.data, null, 2));
+  }
+  return lines;
+}
+
+function createTextOverlayComponent(
+  request: CommandViewOpenRequest,
+  theme: ResolvedTheme,
+): Component {
+  const bodyLines = formatViewDataLines(request);
+  return {
+    invalidate() {},
+    render(width: number): string[] {
+      if (width <= 0) {
+        return [];
+      }
+      const border = theme.fg("overlayBorder", "─".repeat(Math.max(1, width)));
+      const header = theme.fg("overlayBorder", ` ${request.title}  [Esc] Close`, {
+        bold: true,
+      });
+      const out = [border, truncateToWidth(header, width)];
+      if (bodyLines.length === 0) {
+        out.push(truncateToWidth(theme.fg("footerText", ` (${request.view})`), width));
+      } else {
+        for (const line of bodyLines) {
+          out.push(truncateToWidth(` ${line}`, width));
+        }
+      }
+      out.push(border);
+      return out;
+    },
+  };
+}
+
+/**
+ * Default Alternate Screen view for task-graph / dashboard / inspector modes.
+ */
+class AltScreenDashboard implements Component {
+  private title = "Harsi Inspector";
+  private customLines: readonly string[] | undefined;
+  private taskGraph: HostTaskGraphSnapshot;
+  private status: HostStatusSnapshot;
+  private theme: ResolvedTheme;
+
+  constructor(
+    initialStatus: HostStatusSnapshot,
+    initialTaskGraph: HostTaskGraphSnapshot,
+    initialTheme: ResolvedTheme,
+  ) {
+    this.status = initialStatus;
+    this.taskGraph = initialTaskGraph;
+    this.theme = initialTheme;
+  }
+
+  configure(options: AltScreenViewOptions): void {
+    this.title = options.title ?? "Harsi Inspector";
+    this.customLines = options.lines;
+  }
+
+  update(next: {
+    readonly status?: HostStatusSnapshot;
+    readonly taskGraph?: HostTaskGraphSnapshot;
+    readonly theme?: ResolvedTheme;
+  }): void {
+    if (next.status !== undefined) {
+      this.status = next.status;
+    }
+    if (next.taskGraph !== undefined) {
+      this.taskGraph = next.taskGraph;
+    }
+    if (next.theme !== undefined) {
+      this.theme = next.theme;
+    }
+  }
+
+  invalidate(): void {
+    // Re-computed from latest snapshot
+  }
+
+  render(width: number): string[] {
+    if (width <= 0) {
+      return [];
+    }
+
+    const lines: string[] = [];
+    const theme = this.theme;
+    const header = theme.fg("overlayBorder", `=== ${this.title} ===`, {
+      bold: true,
+    });
+    lines.push(truncateToWidth(header, width));
+    lines.push(
+      truncateToWidth(
+        theme.fg(
+          "footerText",
+          `role: ${this.status.role}  |  model: ${this.status.model}  |  [Esc] Main Chat`,
+        ),
+        width,
+      ),
+    );
+    lines.push("");
+
+    if (this.customLines !== undefined) {
+      for (const line of this.customLines) {
+        lines.push(truncateToWidth(line, width));
+      }
+    } else if (this.taskGraph.nodes.length === 0) {
+      lines.push(
+        truncateToWidth(
+          theme.fg("footerText", "No active task graph nodes."),
+          width,
+        ),
+      );
+    } else {
+      for (const node of this.taskGraph.nodes) {
+        const badgeRole =
+          node.status === "failed"
+            ? "diagnosticError"
+            : node.status === "waiting_checkpoint"
+              ? "badgeSmall"
+              : "diffAdd";
+        const line = `${theme.fg(badgeRole, `[${node.status}]`, { bold: true })} ${node.kind}: ${node.label}`;
+        lines.push(truncateToWidth(line, width));
+      }
+    }
+
+    return lines;
+  }
+}
+
+/**
+ * Hybrid Main Screen / Alternate Screen TUI shell backed by `@earendil-works/pi-tui`
+ * and `HarsiHostClient`.
+ */
+export class HarsiTuiApp {
+  readonly piHome: string;
+  readonly terminal: Terminal;
+  readonly slots: TuiSlotRegistry;
+  readonly themeManager: ThemeManager;
+  readonly keymapManager: KeymapManager;
+  readonly mainScreen: TuiMainScreen;
+  readonly altScreen: TuiAltScreen;
+  readonly autocomplete: AutocompleteEngine;
+
+  private readonly workspaceRoot: string;
+  private readonly hostClient: HarsiHostClient | undefined;
+  private readonly conversationId: ConversationId | undefined;
+  private readonly watchConfig: boolean;
+  private readonly themeDebounceMs: number;
+  private readonly keymapDebounceMs: number;
+  private readonly initialModels: readonly ModelSwitcherEntry[] | undefined;
+  private cachedCustomModels: readonly ModelSwitcherEntry[] = [];
+  private readonly onCommandResult:
+    | ((result: CommandDispatchResult) => void)
+    | undefined;
+  private readonly onAction: ((event: KeyActionEvent) => boolean | void) | undefined;
+  private readonly onThemeReloadCallback:
+    | ((result: ThemeLoadResult) => void)
+    | undefined;
+  private readonly onKeymapReloadCallback:
+    | ((result: KeymapLoadResult) => void)
+    | undefined;
+  private readonly onExitCallback: (() => void) | undefined;
+
+  private readonly headerBar: HeaderPillBar;
+  private readonly transcript: TranscriptView;
+  private readonly editorBar: EditorBar;
+  private readonly commandDispatcher: CommandDispatcher;
+  private readonly statusFooter: StatusFooter;
+  private readonly altDashboard: AltScreenDashboard;
+  private readonly mainRoot: Container;
+
+  private mode: TuiScreenMode = "main";
+  private mainScope: KeyScope = "editor";
+  private running = false;
+  private isRendering = false;
+  private savedMainRenderState: TuiMainScreenRenderState | undefined;
+  private activeOverlay: ActiveOverlayState | undefined;
+  private activeDashboard: DashboardComponent | undefined;
+  private lastProgramStatusKey: string | undefined;
+  private readonly notifiedRefineTaskIds = new Set<string>();
+  private activeWaitingCheckpointKeys = new Set<string>();
+  private nextCheckpointNoticeSeq = 0;
+  private lastAccountedOverlayCount = 0;
+  private hasSeenStatusUpdate = false;
+  private pendingOverlayBumpFromRefine = 0;
+  private deferredOverlayDeltaDuringActiveRefine = 0;
+  private nextOverlayNoticeSeq = 0;
+
+  private status: HostStatusSnapshot;
+  private taskGraph: HostTaskGraphSnapshot;
+  private conversation: HostConversationUpdate | undefined;
+
+  private statusWatch: WatchHandle<HostStatusSnapshot> | undefined;
+  private taskGraphWatch: WatchHandle<HostTaskGraphSnapshot> | undefined;
+  private conversationWatch: WatchHandle<HostConversationUpdate> | undefined;
+  private unsubSlots: (() => void) | undefined;
+  private unsubTheme: (() => void) | undefined;
+  private unsubKeymap: (() => void) | undefined;
+  private unsubMainInput: (() => void) | undefined;
+  private unsubAltInput: (() => void) | undefined;
+
+  constructor(options: HarsiTuiAppOptions = {}) {
+    this.piHome = options.piHome ?? path.join(os.homedir(), ".pi");
+    this.workspaceRoot = options.workspaceRoot ?? process.cwd();
+    this.hostClient = options.hostClient;
+    this.conversationId = options.conversationId;
+    this.terminal = options.terminal ?? new ProcessTerminal();
+    this.slots = options.slots ?? new TuiSlotRegistry();
+    this.watchConfig = options.watchConfig ?? true;
+    this.themeDebounceMs = options.themeDebounceMs ?? DEFAULT_THEME_DEBOUNCE_MS;
+    this.keymapDebounceMs =
+      options.keymapDebounceMs ?? DEFAULT_KEYMAP_DEBOUNCE_MS;
+    this.initialModels = options.initialModels;
+    this.onCommandResult = options.onCommandResult;
+    this.onAction = options.onAction;
+    this.onThemeReloadCallback = options.onThemeReload;
+    this.onKeymapReloadCallback = options.onKeymapReload;
+    this.onExitCallback = options.onExit;
+
+    this.themeManager = new ThemeManager(this.piHome, {
+      ...(options.defaultTheme ? { defaultTheme: options.defaultTheme } : {}),
+      ...(options.colorMode ? { colorMode: options.colorMode } : {}),
+    });
+    this.keymapManager = new KeymapManager(this.piHome);
+
+    this.status = options.initialStatus ?? createDefaultHostStatus();
+    this.taskGraph = options.initialTaskGraph ?? createEmptyTaskGraph();
+    this.conversation = options.initialConversation;
+
+    this.mainScreen = new TuiMainScreen(this.terminal);
+    this.altScreen = new TuiAltScreen(this.terminal);
+
+    this.autocomplete = new AutocompleteEngine({
+      slots: this.slots,
+      ...(options.initialAutocompleteIndex
+        ? { index: options.initialAutocompleteIndex }
+        : {}),
+    });
+
+    const viewHooks: CommandViewHooks = {
+      openOverlay: async (req) => {
+        if (options.viewHooks?.openOverlay) {
+          await options.viewHooks.openOverlay(req);
+          return;
+        }
+        if (req.view === "role-picker") {
+          this.openRoleSwitcher();
+          return;
+        }
+        if (req.view === "model-picker") {
+          this.openModelSwitcher();
+          return;
+        }
+        if (req.view === "checkpoint") {
+          this.openCheckpointModal();
+          return;
+        }
+        if (req.view === "command-palette") {
+          this.openCommandPalette(req.args);
+          return;
+        }
+        if (req.view === "harness-diff") {
+          this.openSimInspector({
+            ...(typeof req.data === "string" ? { initialDiff: req.data } : {}),
+          });
+          return;
+        }
+        this.showOverlay(
+          createTextOverlayComponent(req, this.themeManager.theme),
+          { width: "80%" },
+        );
+      },
+      openDrawer: async (req) => {
+        if (options.viewHooks?.openDrawer) {
+          await options.viewHooks.openDrawer(req);
+          return;
+        }
+        if (req.view === "custom-provider") {
+          this.openCustomProviderDrawer(asRecord(req.data));
+          return;
+        }
+        if (req.view === "skills") {
+          this.openSkillsDrawer(asRecord(req.data));
+          return;
+        }
+        this.showOverlay(
+          createTextOverlayComponent(req, this.themeManager.theme),
+          { width: "90%" },
+        );
+      },
+      openDashboard: async (req) => {
+        if (options.viewHooks?.openDashboard) {
+          await options.viewHooks.openDashboard(req);
+          return;
+        }
+        if (req.view === "workflow") {
+          this.openWorkflowDashboard();
+          return;
+        }
+        if (req.view === "agents" || req.view === "subagents") {
+          this.openAgentsDashboard();
+          return;
+        }
+        if (req.view === "preview-context") {
+          const initialPreview =
+            typeof req.data === "object" &&
+            req.data !== null &&
+            "sections" in req.data
+              ? (req.data as ContextPreviewResult)
+              : undefined;
+          this.openContextInspector(initialPreview);
+          return;
+        }
+        if (req.view === "sim") {
+          const initialRecords = Array.isArray(req.data)
+            ? (req.data as readonly SimRecordSummary[])
+            : undefined;
+          this.openSimInspector({
+            ...(initialRecords !== undefined ? { initialRecords } : {}),
+          });
+          return;
+        }
+        this.enterAltScreen({
+          title: req.title,
+          lines: formatViewDataLines(req),
+        });
+      },
+    };
+
+    this.commandDispatcher = new CommandDispatcher({
+      ...(this.hostClient ? { hostClient: this.hostClient } : {}),
+      slots: this.slots,
+      piHome: this.piHome,
+      getStatus: () => this.status,
+      getConversationId: () => this.conversationId ?? this.conversation?.conversationId,
+      viewHooks,
+    });
+
+    const chromeState = {
+      status: this.status,
+      taskGraph: this.taskGraph,
+      theme: this.themeManager.theme,
+      extraDiagnostics: this.collectConfigDiagnostics(),
+    };
+
+    this.headerBar = new HeaderPillBar(chromeState, this.slots);
+    this.transcript = new TranscriptView({
+      status: this.status,
+      theme: this.themeManager.theme,
+      slots: this.slots,
+      ...(this.conversation !== undefined
+        ? { conversation: this.conversation }
+        : {}),
+    });
+    this.editorBar = new EditorBar({
+      tui: this.mainScreen,
+      theme: this.themeManager.theme,
+      autocomplete: this.autocomplete,
+      onSubmit: async (rawInput) => {
+        await this.submitInput(rawInput);
+      },
+    });
+    this.statusFooter = new StatusFooter(chromeState, this.slots);
+    this.altDashboard = new AltScreenDashboard(
+      this.status,
+      this.taskGraph,
+      this.themeManager.theme,
+    );
+
+    this.mainRoot = new Container();
+    this.mainRoot.addChild(this.headerBar);
+    this.mainRoot.addChild(this.transcript);
+    this.mainRoot.addChild(this.editorBar);
+    this.mainRoot.addChild(this.statusFooter);
+    this.mainScreen.addChild(this.mainRoot);
+    this.mainScreen.setFocus(this.editorBar);
+    this.altScreen.setLayoutRoot(this.altDashboard);
+
+    this.lastAccountedOverlayCount = this.status.sessionOverlayCount;
+    this.seedBaselineTaskGraph(this.taskGraph);
+  }
+
+  get isRunning(): boolean {
+    return this.running;
+  }
+
+  getMode(): TuiScreenMode {
+    return this.mode;
+  }
+
+  getTheme(): ResolvedTheme {
+    return this.themeManager.theme;
+  }
+
+  getKeymap(): KeymapLoadResult {
+    return this.keymapManager.result;
+  }
+
+  getSlots(): TuiSlotRegistry {
+    return this.slots;
+  }
+
+  getStatus(): HostStatusSnapshot {
+    return this.status;
+  }
+
+  getTaskGraph(): HostTaskGraphSnapshot {
+    return this.taskGraph;
+  }
+
+  getDiagnostics(): readonly string[] {
+    return [...this.status.diagnostics, ...this.collectConfigDiagnostics()];
+  }
+
+  getTranscript(): TranscriptView {
+    return this.transcript;
+  }
+
+  getEditorBar(): EditorBar {
+    return this.editorBar;
+  }
+
+  getAutocomplete(): AutocompleteEngine {
+    return this.autocomplete;
+  }
+
+  getCommandDispatcher(): CommandDispatcher {
+    return this.commandDispatcher;
+  }
+
+  setMainScope(scope: KeyScope): void {
+    this.mainScope = scope;
+    if (scope === "editor") {
+      this.transcript.clearCardFocus();
+      this.mainScreen.setFocus(this.editorBar);
+    } else if (scope === "replCard") {
+      this.mainScreen.setFocus(null);
+      if (this.transcript.getFocusedCardIndex() < 0) {
+        this.transcript.focusLastCard();
+      }
+    }
+  }
+
+  focusEditor(): void {
+    this.setMainScope("editor");
+    this.renderNow();
+  }
+
+  focusReplCard(index: number): boolean {
+    const focused = this.transcript.focusCard(index);
+    if (!focused) {
+      return false;
+    }
+    this.mainScope = "replCard";
+    this.mainScreen.setFocus(null);
+    this.renderNow();
+    return true;
+  }
+
+  focusLastReplCard(): boolean {
+    const focused = this.transcript.focusLastCard();
+    if (!focused) {
+      return false;
+    }
+    this.mainScope = "replCard";
+    this.mainScreen.setFocus(null);
+    this.renderNow();
+    return true;
+  }
+
+  async refreshAutocompleteIndex(): Promise<void> {
+    if (!this.hostClient) {
+      return;
+    }
+    try {
+      const index = await this.hostClient.getAutocompleteIndex();
+      this.autocomplete.setIndex(index);
+    } catch {
+      // Non-fatal: keep existing index when host refresh fails.
+    }
+    await this.refreshCustomModels();
+  }
+
+  private async refreshCustomModels(): Promise<readonly ModelSwitcherEntry[]> {
+    if (!this.hostClient) {
+      return this.cachedCustomModels;
+    }
+    try {
+      const res = await this.hostClient.manageCustomProviders({
+        action: "list",
+      });
+      this.cachedCustomModels = extractCustomModelsFromHostPayload(res);
+    } catch {
+      // Non-fatal: keep existing cached models when host refresh fails.
+    }
+    return this.cachedCustomModels;
+  }
+
+  private getPaletteModelIds(): string[] {
+    const entries = this.initialModels
+      ? [...this.initialModels, ...this.cachedCustomModels]
+      : buildBuiltinModelCatalog(this.cachedCustomModels);
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (const entry of entries) {
+      if (!seen.has(entry.id)) {
+        seen.add(entry.id);
+        ids.push(entry.id);
+      }
+    }
+    return ids;
+  }
+
+  async submitInput(rawInput: string): Promise<CommandDispatchResult> {
+    const result = await this.commandDispatcher.dispatch(rawInput);
+    this.onCommandResult?.(result);
+    if (!result.ok && result.message) {
+      this.showOverlay(
+        createTextOverlayComponent(
+          {
+            view: "error",
+            title: "Command Error",
+            data: result.message,
+            rawInput,
+          },
+          this.themeManager.theme,
+        ),
+        { width: "80%" },
+      );
+    }
+    this.renderNow();
+    return result;
+  }
+
+  start(): void {
+    if (this.running) {
+      return;
+    }
+    this.running = true;
+
+    this.attachHostWatches();
+    this.attachConfigListeners();
+    this.attachInputListeners();
+
+    if (this.watchConfig) {
+      this.themeManager.startWatching(this.themeDebounceMs);
+      this.keymapManager.startWatching(this.keymapDebounceMs);
+    }
+
+    this.syncComponents();
+    this.mode = "main";
+    this.mainScreen.start();
+    this.mainScreen.renderNow(true);
+  }
+
+  stop(): void {
+    if (!this.running) {
+      return;
+    }
+    this.running = false;
+
+    if (this.activeOverlay || this.mainScreen.hasOverlay()) {
+      this.hideOverlay();
+    }
+
+    this.themeManager.stopWatching();
+    this.keymapManager.stopWatching();
+
+    this.statusWatch?.stop();
+    this.statusWatch = undefined;
+    this.taskGraphWatch?.stop();
+    this.taskGraphWatch = undefined;
+    this.conversationWatch?.stop();
+    this.conversationWatch = undefined;
+
+    this.unsubSlots?.();
+    this.unsubSlots = undefined;
+    this.unsubTheme?.();
+    this.unsubTheme = undefined;
+    this.unsubKeymap?.();
+    this.unsubKeymap = undefined;
+    this.unsubMainInput?.();
+    this.unsubMainInput = undefined;
+    this.unsubAltInput?.();
+    this.unsubAltInput = undefined;
+
+    if (this.mode === "alt") {
+      this.activeDashboard?.dispose?.();
+      this.activeDashboard = undefined;
+      this.altScreen.setFocus(null);
+      this.altScreen.stop({ preserveScreen: true });
+      this.mode = "main";
+    } else {
+      this.mainScreen.stop({ preserveScreen: true });
+    }
+    this.emitProgramStatus({ state: "clear" });
+  }
+
+  enterAltScreen(options: AltScreenViewOptions = {}): void {
+    this.activeDashboard?.dispose?.();
+    this.activeDashboard = undefined;
+
+    if (options.root) {
+      if (isDashboardComponent(options.root)) {
+        this.activeDashboard = options.root;
+      }
+      this.altScreen.setLayoutRoot(options.root);
+      this.altScreen.setFocus(options.root);
+    } else {
+      this.altDashboard.configure(options);
+      this.altScreen.setLayoutRoot(this.altDashboard);
+      this.altScreen.setFocus(null);
+    }
+
+    if (this.mode === "alt") {
+      if (this.running) {
+        this.altScreen.invalidate();
+        this.altScreen.renderNow(true);
+      }
+      return;
+    }
+
+    if (this.running) {
+      this.savedMainRenderState = this.mainScreen.captureRenderState();
+      this.mainScreen.stop({ preserveScreen: true });
+    }
+
+    this.mode = "alt";
+    if (this.running) {
+      this.altScreen.start();
+      this.altScreen.renderNow(true);
+    }
+  }
+
+  exitAltScreen(): void {
+    if (this.mode !== "alt") {
+      return;
+    }
+
+    this.activeDashboard?.dispose?.();
+    this.activeDashboard = undefined;
+    this.altScreen.setFocus(null);
+
+    if (this.running) {
+      this.altScreen.stop({ preserveScreen: true });
+    }
+
+    this.mode = "main";
+
+    if (this.running) {
+      if (this.savedMainRenderState) {
+        this.mainScreen.restoreRenderState(this.savedMainRenderState);
+        this.savedMainRenderState = undefined;
+      }
+      this.mainScreen.start();
+      this.mainScreen.invalidate();
+      this.mainScreen.renderNow();
+    }
+  }
+
+  private getEffectiveHostClient(): HarsiHostClient {
+    return (
+      this.hostClient ??
+      createFallbackHostClient(
+        () => this.status,
+        () => this.taskGraph,
+        () => this.conversationId ?? this.conversation?.conversationId ?? (1 as ConversationId),
+      )
+    );
+  }
+
+  openWorkflowDashboard(): WorkflowDashboard {
+    const dashboard = new WorkflowDashboard({
+      hostClient: this.getEffectiveHostClient(),
+      initialStatus: this.status,
+      initialTaskGraph: this.taskGraph,
+      initialTheme: this.themeManager.theme,
+      onOpenCheckpoint: () => {
+        this.exitAltScreen();
+        this.openCheckpointModal();
+      },
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    this.enterAltScreen({
+      title: "Workflow & Task Graph",
+      root: dashboard,
+    });
+    return dashboard;
+  }
+
+  openAgentsDashboard(): AgentsDashboard {
+    const dashboard = new AgentsDashboard({
+      hostClient: this.getEffectiveHostClient(),
+      initialStatus: this.status,
+      initialTaskGraph: this.taskGraph,
+      initialTheme: this.themeManager.theme,
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    this.enterAltScreen({
+      title: "Subagents Inspector",
+      root: dashboard,
+    });
+    return dashboard;
+  }
+
+  openContextInspector(
+    initialPreview?: ContextPreviewResult,
+  ): ContextInspectorDashboard {
+    const convId =
+      this.conversationId ??
+      this.conversation?.conversationId ??
+      (1 as ConversationId);
+    const dashboard = new ContextInspectorDashboard({
+      hostClient: this.getEffectiveHostClient(),
+      conversationId: convId,
+      initialStatus: this.status,
+      initialTheme: this.themeManager.theme,
+      ...(initialPreview !== undefined ? { initialPreview } : {}),
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    this.enterAltScreen({
+      title: "Context Inspector",
+      root: dashboard,
+    });
+    return dashboard;
+  }
+
+  openSimInspector(options?: {
+    readonly initialRecords?: readonly SimRecordSummary[];
+    readonly initialDiff?: string;
+  }): SimInspectorDashboard {
+    const dashboard = new SimInspectorDashboard({
+      hostClient: this.getEffectiveHostClient(),
+      initialStatus: this.status,
+      initialTheme: this.themeManager.theme,
+      ...(options?.initialRecords !== undefined
+        ? { initialRecords: options.initialRecords }
+        : {}),
+      ...(options?.initialDiff !== undefined
+        ? { initialDiff: options.initialDiff }
+        : {}),
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    this.enterAltScreen({
+      title: "SIM & Harness Diff Inspector",
+      root: dashboard,
+    });
+    return dashboard;
+  }
+
+  getActiveOverlayKind(): ActiveOverlayKind | undefined {
+    return this.activeOverlay?.kind;
+  }
+
+  getActiveOverlayComponent(): OverlayLifecycleComponent | undefined {
+    return this.activeOverlay?.component;
+  }
+
+  openCommandPalette(initialQuery?: string): CommandPaletteOverlay {
+    const initialModelIds = this.getPaletteModelIds();
+    const overlay = new CommandPaletteOverlay({
+      theme: this.themeManager.theme,
+      index: this.autocomplete.getIndex(),
+      models: initialModelIds,
+      slots: this.slots,
+      ...(initialQuery !== undefined ? { initialQuery } : {}),
+      onExecute: (item) => {
+        void this.submitInput(item.executeValue);
+      },
+      onClose: () => {
+        if (this.activeOverlay?.component === overlay) {
+          this.hideOverlay();
+        }
+      },
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    if (this.hostClient) {
+      void this.refreshCustomModels().then(() => {
+        if (this.activeOverlay?.component !== overlay) {
+          return;
+        }
+        const nextModelIds = this.getPaletteModelIds();
+        const changed =
+          nextModelIds.length !== initialModelIds.length ||
+          nextModelIds.some((id, idx) => id !== initialModelIds[idx]);
+        if (changed) {
+          overlay.setItems(
+            buildCommandPaletteItems({
+              index: this.autocomplete.getIndex(),
+              models: nextModelIds,
+              slots: this.slots,
+            }),
+          );
+        }
+      });
+    }
+    return this.openManagedOverlay("command-palette", overlay, { width: "80%" });
+  }
+
+  openModelSwitcher(): ModelSwitcherOverlay {
+    const overlay = new ModelSwitcherOverlay({
+      theme: this.themeManager.theme,
+      ...(this.hostClient ? { hostClient: this.hostClient } : {}),
+      currentModel: this.status.model,
+      ...(this.initialModels ? { models: this.initialModels } : {}),
+      onSelect: (entry) => {
+        this.status = {
+          ...this.status,
+          model: entry.id,
+          modelProfile: entry.profile,
+        };
+        this.hideOverlay();
+        this.syncComponents();
+        this.renderNow();
+      },
+      onClose: () => {
+        this.hideOverlay();
+      },
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    if (this.hostClient) {
+      void overlay.refreshFromHost();
+    }
+    return this.openManagedOverlay("model-switcher", overlay, { width: "82%" });
+  }
+
+  openRoleSwitcher(): RoleSwitcherOverlay {
+    const overlay = new RoleSwitcherOverlay({
+      theme: this.themeManager.theme,
+      ...(this.hostClient ? { hostClient: this.hostClient } : {}),
+      currentRole: this.status.role,
+      piHome: this.piHome,
+      repoDir: this.workspaceRoot,
+      onSelect: (role) => {
+        this.status = {
+          ...this.status,
+          role: role.name,
+        };
+        this.hideOverlay();
+        this.syncComponents();
+        this.renderNow();
+      },
+      onClose: () => {
+        this.hideOverlay();
+      },
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    void overlay.refreshFromDisk({
+      piHome: this.piHome,
+      repoDir: this.workspaceRoot,
+    });
+    return this.openManagedOverlay("role-switcher", overlay, { width: "85%" });
+  }
+
+  openCheckpointModal(): CheckpointModal {
+    const modal = new CheckpointModal({
+      theme: this.themeManager.theme,
+      ...(this.hostClient ? { hostClient: this.hostClient } : {}),
+      taskGraph: this.taskGraph,
+      onResolve: (event) => {
+        this.taskGraph = {
+          nodes: this.taskGraph.nodes.map((node) => {
+            const metaRun = node.metadata?.runId;
+            const metaStep = node.metadata?.stepKey;
+            const matchesMeta =
+              metaRun === event.runId && metaStep === event.stepKey;
+            const matchesId =
+              node.id === `${event.runId}:${event.stepKey}` ||
+              node.id === event.runId;
+            if (!matchesMeta && !matchesId) {
+              return node;
+            }
+            return {
+              ...node,
+              status: event.decision === "reject" ? "failed" : "completed",
+            };
+          }),
+        };
+        this.syncComponents();
+        if (modal.getCheckpoints().length === 0) {
+          this.hideOverlay();
+        } else {
+          this.renderNow();
+        }
+      },
+      onDefer: () => {
+        this.hideOverlay();
+      },
+      onClose: () => {
+        this.hideOverlay();
+      },
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    return this.openManagedOverlay("checkpoint-modal", modal, { width: "86%" });
+  }
+
+  openCustomProviderDrawer(
+    initialData?: Readonly<Record<string, unknown>>,
+  ): CustomProviderDrawer {
+    const drawer = new CustomProviderDrawer({
+      theme: this.themeManager.theme,
+      ...(this.hostClient ? { hostClient: this.hostClient } : {}),
+      ...(initialData ? { initialData } : {}),
+      onProvidersChanged: async () => {
+        await this.refreshAutocompleteIndex();
+      },
+      onClose: () => {
+        this.hideOverlay();
+      },
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    if (!initialData && this.hostClient) {
+      void drawer.refreshFromHost();
+    }
+    return this.openManagedOverlay("custom-provider", drawer, { width: "90%" });
+  }
+
+  openSkillsDrawer(
+    initialData?: Readonly<Record<string, unknown>>,
+  ): SkillsDrawer {
+    const drawer = new SkillsDrawer({
+      theme: this.themeManager.theme,
+      ...(this.hostClient ? { hostClient: this.hostClient } : {}),
+      ...(initialData ? { initialData } : {}),
+      onInsertSkill: (slug) => {
+        const token = `/skill:${slug}`;
+        const existing = this.editorBar.getText();
+        const nextText =
+          existing.trim().length === 0
+            ? `${token} `
+            : existing.endsWith(" ")
+              ? `${existing}${token} `
+              : `${existing} ${token} `;
+        this.editorBar.setText(nextText);
+        this.focusEditor();
+      },
+      onSkillsChanged: async () => {
+        await this.refreshAutocompleteIndex();
+      },
+      onClose: () => {
+        this.hideOverlay();
+      },
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    if (!initialData && this.hostClient) {
+      void drawer.refreshFromHost();
+    }
+    return this.openManagedOverlay("skills", drawer, { width: "90%" });
+  }
+
+  private openManagedOverlay<T extends OverlayLifecycleComponent>(
+    kind: ActiveOverlayKind,
+    component: T,
+    options?: OverlayOptions,
+  ): T {
+    if (this.activeOverlay || this.mainScreen.hasOverlay()) {
+      this.closeOverlayInternal(false);
+    }
+    const handle = this.mainScreen.showOverlay(component, options);
+    this.activeOverlay = {
+      kind,
+      component,
+      handle,
+    };
+    if (this.running && this.mode === "main") {
+      this.mainScreen.renderNow();
+    }
+    return component;
+  }
+
+  private closeOverlayInternal(shouldRender: boolean): void {
+    const current = this.activeOverlay;
+    this.activeOverlay = undefined;
+    current?.component.dispose?.();
+    if (this.mainScreen.hasOverlay()) {
+      this.mainScreen.hideOverlay();
+    }
+    if (shouldRender && this.running && this.mode === "main") {
+      this.mainScreen.renderNow();
+    }
+  }
+
+  showOverlay(
+    component: Component,
+    options?: OverlayOptions,
+  ): OverlayHandle {
+    this.openManagedOverlay(
+      "custom",
+      component as OverlayLifecycleComponent,
+      options,
+    );
+    return this.activeOverlay!.handle;
+  }
+
+  hideOverlay(): void {
+    this.closeOverlayInternal(true);
+  }
+
+  updateStatus(nextStatus: HostStatusSnapshot): void {
+    this.status = nextStatus;
+    this.processStatusToasts(nextStatus);
+    this.syncComponents();
+    this.renderNow();
+  }
+
+  updateTaskGraph(nextTaskGraph: HostTaskGraphSnapshot): void {
+    this.taskGraph = nextTaskGraph;
+    this.processTaskGraphToasts(nextTaskGraph);
+    this.syncComponents();
+    this.renderNow();
+  }
+
+  updateConversation(nextConversation: HostConversationUpdate): void {
+    this.conversation = nextConversation;
+    this.syncComponents();
+    this.renderNow();
+  }
+
+  reloadTheme(): ThemeLoadResult {
+    const result = this.themeManager.reload();
+    return result;
+  }
+
+  reloadKeymap(): KeymapLoadResult {
+    const result = this.keymapManager.reload();
+    return result;
+  }
+
+  renderNow(force = false): void {
+    if (!this.running || this.isRendering) {
+      return;
+    }
+    this.isRendering = true;
+    try {
+      if (this.mode === "alt") {
+        this.altScreen.invalidate();
+        this.altScreen.renderNow(force);
+      } else {
+        this.mainScreen.invalidate();
+        this.mainScreen.renderNow(force);
+      }
+    } finally {
+      this.isRendering = false;
+    }
+  }
+
+  private seedBaselineTaskGraph(graph: HostTaskGraphSnapshot): void {
+    const waitingKeys = new Set<string>();
+    for (const node of graph.nodes) {
+      if (
+        isRefineTaskNode(node) &&
+        (node.status === "completed" || node.status === "failed")
+      ) {
+        this.notifiedRefineTaskIds.add(node.id);
+      }
+    }
+    for (const cp of extractPendingCheckpointsFromTaskGraph(graph)) {
+      waitingKeys.add(`${cp.runId}\0${cp.stepKey}`);
+    }
+    this.activeWaitingCheckpointKeys = waitingKeys;
+  }
+
+  private processStatusToasts(nextStatus: HostStatusSnapshot): void {
+    if (!this.hasSeenStatusUpdate) {
+      this.hasSeenStatusUpdate = true;
+      this.lastAccountedOverlayCount = nextStatus.sessionOverlayCount;
+      this.pendingOverlayBumpFromRefine = 0;
+      this.deferredOverlayDeltaDuringActiveRefine = 0;
+      return;
+    }
+    const delta = nextStatus.sessionOverlayCount - this.lastAccountedOverlayCount;
+    this.lastAccountedOverlayCount = nextStatus.sessionOverlayCount;
+    if (delta < 0) {
+      // Undo/restore decreased overlays; clear any pending refine bump credit.
+      this.pendingOverlayBumpFromRefine = 0;
+      this.deferredOverlayDeltaDuringActiveRefine = 0;
+      return;
+    }
+    if (delta === 0) {
+      return;
+    }
+    const absorbed = Math.min(delta, this.pendingOverlayBumpFromRefine);
+    this.pendingOverlayBumpFromRefine -= absorbed;
+    const remainingDelta = delta - absorbed;
+    if (remainingDelta <= 0) {
+      return;
+    }
+
+    const hasActiveRefine = this.taskGraph.nodes.some(
+      (n) => isRefineTaskNode(n) && (n.status === "running" || n.status === "pending"),
+    );
+    if (hasActiveRefine) {
+      // Defer generic overlay toast until active refine tasks settle so status-first
+      // delivery neither duplicates nor suppresses a refine task's specific toast.
+      this.deferredOverlayDeltaDuringActiveRefine += remainingDelta;
+      return;
+    }
+
+    this.emitGenericOverlayNotice(remainingDelta);
+  }
+
+  private emitGenericOverlayNotice(delta: number): void {
+    this.nextOverlayNoticeSeq += 1;
+    const noteLabel = delta === 1 ? "session note" : "session notes";
+    this.transcript.addNotice(
+      `Background refine.run() completed — +${delta} ${noteLabel} active (/harness diff)`,
+      `refine-overlay:${this.nextOverlayNoticeSeq}`,
+    );
+  }
+
+  private processTaskGraphToasts(nextTaskGraph: HostTaskGraphSnapshot): void {
+    for (const node of nextTaskGraph.nodes) {
+      if (!isRefineTaskNode(node)) {
+        continue;
+      }
+      if (node.status !== "completed" && node.status !== "failed") {
+        continue;
+      }
+      if (this.notifiedRefineTaskIds.has(node.id)) {
+        continue;
+      }
+      this.notifiedRefineTaskIds.add(node.id);
+
+      if (node.status === "failed") {
+        const reason = extractRefineFailureReason(node);
+        this.transcript.addNotice(
+          reason
+            ? `Background refine.run() failed: ${reason}`
+            : "Background refine.run() failed",
+          `refine:${node.id}`,
+        );
+        continue;
+      }
+
+      const rejectedReason =
+        typeof node.metadata?.rejectedReason === "string" &&
+        node.metadata.rejectedReason.trim().length > 0
+          ? node.metadata.rejectedReason.trim()
+          : undefined;
+      if (rejectedReason || node.metadata?.applied === false) {
+        this.transcript.addNotice(
+          rejectedReason
+            ? `Background refine.run() completed — no overlay (${rejectedReason})`
+            : "Background refine.run() completed — no overlay applied",
+          `refine:${node.id}`,
+        );
+        continue;
+      }
+
+      if (this.deferredOverlayDeltaDuringActiveRefine > 0) {
+        this.deferredOverlayDeltaDuringActiveRefine -= 1;
+      } else {
+        this.pendingOverlayBumpFromRefine += 1;
+      }
+      const overlayKey = extractRefineOverlayKey(node);
+      if (overlayKey) {
+        this.transcript.addNotice(
+          `Background refine.run() completed — overlay ${overlayKey} active (/harness diff)`,
+          `refine:${node.id}`,
+        );
+      } else if (this.status.sessionOverlayCount > 0) {
+        const noteLabel =
+          this.status.sessionOverlayCount === 1 ? "session note" : "session notes";
+        this.transcript.addNotice(
+          `Background refine.run() completed — ${this.status.sessionOverlayCount} ${noteLabel} active (/harness diff)`,
+          `refine:${node.id}`,
+        );
+      } else {
+        this.transcript.addNotice(
+          "Background refine.run() completed (/harness diff)",
+          `refine:${node.id}`,
+        );
+      }
+    }
+
+    const stillHasActiveRefine = nextTaskGraph.nodes.some(
+      (n) => isRefineTaskNode(n) && (n.status === "running" || n.status === "pending"),
+    );
+    if (!stillHasActiveRefine && this.deferredOverlayDeltaDuringActiveRefine > 0) {
+      const unaccounted = this.deferredOverlayDeltaDuringActiveRefine;
+      this.deferredOverlayDeltaDuringActiveRefine = 0;
+      this.emitGenericOverlayNotice(unaccounted);
+    }
+
+    const currentWaitingKeys = new Set<string>();
+    for (const cp of extractPendingCheckpointsFromTaskGraph(nextTaskGraph)) {
+      const dedupeKey = `${cp.runId}\0${cp.stepKey}`;
+      currentWaitingKeys.add(dedupeKey);
+      if (this.activeWaitingCheckpointKeys.has(dedupeKey)) {
+        continue;
+      }
+      this.nextCheckpointNoticeSeq += 1;
+      const name = (cp.label ?? "").trim() || cp.stepKey;
+      const text =
+        name.length > 0
+          ? `Checkpoint waiting: ${name} — press Ctrl+K to review`
+          : "Checkpoint waiting — press Ctrl+K to review";
+      this.transcript.addNotice(
+        text,
+        `checkpoint:${cp.runId}:${cp.stepKey}:${this.nextCheckpointNoticeSeq}`,
+      );
+    }
+    this.activeWaitingCheckpointKeys = currentWaitingKeys;
+  }
+
+  private collectConfigDiagnostics(): readonly string[] {
+    return [
+      ...this.themeManager.diagnostics,
+      ...this.keymapManager.diagnostics,
+    ];
+  }
+
+  private syncComponents(): void {
+    const theme = this.themeManager.theme;
+    const extraDiagnostics = this.collectConfigDiagnostics();
+
+    this.headerBar.update({
+      status: this.status,
+      taskGraph: this.taskGraph,
+      theme,
+      extraDiagnostics,
+    });
+    this.statusFooter.update({
+      status: this.status,
+      taskGraph: this.taskGraph,
+      theme,
+      extraDiagnostics,
+    });
+    this.transcript.update({
+      status: this.status,
+      theme,
+      ...(this.conversation !== undefined
+        ? { conversation: this.conversation }
+        : {}),
+    });
+    this.editorBar.setTheme(theme);
+    this.altDashboard.update({
+      status: this.status,
+      taskGraph: this.taskGraph,
+      theme,
+    });
+    if (this.activeDashboard) {
+      this.activeDashboard.setTheme?.(theme);
+      this.activeDashboard.updateStatus?.(this.status);
+      this.activeDashboard.updateTaskGraph?.(this.taskGraph);
+    }
+    if (this.activeOverlay) {
+      this.activeOverlay.component.setTheme?.(theme);
+      if (
+        this.activeOverlay.kind === "checkpoint-modal" &&
+        this.activeOverlay.component instanceof CheckpointModal
+      ) {
+        this.activeOverlay.component.updateFromTaskGraph(this.taskGraph);
+      }
+    }
+
+    this.syncProgramStatus();
+  }
+
+  private emitProgramStatus(status: {
+    readonly state: "idle" | "working" | "blocked" | "done" | "error" | "clear";
+    readonly app?: string;
+    readonly kind?: "permission" | "question" | "auth";
+    readonly message?: string;
+  }): void {
+    const key = `${status.state}:${status.kind ?? ""}:${status.message ?? ""}`;
+    if (key === this.lastProgramStatusKey) {
+      return;
+    }
+    this.lastProgramStatusKey = key;
+    this.terminal.setProgramStatus?.(status);
+  }
+
+  private syncProgramStatus(): void {
+    if (!this.running) {
+      return;
+    }
+    const hasPendingCheckpoint =
+      this.activeOverlay?.kind === "checkpoint-modal" ||
+      this.taskGraph.nodes.some((n) => n.status === "waiting_checkpoint");
+    if (hasPendingCheckpoint) {
+      this.emitProgramStatus({
+        state: "blocked",
+        app: "harsi",
+        kind: "permission",
+        message: "Awaiting checkpoint approval",
+      });
+      return;
+    }
+    const isWorking =
+      this.conversation?.isWorking === true ||
+      Boolean(this.conversation?.streamingText) ||
+      (this.conversation?.nestedTools.some((t) => t.status === "running") ?? false);
+    if (isWorking) {
+      this.emitProgramStatus({
+        state: "working",
+        app: "harsi",
+        message: `${this.status.role} · ${this.status.model}`,
+      });
+      return;
+    }
+    this.emitProgramStatus({
+      state: "idle",
+      app: "harsi",
+    });
+  }
+
+  private attachHostWatches(): void {
+    if (!this.hostClient) {
+      return;
+    }
+
+    // HostClient watches are already started inside host-client-impl; do not call .start() again.
+    this.statusWatch = this.hostClient.watchStatus((snapshot) => {
+      this.updateStatus(snapshot);
+    });
+    if (this.statusWatch.value !== undefined) {
+      this.status = this.statusWatch.value;
+      this.lastAccountedOverlayCount = this.status.sessionOverlayCount;
+    }
+
+    this.taskGraphWatch = this.hostClient.watchTaskGraph((snapshot) => {
+      this.updateTaskGraph(snapshot);
+    });
+    if (this.taskGraphWatch.value !== undefined) {
+      this.taskGraph = this.taskGraphWatch.value;
+      this.seedBaselineTaskGraph(this.taskGraph);
+    }
+
+    if (this.conversationId !== undefined) {
+      this.conversationWatch = this.hostClient.watchConversation(
+        this.conversationId,
+        (update) => {
+          this.updateConversation(update);
+        },
+      );
+      if (this.conversationWatch.value !== undefined) {
+        this.conversation = this.conversationWatch.value;
+      }
+    }
+
+    void this.refreshAutocompleteIndex();
+  }
+
+  private attachConfigListeners(): void {
+    this.unsubSlots = this.slots.onChange(() => {
+      this.autocomplete.rebuildIndex();
+      this.syncComponents();
+      this.renderNow();
+    });
+
+    this.unsubTheme = this.themeManager.onReload((result) => {
+      this.syncComponents();
+      this.renderNow();
+      this.onThemeReloadCallback?.(result);
+    });
+
+    this.unsubKeymap = this.keymapManager.onReload((result) => {
+      this.syncComponents();
+      this.renderNow();
+      this.onKeymapReloadCallback?.(result);
+    });
+  }
+
+  private attachInputListeners(): void {
+    this.unsubMainInput = this.mainScreen.addInputListener((data) => {
+      const scope: KeyScope = this.mainScreen.hasOverlay()
+        ? "overlay"
+        : this.mainScope;
+      if (isCtrlC(data) && this.onExitCallback) {
+        this.onExitCallback();
+        return { consume: true };
+      }
+      const action = this.keymapManager.resolveAction(data, scope);
+
+      if (scope === "overlay") {
+        if (action === "overlay.dismiss" || isEscapeKey(data)) {
+          if (this.activeOverlay?.component.handleEscape?.()) {
+            this.renderNow();
+            return { consume: true };
+          }
+          this.hideOverlay();
+          return { consume: true };
+        }
+        if (action) {
+          const handled = this.onAction?.({
+            action,
+            mode: "main",
+            scope,
+            rawInput: data,
+          });
+          if (handled) {
+            return { consume: true };
+          }
+          if (action === "palette.open") {
+            this.openCommandPalette();
+            return { consume: true };
+          }
+          if (action === "checkpoint.open") {
+            this.openCheckpointModal();
+            return { consume: true };
+          }
+        }
+        if (isCtrlM(data)) {
+          this.openModelSwitcher();
+          return { consume: true };
+        }
+        if (isCtrlR(data)) {
+          this.openRoleSwitcher();
+          return { consume: true };
+        }
+        if (isCtrlW(data)) {
+          this.hideOverlay();
+          this.openWorkflowDashboard();
+          return { consume: true };
+        }
+        if (isCtrlA(data)) {
+          this.hideOverlay();
+          this.openAgentsDashboard();
+          return { consume: true };
+        }
+        return undefined;
+      }
+
+      if (scope === "replCard") {
+        if (action) {
+          const handled = this.onAction?.({
+            action,
+            mode: "main",
+            scope,
+            rawInput: data,
+          });
+          if (handled) {
+            return { consume: true };
+          }
+        }
+        if (action === "repl.togglePython" || data === "\r" || data === "\n") {
+          if (this.transcript.toggleFocusedCardMode("python")) {
+            this.renderNow();
+          }
+          return { consume: true };
+        }
+        if (action === "repl.toggleDiff") {
+          if (this.transcript.toggleFocusedCardMode("diff")) {
+            this.renderNow();
+          }
+          return { consume: true };
+        }
+        if (action === "repl.toggleSpillover") {
+          if (this.transcript.toggleFocusedCardMode("spillover")) {
+            this.renderNow();
+          }
+          return { consume: true };
+        }
+        if (data === "\x1b" || action === "overlay.dismiss") {
+          this.focusEditor();
+          return { consume: true };
+        }
+        if (data === "\x1b[A" || data === "k") {
+          this.transcript.focusPreviousCard();
+          this.renderNow();
+          return { consume: true };
+        }
+        if (data === "\x1b[B" || data === "j") {
+          this.transcript.focusNextCard();
+          this.renderNow();
+          return { consume: true };
+        }
+        if (action === "palette.open") {
+          this.openCommandPalette();
+          return { consume: true };
+        }
+        if (action === "checkpoint.open") {
+          this.openCheckpointModal();
+          return { consume: true };
+        }
+        if (isCtrlM(data)) {
+          this.openModelSwitcher();
+          return { consume: true };
+        }
+        if (isCtrlR(data)) {
+          this.openRoleSwitcher();
+          return { consume: true };
+        }
+        if (isCtrlW(data)) {
+          this.openWorkflowDashboard();
+          return { consume: true };
+        }
+        if (isCtrlA(data)) {
+          this.openAgentsDashboard();
+          return { consume: true };
+        }
+        return undefined;
+      }
+
+      if (action) {
+        const handled = this.onAction?.({
+          action,
+          mode: "main",
+          scope,
+          rawInput: data,
+        });
+        if (handled) {
+          return { consume: true };
+        }
+      }
+      if (action === "palette.open") {
+        this.openCommandPalette();
+        return { consume: true };
+      }
+      if (action === "checkpoint.open") {
+        this.openCheckpointModal();
+        return { consume: true };
+      }
+      if (isCtrlM(data)) {
+        this.openModelSwitcher();
+        return { consume: true };
+      }
+      if (isCtrlR(data)) {
+        this.openRoleSwitcher();
+        return { consume: true };
+      }
+      if (isCtrlW(data)) {
+        this.openWorkflowDashboard();
+        return { consume: true };
+      }
+      if (isCtrlA(data)) {
+        this.openAgentsDashboard();
+        return { consume: true };
+      }
+      return undefined;
+    });
+
+    this.unsubAltInput = this.altScreen.addInputListener((data) => {
+      if (isCtrlC(data) && this.onExitCallback) {
+        this.onExitCallback();
+        return { consume: true };
+      }
+      const scope: KeyScope = "dashboard";
+      const action = this.keymapManager.resolveAction(data, scope);
+      if (action === "overlay.dismiss" || isEscapeKey(data)) {
+        if (this.activeDashboard?.handleEscape?.()) {
+          this.renderNow();
+          return { consume: true };
+        }
+        this.exitAltScreen();
+        return { consume: true };
+      }
+      if (isCtrlW(data)) {
+        this.openWorkflowDashboard();
+        return { consume: true };
+      }
+      if (isCtrlA(data)) {
+        this.openAgentsDashboard();
+        return { consume: true };
+      }
+      if (!action) {
+        return undefined;
+      }
+      const handled = this.onAction?.({
+        action,
+        mode: "alt",
+        scope,
+        rawInput: data,
+      });
+      return handled ? { consume: true } : undefined;
+    });
+  }
+}
