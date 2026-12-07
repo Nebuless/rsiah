@@ -401,6 +401,13 @@ export class CanaryMonitor {
         changedFiles: [],
         revertedCommitSha: headSha,
         reason: "MANUAL_UNDO",
+        ...(promo?.commitSha === headSha ? {
+          ...(promo.operationKind !== undefined ? { operationKind: promo.operationKind } : {}),
+          ...(promo.promptTokensBefore !== undefined ? { promptTokensBefore: promo.promptTokensBefore } : {}),
+          ...(promo.promptTokensAfter !== undefined ? { promptTokensAfter: promo.promptTokensAfter } : {}),
+          ...(promo.tokensPerTaskBefore !== undefined ? { tokensPerTaskBefore: promo.tokensPerTaskBefore } : {}),
+          ...(promo.tokensPerTaskAfter !== undefined ? { tokensPerTaskAfter: promo.tokensPerTaskAfter } : {}),
+        } : {}),
         provenance: {
           authorRole: "optimizer",
           timestamp: Date.now(),

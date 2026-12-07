@@ -11,11 +11,13 @@ import {
   createRegistry,
   fauxProvider,
   NodeExecutionEnv,
+  RsiSessionHarnessDoc,
   openSqliteHarness,
   pinTier3Digests,
   verifyTier3Digests,
 } from "@harsi/core";
 import { WorkflowsEngine } from "@harsi/workflows";
+import { classifyHarnessDiff } from "@harsi/guardrails";
 import {
   type CanaryEvent,
   CanaryMonitor,
@@ -123,6 +125,61 @@ describe("Deep-loop rsiOptimize & Composite ΔS", () => {
       const records = await new SimStore(piHome).listRecords();
       expect(records.filter((r) => r.operationKind === "prune")).toHaveLength(3);
     } finally { await workflows.close(); }
+  });
+
+  it("gates savings and commits compressed notes with normalized paths", async () => {
+    const piHome = await makeTempDir("harsi-prune-gate-");
+    const repoDir = await makeTempDir("harsi-prune-gate-repo-");
+    await initGitRepo(repoDir); await bootstrapHarsiHome(piHome);
+    const harnessDir = path.join(piHome, "harness");
+    await mkdir(path.join(harnessDir, "prompt/addenda"), { recursive: true });
+    await writeFile(path.join(harnessDir, "prompt/addenda/note.md"), "Long guidance");
+    await execFileAsync("git", ["add", "prompt/addenda/note.md"], { cwd: harnessDir });
+    await execFileAsync("git", ["commit", "-m", "Add note"], { cwd: harnessDir });
+    const workflows = new WorkflowsEngine({ piHome, repoDir, defaultModel: { provider: "faux", modelId: "faux-model" } });
+    const baseline = { gatePass: 1, replErrorRate: 0, turns: 4, cost: 1, promptTokens: 1000, tokensPerTask: 500 };
+    try {
+      for (const [name, promptTokens, errorRate, expected] of [["small", 990, 0, "rejected"], ["errors", 900, 0.1, "rejected"], ["compress", 900, 0, "promoted"]] as const) {
+        workflows.defineWorkflowFunction({ name, execute: createRsiOptimizeWorkflow({ piHome, workspaceDir: repoDir, mode: "sequential", candidateCount: 1, enablePruning: false, baseline,
+          proposer: () => ({ id: name, rootCauseId: name, summary: "Compress", rationale: "Reduce", predictedOutcome: "Smaller", targetPath: "./prompt/addenda/note.md", action: "prune", content: "Concise guidance" }),
+          evaluator: () => ({ candidate: { gatePass: 1, replErrorRate: errorRate, turns: 4, cost: 1, promptTokens }, regressionPassed: 1, regressionTotal: 1, observedOutcome: name }),
+        }).execute });
+        const result = await workflows.executeDirect<RsiOptimizeResult>({ runId: name, workflowName: name, input: { piHome, workspaceDir: repoDir } });
+        expect(result.status).toBe(expected);
+      }
+      expect(await readFile(path.join(harnessDir, "prompt/addenda/note.md"), "utf8")).toBe("Concise guidance");
+    } finally { await workflows.close(); }
+  });
+
+  it("classifies only valid session overlay keys as Tier 1", () => {
+    expect(classifyHarnessDiff({ entries: [{ path: "./session-overlay/note-1" }] })).toMatchObject({ allowed: true, tier: 1 });
+    for (const path of ["session-overlay/../core.md", "session-overlay/bad key", "session-overlay/nested/note"]) {
+      expect(classifyHarnessDiff({ entries: [{ path }] }).allowed).toBe(false);
+    }
+  });
+
+  it("proposes and promotes session overlay deletion in its conversation document", async () => {
+    const piHome = await makeTempDir("harsi-overlay-prune-");
+    const repoDir = await makeTempDir("harsi-overlay-repo-");
+    await initGitRepo(repoDir); await bootstrapHarsiHome(piHome);
+    const faux = fauxProvider({ models: [{ id: "faux-overlay", name: "Faux" }] });
+    const models = createModels(); models.setProvider(faux.provider);
+    const registry = createRegistry();
+    const { harness } = await openSqliteHarness(path.join(piHome, "overlay.sqlite"), { models, registry, env: async (target) => new NodeExecutionEnv({ cwd: target.cwd ?? repoDir }) }, BACKGROUND_CONTEXT);
+    const workflows = new WorkflowsEngine({ piHome, repoDir, defaultModel: { provider: faux.provider.id, modelId: "faux-overlay" } });
+    try {
+      const conv = await harness.root(BACKGROUND_CONTEXT);
+      const notes = ["[first] Duplicate", "[second] Duplicate"];
+      await harness.commit(async (tx) => { (await tx.doc(RsiSessionHarnessDoc, conv.id)).tier1OverlayNotes = notes; }, BACKGROUND_CONTEXT);
+      expect((await proposePruningCandidates(path.join(piHome, "harness"), "rc", notes)).map((p) => p.targetPath)).toContain("session-overlay/second");
+      const baseline = { gatePass: 1, replErrorRate: 0, turns: 4, cost: 1, promptTokens: 1000 };
+      workflows.defineWorkflowFunction({ name: "overlay", execute: createRsiOptimizeWorkflow({ piHome, workspaceDir: repoDir, harness, sourceConvId: String(conv.id), mode: "sequential", candidateCount: 0, baseline,
+        evaluator: ({ tier1OverlayNotes }) => { expect(tier1OverlayNotes).toEqual([notes[0]]); return { candidate: { ...baseline, promptTokens: 900 }, regressionPassed: 1, regressionTotal: 1, observedOutcome: "deleted" }; },
+      }).execute });
+      const result = await workflows.executeDirect<RsiOptimizeResult>({ runId: "overlay", workflowName: "overlay", input: { piHome, workspaceDir: repoDir } });
+      expect(result.status).toBe("promoted");
+      expect((await harness.snapshot(RsiSessionHarnessDoc, conv.id, BACKGROUND_CONTEXT))?.tier1OverlayNotes).toEqual([notes[0]]);
+    } finally { await harness.close(BACKGROUND_CONTEXT); await workflows.close(); }
   });
 
   it("computes the exact Section 8.2 composite ΔS formula", () => {
@@ -648,6 +705,7 @@ describe("Scoped Cross-Session CanaryMonitor", () => {
 
     canary.trackPromotion({
       commitSha,
+      operationKind: "prune", promptTokensBefore: 1000, promptTokensAfter: 900, tokensPerTaskBefore: 500, tokensPerTaskAfter: 450,
       rootCauseId: "rc-canary",
       tier: 1,
       baselineErrorRate: 0.05,
@@ -713,6 +771,15 @@ describe("Scoped Cross-Session CanaryMonitor", () => {
     expect(records).toHaveLength(1);
     expect(records[0]!.outcome).toBe("reverted");
     expect(records[0]!.revertedCommitSha).toBe(commitSha);
+    expect(records[0]).toMatchObject({ operationKind: "prune", promptTokensBefore: 1000, promptTokensAfter: 900, tokensPerTaskBefore: 500, tokensPerTaskAfter: 450 });
+
+    await writeFile(path.join(harnessDir, "prompt", "notes.md"), "Manual prune");
+    await execFileAsync("git", ["add", "prompt/notes.md"], { cwd: harnessDir });
+    await execFileAsync("git", ["commit", "-m", "Manual prune"], { cwd: harnessDir });
+    const manualSha = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: harnessDir })).stdout.trim();
+    canary.trackPromotion({ commitSha: manualSha, rootCauseId: "manual-prune", tier: 1, baselineErrorRate: 0, promotedAt: Date.now(), operationKind: "prune", promptTokensBefore: 1000, promptTokensAfter: 900, tokensPerTaskBefore: 500, tokensPerTaskAfter: 450 });
+    await canary.undoLastHarnessEdit(true);
+    expect((await simStore.listRecords()).at(-1)).toMatchObject({ outcome: "reverted", operationKind: "prune", promptTokensBefore: 1000, promptTokensAfter: 900, tokensPerTaskBefore: 500, tokensPerTaskAfter: 450 });
 
     expect(canary.isRsiPaused()).toBe(false);
     canary.setRsiPaused(true);

@@ -9,6 +9,7 @@ import {
   type EntryId,
   type Harness,
   pinTier3Digests,
+  RsiSessionHarnessDoc,
   type RsiFrictionEvent,
   Tier3IntegrityError,
   type Tier3Pin,
@@ -30,6 +31,7 @@ import {
   type WorkflowFunctionDefinition,
   type WorkflowsEngine,
 } from "@harsi/workflows";
+import { editOverlayNote, overlayKey, RsiFastLoopDoc } from "./fast-loop.js";
 import { type CanaryMonitor } from "./canary.js";
 import { type SimRecord, SimStore } from "./sim-store.js";
 
@@ -54,6 +56,7 @@ export interface RegressionCase {
     readonly harnessProbeDir: string;
     readonly workspaceProbeDir: string;
     readonly proposal: RsiProposal;
+    readonly tier1OverlayNotes?: readonly string[];
     readonly sandboxBackend?: SandboxBackend;
     readonly sandboxArgs?: readonly string[];
     readonly sandboxProfile?: string;
@@ -89,6 +92,7 @@ export interface ProbeContext {
   readonly workspaceProbeDir: string;
   readonly forkedConvId?: string;
   readonly sandboxBackend: SandboxBackend;
+  readonly tier1OverlayNotes?: readonly string[];
   readonly sandboxArgs?: readonly string[];
   readonly sandboxProfile?: string;
 }
@@ -105,6 +109,7 @@ export interface RsiOptimizeInput {
   readonly piHome: string;
   readonly workspaceDir: string;
   readonly sourceConvId?: string;
+  readonly tier1OverlayNotes?: readonly string[];
   readonly preFailureEntryId?: string;
   readonly frictionEvents?: readonly RsiFrictionEvent[];
   readonly rootCauseId?: string;
@@ -296,13 +301,14 @@ function isPruning(proposal: RsiProposal): boolean {
 }
 
 function isPruningPath(targetPath: string): boolean {
-  return /^(prompt\/addenda|tools\/guidance)\/.+/.test(targetPath);
+  return /^(prompt\/addenda|tools\/guidance|session-overlay)\/.+/.test(targetPath.replace(/\\/g, "/").replace(/^\.\//, ""));
 }
 
 /** Find duplicate or oversized file-backed Tier-1 notes for measured ablation. */
 export async function proposePruningCandidates(
   harnessDir: string,
   rootCauseId = "rc_prompt_pruning",
+  overlayNotes: readonly string[] = [],
 ): Promise<RsiProposal[]> {
   const files: string[] = [];
   const walk = async (dir: string): Promise<void> => {
@@ -319,12 +325,14 @@ export async function proposePruningCandidates(
   await walk("tools/guidance");
   const seen = new Set<string>();
   const proposals: RsiProposal[] = [];
-  for (const targetPath of files) {
-    const content = await readFile(path.join(harnessDir, targetPath), "utf8");
+  const notes = await Promise.all(files.map(async (targetPath) => ({ targetPath, content: await readFile(path.join(harnessDir, targetPath), "utf8") })));
+  notes.push(...overlayNotes.map((content, i) => ({ targetPath: `session-overlay/${overlayKey(content, i)}`, content: content.replace(/^\[[^\]]+\]\s*/, "") })).filter(({ targetPath }) => /^session-overlay\/[A-Za-z0-9_-]+$/.test(targetPath)));
+  for (const { targetPath, content } of notes) {
     const normalized = content.trim();
     const duplicate = seen.has(normalized);
     seen.add(normalized);
-    if (!duplicate && normalized.length < 2000 && normalized.length > 0) continue;
+    const maxLength = targetPath.startsWith("session-overlay/") ? 1000 : 2000;
+    if (!duplicate && normalized.length < maxLength && normalized.length > 0) continue;
     proposals.push({
       id: `prune_${proposals.length}`, rootCauseId,
       summary: `Remove ${duplicate ? "redundant" : "oversized or empty"} guidance ${targetPath}`,
@@ -407,7 +415,7 @@ async function applyProposalToDir(
   harnessRoot: string,
   proposal: RsiProposal,
 ): Promise<void> {
-  const resolved = path.resolve(harnessRoot, proposal.targetPath);
+  const resolved = path.resolve(harnessRoot, proposal.targetPath.replace(/\\/g, "/"));
   if (!resolved.startsWith(path.resolve(harnessRoot) + path.sep)) {
     throw new Error(`Invalid harness target path: ${proposal.targetPath}`);
   }
@@ -519,9 +527,12 @@ export async function executeRsiOptimize(
     }
   }
 
+  const convId = input.sourceConvId ? Number(input.sourceConvId) as Parameters<Harness["conversation"]>[0] : undefined;
+  const overlayNotes = input.tier1OverlayNotes ?? (input.harness && convId !== undefined ? (await input.harness.snapshot(RsiSessionHarnessDoc, convId, BACKGROUND_CONTEXT))?.tier1OverlayNotes : undefined) ?? [];
+
   if (input.enablePruning !== false) {
     const pruning = await wfCtx.step<RsiProposal[]>("propose_pruning", {}, async () => ({
-      value: await proposePruningCandidates(harnessDir, diagnosis.rootCauseId),
+      value: await proposePruningCandidates(harnessDir, diagnosis.rootCauseId, overlayNotes),
     }));
     proposals.push(...pruning);
   }
@@ -560,7 +571,15 @@ export async function executeRsiOptimize(
         }
 
         // Apply candidate harness edit ONLY inside the isolated probe directory.
-        await applyProposalToDir(probeHarnessDir, proposal);
+        const overlayPath = proposal.targetPath.replace(/\\/g, "/").replace(/^\.\//, "");
+        const overlay = overlayPath.startsWith("session-overlay/");
+        const probeNotes = [...overlayNotes];
+        if (overlay) {
+          const index = probeNotes.findIndex((note, i) => overlayKey(note, i) === overlayPath.slice("session-overlay/".length));
+          if (index < 0) throw new Error(`Session overlay note not found: ${overlayPath}`);
+          if (proposal.action === "delete") probeNotes.splice(index, 1);
+          else probeNotes[index] = `[${overlayPath.slice("session-overlay/".length)}] ${proposal.content}`;
+        } else await applyProposalToDir(probeHarnessDir, proposal);
 
         // Fork conversation at pre-failure entry ID when available.
         if (input.harness && input.sourceConvId && input.preFailureEntryId) {
@@ -577,6 +596,13 @@ export async function executeRsiOptimize(
               BACKGROUND_CONTEXT,
             );
             forkedConvId = String(forked.id);
+            if (overlay) {
+              await input.harness.commit(async (tx) => {
+                const session = await tx.doc(RsiSessionHarnessDoc, forked.id);
+                session.tier1OverlayNotes = [...probeNotes];
+                session.updatedAt = Date.now();
+              }, BACKGROUND_CONTEXT);
+            }
           }
         }
 
@@ -606,6 +632,7 @@ export async function executeRsiOptimize(
             diagnosis,
             harnessProbeDir: probeHarnessDir,
             workspaceProbeDir,
+            tier1OverlayNotes: probeNotes,
             ...(forkedConvId !== undefined ? { forkedConvId } : {}),
             sandboxBackend,
             ...(sandboxArgs !== undefined ? { sandboxArgs } : {}),
@@ -621,6 +648,7 @@ export async function executeRsiOptimize(
               harnessProbeDir: probeHarnessDir,
               workspaceProbeDir,
               proposal,
+              tier1OverlayNotes: probeNotes,
               sandboxBackend,
               ...(sandboxArgs !== undefined ? { sandboxArgs } : {}),
               ...(sandboxProfile !== undefined ? { sandboxProfile } : {}),
@@ -781,8 +809,9 @@ export async function executeRsiOptimize(
         ) {
           rejectReason = `REGRESSION_FAILED: passed ${evalResult.regressionPassed}/${evalResult.regressionTotal} (gatePass=${evalResult.candidate.gatePass})`;
         } else if (!Number.isFinite(scoreDelta) || (scoreDelta <= 0 && !(isPruning(proposal) && (() => {
-          const before = baseline.tokensPerTask ?? baseline.promptTokens;
-          const after = baseline.tokensPerTask !== undefined ? evalResult.candidate.tokensPerTask : evalResult.candidate.promptTokens;
+          const useTaskTokens = baseline.tokensPerTask !== undefined && evalResult.candidate.tokensPerTask !== undefined;
+          const before = useTaskTokens ? baseline.tokensPerTask : baseline.promptTokens;
+          const after = useTaskTokens ? evalResult.candidate.tokensPerTask : evalResult.candidate.promptTokens;
           const ratio = input.minTokenSavingsRatio ?? 0.03;
           return before !== undefined && after !== undefined && Number.isFinite(before) && Number.isFinite(after) && before > 0 && after >= 0 && after < before && Number.isFinite(ratio) && ratio >= 0 && (before - after) / before >= ratio && evalResult.candidate.replErrorRate <= baseline.replErrorRate;
         })()))) {
@@ -965,12 +994,23 @@ export async function executeRsiOptimize(
     "commit_and_log",
     { targetPath: selected.proposal.targetPath, tier: selected.tier },
     async () => {
-      await applyProposalToDir(harnessDir, selected.proposal);
+      const normalizedTarget = selected.proposal.targetPath.replace(/\\/g, "/").replace(/^\.\//, "");
+      const overlay = normalizedTarget.startsWith("session-overlay/");
+      if (overlay) {
+        if (!input.harness || convId === undefined) throw new Error("Session overlay promotion requires harness and sourceConvId");
+        await input.harness.commit(async (tx) => {
+          const session = await tx.doc(RsiSessionHarnessDoc, convId);
+          const key = normalizedTarget.slice("session-overlay/".length);
+          const index = session.tier1OverlayNotes.findIndex((note, i) => overlayKey(note, i) === key);
+          if (index < 0 || session.tier1OverlayNotes[index] !== overlayNotes.find((note, i) => overlayKey(note, i) === key)) throw new Error("Session overlay changed during probe");
+          editOverlayNote(await tx.doc(RsiFastLoopDoc, convId), session, key, selected.proposal.action === "delete" ? null : selected.proposal.content, Date.now());
+        }, BACKGROUND_CONTEXT);
+      } else await applyProposalToDir(harnessDir, selected.proposal);
 
-      const harnessIsGit = await isGitRepo(harnessDir);
+      const harnessIsGit = !overlay && await isGitRepo(harnessDir);
       let commitSha = `local_${Date.now()}`;
       if (harnessIsGit) {
-        await runGit(harnessDir, ["add", "--all", "--", selected.proposal.targetPath]);
+        await runGit(harnessDir, ["add", "--all", "--", normalizedTarget]);
         const subject = `rsi(tier-${selected.tier}): ${selected.proposal.summary}`;
         const trailers = [
           `Harsi-RSI-Tier: ${selected.tier}`,
@@ -1014,7 +1054,7 @@ export async function executeRsiOptimize(
         },
       });
 
-      if (input.canary) {
+      if (input.canary && !overlay) {
         input.canary.trackPromotion({
           commitSha,
           ...pruningMetrics(selected.proposal, baseline, selected.evalResult.candidate),
