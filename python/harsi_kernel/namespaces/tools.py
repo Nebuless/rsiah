@@ -447,7 +447,7 @@ class _ToolsListArgs(StrictArgsModel):
 
 
 class _ToolsDescribeArgs(StrictArgsModel):
-    qualified_name: str = Field(min_length=1)
+    qualified_name: str
 
 
 def _append_unique(dst: list[str], items: list[str] | tuple[str, ...], limit: int = 4) -> None:

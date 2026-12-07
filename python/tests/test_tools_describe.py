@@ -222,10 +222,11 @@ class ToolsDescribeTests(unittest.TestCase):
         self.assertIn('tools.describe("sh")', msg)
 
         describe_only = _make_tools(allowed={"tools.describe"})
-        with self.assertRaises(ToolArgumentError) as empty_ctx:
-            describe_only.describe("   ")
-        self.assertNotIn("fs.read", str(empty_ctx.exception))
-        self.assertIn('tools.describe("tools.describe")', str(empty_ctx.exception))
+        for bad_input in ("", "   "):
+            with self.assertRaises(ToolArgumentError) as empty_ctx:
+                describe_only.describe(bad_input)
+            self.assertNotIn("fs.read", str(empty_ctx.exception))
+            self.assertIn('tools.describe("tools.describe")', str(empty_ctx.exception))
 
         with self.assertRaises(ToolArgumentError) as none_ctx:
             describe_only.describe("zzzzzz_no_match")
