@@ -645,16 +645,23 @@ function insertPreferredCatalogEntry(
   const wasExact = exactKeys.has(key);
   if (isExact) {
     exactKeys.add(key);
-    if (
-      !existing ||
-      (!wasExact && (Boolean(candidate.cost) || !existing.cost)) ||
-      (!existing.cost && Boolean(candidate.cost))
-    ) {
+    if (!existing) {
+      index.set(key, candidate);
+    } else if (!wasExact) {
+      if (candidate.cost || !existing.cost) {
+        index.set(key, candidate);
+      } else {
+        index.set(key, { ...candidate, cost: { ...existing.cost } });
+      }
+    } else if (!existing.cost && candidate.cost) {
       index.set(key, candidate);
     }
     return;
   }
   if (wasExact && existing) {
+    if (!existing.cost && candidate.cost) {
+      index.set(key, { ...existing, cost: { ...candidate.cost } });
+    }
     return;
   }
   if (!existing || (!existing.cost && Boolean(candidate.cost))) {
@@ -667,20 +674,37 @@ function indexModelsDevCatalog(
 ): Map<string, CustomModelConfig> {
   const index = new Map<string, CustomModelConfig>();
   const exactKeys = new Set<string>();
-  if (typeof rawCatalog !== "object" || rawCatalog === null) {
+  if (typeof rawCatalog !== "object" || rawCatalog === null || Array.isArray(rawCatalog)) {
     return index;
   }
   for (const [providerKey, providerBlock] of Object.entries(
     rawCatalog as Readonly<Record<string, ModelsDevProviderEntry>>,
   )) {
-    if (!providerBlock || typeof providerBlock.models !== "object") {
+    if (
+      !providerBlock ||
+      typeof providerBlock !== "object" ||
+      Array.isArray(providerBlock) ||
+      typeof providerBlock.models !== "object" ||
+      providerBlock.models === null ||
+      Array.isArray(providerBlock.models)
+    ) {
       continue;
     }
     for (const [modelId, meta] of Object.entries(providerBlock.models)) {
-      if (!meta || typeof meta !== "object") {
+      if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
         continue;
       }
       const candidate = toCatalogModelConfig(modelId, meta);
+      const hasUsefulMeta =
+        candidate.name !== undefined ||
+        candidate.reasoning !== undefined ||
+        candidate.contextWindow !== undefined ||
+        candidate.maxTokens !== undefined ||
+        candidate.cost !== undefined ||
+        (candidate.input !== undefined && candidate.input.length > 0);
+      if (!hasUsefulMeta) {
+        continue;
+      }
       insertPreferredCatalogEntry(index, exactKeys, modelId, candidate, true);
 
       if (providerKey && !modelId.startsWith(`${providerKey}/`)) {
