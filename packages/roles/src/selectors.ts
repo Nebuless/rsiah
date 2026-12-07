@@ -17,6 +17,7 @@ export const DEFAULT_ORCHESTRATION_NAMESPACES: readonly string[] = [
   "wf",
   "subagents",
   "harness",
+  "refine",
   "compact",
 ];
 
