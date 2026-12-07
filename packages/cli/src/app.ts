@@ -483,6 +483,7 @@ export class HarsiTuiApp {
   private lastAccountedOverlayCount = 0;
   private hasSeenStatusUpdate = false;
   private pendingOverlayBumpFromRefine = 0;
+  private statusOverlayBumpsDuringActiveRefine = 0;
   private nextOverlayNoticeSeq = 0;
 
   private status: HostStatusSnapshot;
@@ -1384,6 +1385,7 @@ export class HarsiTuiApp {
       this.hasSeenStatusUpdate = true;
       this.lastAccountedOverlayCount = nextStatus.sessionOverlayCount;
       this.pendingOverlayBumpFromRefine = 0;
+      this.statusOverlayBumpsDuringActiveRefine = 0;
       return;
     }
     const delta = nextStatus.sessionOverlayCount - this.lastAccountedOverlayCount;
@@ -1391,6 +1393,7 @@ export class HarsiTuiApp {
     if (delta < 0) {
       // Undo/restore decreased overlays; clear any pending refine bump credit.
       this.pendingOverlayBumpFromRefine = 0;
+      this.statusOverlayBumpsDuringActiveRefine = 0;
       return;
     }
     if (delta === 0) {
@@ -1401,6 +1404,13 @@ export class HarsiTuiApp {
     const remainingDelta = delta - absorbed;
     if (remainingDelta <= 0) {
       return;
+    }
+
+    const hasActiveRefine = this.taskGraph.nodes.some(
+      (n) => isRefineTaskNode(n) && (n.status === "running" || n.status === "pending"),
+    );
+    if (hasActiveRefine) {
+      this.statusOverlayBumpsDuringActiveRefine += remainingDelta;
     }
 
     this.nextOverlayNoticeSeq += 1;
@@ -1447,6 +1457,13 @@ export class HarsiTuiApp {
             : "Background refine.run() completed — no overlay applied",
           `refine:${node.id}`,
         );
+        continue;
+      }
+
+      if (this.statusOverlayBumpsDuringActiveRefine > 0) {
+        // Status update already surfaced the overlay toast while this refine task was active;
+        // avoid emitting a duplicate success toast or reserving another credit.
+        this.statusOverlayBumpsDuringActiveRefine -= 1;
         continue;
       }
 

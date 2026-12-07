@@ -706,18 +706,45 @@ export function createHarsiHostClient(
 
       const resolveCheckpointMetadata = (
         stepKey: string,
+        taskId?: string,
       ): { readonly runId: string; readonly stepKey: string; readonly label?: string } => {
         try {
           const journal = options.workflows?.journal;
           const runs = journal ? journal.listRuns() : [];
-          for (const run of runs) {
-            const steps = journal!.listSteps(run.runId);
-            const matched = steps.find(
-              (s) =>
-                s.stepKey === stepKey ||
-                s.stepKey === `checkpoint:${stepKey}` ||
-                `checkpoint:${s.stepKey}` === stepKey,
+          const findMatchingStep = (runId: string) => {
+            const steps = journal!.listSteps(runId);
+            return (
+              steps.find(
+                (s) =>
+                  s.status !== "completed" &&
+                  (s.stepKey === stepKey ||
+                    s.stepKey === `checkpoint:${stepKey}` ||
+                    `checkpoint:${s.stepKey}` === stepKey),
+              ) ??
+              steps.find(
+                (s) =>
+                  s.stepKey === stepKey ||
+                  s.stepKey === `checkpoint:${stepKey}` ||
+                  `checkpoint:${s.stepKey}` === stepKey,
+              )
             );
+          };
+
+          // 1. Exact workflow task ID match first (disambiguates repeated checkpoint names)
+          const exactRun = taskId
+            ? runs.find((run) => run.taskId !== null && String(run.taskId) === taskId)
+            : undefined;
+          const orderedRuns = exactRun
+            ? [exactRun, ...runs.filter((r) => r.runId !== exactRun.runId)]
+            : [...runs].sort((a, b) => {
+                const aWait = a.status === "waiting_checkpoint" ? 1 : 0;
+                const bWait = b.status === "waiting_checkpoint" ? 1 : 0;
+                if (aWait !== bWait) return bWait - aWait;
+                return b.updatedAt - a.updatedAt;
+              });
+
+          for (const run of orderedRuns) {
+            const matched = findMatchingStep(run.runId);
             if (matched) {
               const displayName = stepKey.startsWith("checkpoint:")
                 ? stepKey.slice("checkpoint:".length)
@@ -776,7 +803,7 @@ export function createHarsiHostClient(
           }
 
           if (checkpointKey) {
-            const cpMeta = resolveCheckpointMetadata(checkpointKey);
+            const cpMeta = resolveCheckpointMetadata(checkpointKey, id);
             nodes.push({
               id,
               kind: "checkpoint",
@@ -809,37 +836,59 @@ export function createHarsiHostClient(
           liveRefineTasks.delete(id);
           if (!settledRefineNodes.has(id)) {
             let terminalStatus: HostTaskGraphNode["status"] = "completed";
-            let errorMessage: string | undefined;
+            const metadata: Record<string, unknown> = {};
             try {
-              const settled = await (
-                options.harness as unknown as {
-                  settledTask?: (
-                    taskId: unknown,
-                    context: unknown,
-                  ) => Promise<
-                    | {
-                        readonly outcome?: {
-                          readonly status?: string;
-                          readonly error?: unknown;
-                        };
-                      }
-                    | undefined
-                  >;
-                }
-              ).settledTask?.(Number(id), callCtx);
-              if (settled?.outcome?.status === "failed") {
+              const taskRecord = await options.harness.getTask(
+                Number(id) as Parameters<typeof options.harness.getTask>[0],
+                callCtx,
+              );
+              const state = taskRecord?.state as
+                | {
+                    readonly status?: string;
+                    readonly outcome?: {
+                      readonly status?: string;
+                      readonly error?: unknown;
+                      readonly value?: unknown;
+                    };
+                  }
+                | undefined;
+              const outcome = state?.outcome;
+              if (outcome?.status === "failed") {
                 terminalStatus = "failed";
-                errorMessage =
-                  settled.outcome.error instanceof Error
-                    ? settled.outcome.error.message
-                    : typeof settled.outcome.error === "string"
-                      ? settled.outcome.error
-                      : undefined;
-              } else if (settled?.outcome?.status === "aborted") {
+                const err = outcome.error;
+                const msg =
+                  err instanceof Error
+                    ? err.message
+                    : typeof err === "string"
+                      ? err
+                      : typeof err === "object" &&
+                          err !== null &&
+                          typeof (err as { message?: unknown }).message === "string"
+                        ? (err as { message: string }).message
+                        : undefined;
+                if (msg) {
+                  metadata.error = msg;
+                }
+              } else if (outcome?.status === "aborted") {
                 terminalStatus = "stopped";
+              } else if (
+                outcome?.status === "completed" &&
+                typeof outcome.value === "object" &&
+                outcome.value !== null
+              ) {
+                const val = outcome.value as Record<string, unknown>;
+                if (typeof val.applied === "boolean") {
+                  metadata.applied = val.applied;
+                }
+                if (typeof val.overlayKey === "string") {
+                  metadata.overlayKey = val.overlayKey;
+                }
+                if (typeof val.rejectedReason === "string") {
+                  metadata.rejectedReason = val.rejectedReason;
+                }
               }
             } catch {
-              // Keep default completed status if settledTask is unavailable
+              // Keep default completed status if getTask is unavailable
             }
             settledRefineNodes.set(id, {
               id,
@@ -847,7 +896,7 @@ export function createHarsiHostClient(
               label: meta.label,
               status: terminalStatus,
               startedAt: meta.startedAt,
-              ...(errorMessage ? { metadata: { error: errorMessage } } : {}),
+              ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
             });
           }
         }
