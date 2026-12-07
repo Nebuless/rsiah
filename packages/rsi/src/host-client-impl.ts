@@ -8,6 +8,7 @@ import {
   type Context,
   type ContextPreviewResult,
   type ConversationId,
+  type ConversationView,
   type CustomProviderCommand,
   GoalDoc,
   type Harness,
@@ -16,6 +17,8 @@ import {
   type HostStatusSnapshot,
   type HostTaskGraphNode,
   type HostTaskGraphSnapshot,
+  LiveDoc,
+  type LiveState,
   type ModelProfileTier,
   RsiSessionHarnessDoc,
   type SimRecordSummary,
@@ -60,6 +63,7 @@ export interface HarsiHostClientOptions {
   readonly activeConversationId?: ConversationId;
   readonly initialModel?: string;
   readonly initialModelProfile?: ModelProfileTier;
+  readonly noSandbox?: boolean;
   readonly context?: Context;
   readonly engramTopics?: () => Promise<readonly string[]> | readonly string[];
   readonly onAutonomousCommand?: (
@@ -414,7 +418,11 @@ export function createHarsiHostClient(
     const usage = await options.harness.usage(ctx);
     const harnessSha =
       sessionDoc?.activeCommitSha ?? (await readHeadSha(harnessDir));
-    const backend = await detectSandboxBackend();
+    const sandboxMode: "enforced" | "disabled" = options.noSandbox
+      ? "disabled"
+      : (await detectSandboxBackend()) === "none"
+        ? "disabled"
+        : "enforced";
     const preview = await previewContext(activeConvId);
 
     return {
@@ -423,7 +431,7 @@ export function createHarsiHostClient(
       modelProfile: activeModelProfile,
       harnessSha,
       sessionOverlayCount: sessionDoc?.tier1OverlayNotes.length ?? 0,
-      sandboxMode: backend === "none" ? "disabled" : "enforced",
+      sandboxMode,
       rsiPaused: options.canary.isRsiPaused(),
       usageUsd: sumUsageUsd(usage),
       contextTokens: preview.totalTokens,
@@ -483,19 +491,60 @@ export function createHarsiHostClient(
         if (stopped || call.kind !== "value") {
           return;
         }
+        const view = call.value as ConversationView | undefined;
+        const live = view?.docs?.[LiveDoc.definition.kind] as
+          | LiveState
+          | undefined;
         const page = await conv.entries({ order: "ascending" }, 100, undefined, callCtx);
+
+        let streamingText = "";
+        const genMsg = live?.generation?.message;
+        if (genMsg && Array.isArray(genMsg.content)) {
+          for (const part of genMsg.content) {
+            if (
+              part &&
+              typeof part === "object" &&
+              part.type === "text" &&
+              typeof part.text === "string"
+            ) {
+              streamingText += part.text;
+            }
+          }
+        }
+
+        const nestedTools: HostConversationUpdate["nestedTools"] = (
+          live?.nestedTools ?? []
+        ).map((slot) => ({
+          callId: slot.callId,
+          name: slot.name,
+          status: slot.summary?.isError ? "error" : slot.status,
+        }));
+
+        const turnError =
+          live?.runFailure !== undefined
+            ? live.runFailure.detail
+              ? `${live.runFailure.reason}: ${live.runFailure.detail}`
+              : live.runFailure.reason
+            : live?.compactionFailure?.error ??
+              (typeof genMsg?.errorMessage === "string" && genMsg.errorMessage.length > 0
+                ? genMsg.errorMessage
+                : undefined);
+
         const update: HostConversationUpdate = {
           conversationId: convId,
           entries: page.items.map((entry) => ({
             id: entry.id,
             ...(entry.model?.[0] !== undefined ? { message: entry.model[0] } : {}),
           })),
-          nestedTools: [],
+          ...(streamingText.length > 0 ? { streamingText } : {}),
+          ...(turnError !== undefined ? { turnError } : {}),
+          nestedTools,
         };
         watch.advance(
           { kind: "value", value: update, ops: [], retired: false },
           callCtx,
         );
+        void emitStatus();
       });
     })();
 
@@ -567,7 +616,7 @@ export function createHarsiHostClient(
       modelProfile: activeModelProfile,
       harnessSha: "uncommitted",
       sessionOverlayCount: 0,
-      sandboxMode: "enforced",
+      sandboxMode: options.noSandbox ? "disabled" : "enforced",
       rsiPaused: options.canary.isRsiPaused(),
       usageUsd: 0,
       contextTokens: 0,

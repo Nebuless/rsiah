@@ -2,13 +2,16 @@ import os from "node:os";
 import path from "node:path";
 import type {
   AutocompleteIndex,
+  ContextPreviewResult,
   ConversationId,
   HarsiHostClient,
   HostConversationUpdate,
   HostStatusSnapshot,
   HostTaskGraphSnapshot,
+  SimRecordSummary,
   WatchHandle,
 } from "@harsi/core";
+import { Watch } from "@harsi/core";
 import {
   CommandDispatcher,
   type CommandDispatchResult,
@@ -24,6 +27,11 @@ import {
   createEmptyTaskGraph,
 } from "./components/status-footer.js";
 import { TranscriptView } from "./components/transcript.js";
+import { AgentsDashboard } from "./dashboards/agents-dashboard.js";
+import { ContextInspectorDashboard } from "./dashboards/context-inspector.js";
+import type { DashboardComponent } from "./dashboards/shared.js";
+import { SimInspectorDashboard } from "./dashboards/sim-inspector.js";
+import { WorkflowDashboard } from "./dashboards/workflow-dashboard.js";
 import {
   CustomProviderDrawer,
 } from "./drawers/custom-provider-drawer.js";
@@ -108,6 +116,86 @@ function isCtrlR(data: string): boolean {
   return data === "\x12" || piMatchesKey(data, "ctrl+r");
 }
 
+function isCtrlW(data: string): boolean {
+  return data === "\x17" || piMatchesKey(data, "ctrl+w");
+}
+
+function isCtrlA(data: string): boolean {
+  return data === "\x01" || piMatchesKey(data, "ctrl+a");
+}
+
+function isCtrlC(data: string): boolean {
+  return data === "\x03" || piMatchesKey(data, "ctrl+c");
+}
+
+function isDashboardComponent(
+  component: Component,
+): component is DashboardComponent {
+  return "capturesViewportInput" in component;
+}
+
+function createNoopWatch<T>(initial: T): WatchHandle<T> {
+  const watch = new Watch<T>(initial, () => undefined, () => undefined);
+  watch.start(async () => undefined);
+  return watch;
+}
+
+function createFallbackHostClient(
+  getStatus: () => HostStatusSnapshot,
+  getTaskGraph: () => HostTaskGraphSnapshot,
+  getConversationId: () => ConversationId,
+): HarsiHostClient {
+  return {
+    watchConversation: (convId, onUpdate) => {
+      const initial: HostConversationUpdate = {
+        conversationId: convId,
+        entries: [],
+        nestedTools: [],
+      };
+      onUpdate(initial);
+      return createNoopWatch(initial);
+    },
+    watchTaskGraph: (onUpdate) => {
+      const graph = getTaskGraph();
+      onUpdate(graph);
+      return createNoopWatch(graph);
+    },
+    watchStatus: (onUpdate) => {
+      const snap = getStatus();
+      onUpdate(snap);
+      return createNoopWatch(snap);
+    },
+    submitPrompt: async () => undefined,
+    switchModel: async () => undefined,
+    switchRole: async () => undefined,
+    resolveCheckpoint: async () => undefined,
+    steerSubagent: async () => undefined,
+    stopSubagent: async () => undefined,
+    retrySubagent: async () => undefined,
+    getHarnessDiff: async () => "",
+    undoLastHarnessEdit: async () => undefined,
+    setRsiPaused: async () => undefined,
+    previewContext: async () => ({
+      conversationId: getConversationId(),
+      sections: [],
+      cacheBoundarySectionIndex: -1,
+      totalTokens: 0,
+    }),
+    listSimRecords: async () => [],
+    getAutocompleteIndex: async () => ({
+      commands: [],
+      workflows: [],
+      skills: [],
+      roles: [],
+      workspaceFiles: [],
+      engramTopics: [],
+    }),
+    manageCustomProviders: async () => ({}),
+    manageSkills: async () => ({}),
+    runOAuthLogin: async () => undefined,
+  };
+}
+
 export interface AltScreenViewOptions {
   readonly title?: string;
   readonly root?: Component;
@@ -143,6 +231,7 @@ export interface HarsiTuiAppOptions {
   readonly onAction?: (event: KeyActionEvent) => boolean | void;
   readonly onThemeReload?: (result: ThemeLoadResult) => void;
   readonly onKeymapReload?: (result: KeymapLoadResult) => void;
+  readonly onExit?: () => void;
 }
 
 function formatViewDataLines(request: CommandViewOpenRequest): string[] {
@@ -316,6 +405,7 @@ export class HarsiTuiApp {
   private readonly onKeymapReloadCallback:
     | ((result: KeymapLoadResult) => void)
     | undefined;
+  private readonly onExitCallback: (() => void) | undefined;
 
   private readonly headerBar: HeaderPillBar;
   private readonly transcript: TranscriptView;
@@ -331,6 +421,7 @@ export class HarsiTuiApp {
   private isRendering = false;
   private savedMainRenderState: TuiMainScreenRenderState | undefined;
   private activeOverlay: ActiveOverlayState | undefined;
+  private activeDashboard: DashboardComponent | undefined;
 
   private status: HostStatusSnapshot;
   private taskGraph: HostTaskGraphSnapshot;
@@ -361,6 +452,7 @@ export class HarsiTuiApp {
     this.onAction = options.onAction;
     this.onThemeReloadCallback = options.onThemeReload;
     this.onKeymapReloadCallback = options.onKeymapReload;
+    this.onExitCallback = options.onExit;
 
     this.themeManager = new ThemeManager(this.piHome, {
       ...(options.defaultTheme ? { defaultTheme: options.defaultTheme } : {}),
@@ -404,6 +496,12 @@ export class HarsiTuiApp {
           this.openCommandPalette(req.args);
           return;
         }
+        if (req.view === "harness-diff") {
+          this.openSimInspector({
+            ...(typeof req.data === "string" ? { initialDiff: req.data } : {}),
+          });
+          return;
+        }
         this.showOverlay(
           createTextOverlayComponent(req, this.themeManager.theme),
           { width: "80%" },
@@ -430,6 +528,33 @@ export class HarsiTuiApp {
       openDashboard: async (req) => {
         if (options.viewHooks?.openDashboard) {
           await options.viewHooks.openDashboard(req);
+          return;
+        }
+        if (req.view === "workflow") {
+          this.openWorkflowDashboard();
+          return;
+        }
+        if (req.view === "agents" || req.view === "subagents") {
+          this.openAgentsDashboard();
+          return;
+        }
+        if (req.view === "preview-context") {
+          const initialPreview =
+            typeof req.data === "object" &&
+            req.data !== null &&
+            "sections" in req.data
+              ? (req.data as ContextPreviewResult)
+              : undefined;
+          this.openContextInspector(initialPreview);
+          return;
+        }
+        if (req.view === "sim") {
+          const initialRecords = Array.isArray(req.data)
+            ? (req.data as readonly SimRecordSummary[])
+            : undefined;
+          this.openSimInspector({
+            ...(initialRecords !== undefined ? { initialRecords } : {}),
+          });
           return;
         }
         this.enterAltScreen({
@@ -694,6 +819,9 @@ export class HarsiTuiApp {
     this.unsubAltInput = undefined;
 
     if (this.mode === "alt") {
+      this.activeDashboard?.dispose?.();
+      this.activeDashboard = undefined;
+      this.altScreen.setFocus(null);
       this.altScreen.stop({ preserveScreen: true });
       this.mode = "main";
     } else {
@@ -702,11 +830,19 @@ export class HarsiTuiApp {
   }
 
   enterAltScreen(options: AltScreenViewOptions = {}): void {
+    this.activeDashboard?.dispose?.();
+    this.activeDashboard = undefined;
+
     if (options.root) {
+      if (isDashboardComponent(options.root)) {
+        this.activeDashboard = options.root;
+      }
       this.altScreen.setLayoutRoot(options.root);
+      this.altScreen.setFocus(options.root);
     } else {
       this.altDashboard.configure(options);
       this.altScreen.setLayoutRoot(this.altDashboard);
+      this.altScreen.setFocus(null);
     }
 
     if (this.mode === "alt") {
@@ -734,6 +870,10 @@ export class HarsiTuiApp {
       return;
     }
 
+    this.activeDashboard?.dispose?.();
+    this.activeDashboard = undefined;
+    this.altScreen.setFocus(null);
+
     if (this.running) {
       this.altScreen.stop({ preserveScreen: true });
     }
@@ -749,6 +889,104 @@ export class HarsiTuiApp {
       this.mainScreen.invalidate();
       this.mainScreen.renderNow();
     }
+  }
+
+  private getEffectiveHostClient(): HarsiHostClient {
+    return (
+      this.hostClient ??
+      createFallbackHostClient(
+        () => this.status,
+        () => this.taskGraph,
+        () => this.conversationId ?? this.conversation?.conversationId ?? (1 as ConversationId),
+      )
+    );
+  }
+
+  openWorkflowDashboard(): WorkflowDashboard {
+    const dashboard = new WorkflowDashboard({
+      hostClient: this.getEffectiveHostClient(),
+      initialStatus: this.status,
+      initialTaskGraph: this.taskGraph,
+      initialTheme: this.themeManager.theme,
+      onOpenCheckpoint: () => {
+        this.exitAltScreen();
+        this.openCheckpointModal();
+      },
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    this.enterAltScreen({
+      title: "Workflow & Task Graph",
+      root: dashboard,
+    });
+    return dashboard;
+  }
+
+  openAgentsDashboard(): AgentsDashboard {
+    const dashboard = new AgentsDashboard({
+      hostClient: this.getEffectiveHostClient(),
+      initialStatus: this.status,
+      initialTaskGraph: this.taskGraph,
+      initialTheme: this.themeManager.theme,
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    this.enterAltScreen({
+      title: "Subagents Inspector",
+      root: dashboard,
+    });
+    return dashboard;
+  }
+
+  openContextInspector(
+    initialPreview?: ContextPreviewResult,
+  ): ContextInspectorDashboard {
+    const convId =
+      this.conversationId ??
+      this.conversation?.conversationId ??
+      (1 as ConversationId);
+    const dashboard = new ContextInspectorDashboard({
+      hostClient: this.getEffectiveHostClient(),
+      conversationId: convId,
+      initialStatus: this.status,
+      initialTheme: this.themeManager.theme,
+      ...(initialPreview !== undefined ? { initialPreview } : {}),
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    this.enterAltScreen({
+      title: "Context Inspector",
+      root: dashboard,
+    });
+    return dashboard;
+  }
+
+  openSimInspector(options?: {
+    readonly initialRecords?: readonly SimRecordSummary[];
+    readonly initialDiff?: string;
+  }): SimInspectorDashboard {
+    const dashboard = new SimInspectorDashboard({
+      hostClient: this.getEffectiveHostClient(),
+      initialStatus: this.status,
+      initialTheme: this.themeManager.theme,
+      ...(options?.initialRecords !== undefined
+        ? { initialRecords: options.initialRecords }
+        : {}),
+      ...(options?.initialDiff !== undefined
+        ? { initialDiff: options.initialDiff }
+        : {}),
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    this.enterAltScreen({
+      title: "SIM & Harness Diff Inspector",
+      root: dashboard,
+    });
+    return dashboard;
   }
 
   getActiveOverlayKind(): ActiveOverlayKind | undefined {
@@ -1093,6 +1331,11 @@ export class HarsiTuiApp {
       taskGraph: this.taskGraph,
       theme,
     });
+    if (this.activeDashboard) {
+      this.activeDashboard.setTheme?.(theme);
+      this.activeDashboard.updateStatus?.(this.status);
+      this.activeDashboard.updateTaskGraph?.(this.taskGraph);
+    }
     if (this.activeOverlay) {
       this.activeOverlay.component.setTheme?.(theme);
       if (
@@ -1164,6 +1407,10 @@ export class HarsiTuiApp {
       const scope: KeyScope = this.mainScreen.hasOverlay()
         ? "overlay"
         : this.mainScope;
+      if (isCtrlC(data) && this.onExitCallback) {
+        this.onExitCallback();
+        return { consume: true };
+      }
       const action = this.keymapManager.resolveAction(data, scope);
 
       if (scope === "overlay") {
@@ -1200,6 +1447,16 @@ export class HarsiTuiApp {
         }
         if (isCtrlR(data)) {
           this.openRoleSwitcher();
+          return { consume: true };
+        }
+        if (isCtrlW(data)) {
+          this.hideOverlay();
+          this.openWorkflowDashboard();
+          return { consume: true };
+        }
+        if (isCtrlA(data)) {
+          this.hideOverlay();
+          this.openAgentsDashboard();
           return { consume: true };
         }
         return undefined;
@@ -1265,6 +1522,14 @@ export class HarsiTuiApp {
           this.openRoleSwitcher();
           return { consume: true };
         }
+        if (isCtrlW(data)) {
+          this.openWorkflowDashboard();
+          return { consume: true };
+        }
+        if (isCtrlA(data)) {
+          this.openAgentsDashboard();
+          return { consume: true };
+        }
         return undefined;
       }
 
@@ -1295,18 +1560,42 @@ export class HarsiTuiApp {
         this.openRoleSwitcher();
         return { consume: true };
       }
+      if (isCtrlW(data)) {
+        this.openWorkflowDashboard();
+        return { consume: true };
+      }
+      if (isCtrlA(data)) {
+        this.openAgentsDashboard();
+        return { consume: true };
+      }
       return undefined;
     });
 
     this.unsubAltInput = this.altScreen.addInputListener((data) => {
+      if (isCtrlC(data) && this.onExitCallback) {
+        this.onExitCallback();
+        return { consume: true };
+      }
       const scope: KeyScope = "dashboard";
       const action = this.keymapManager.resolveAction(data, scope);
-      if (!action) {
-        return undefined;
-      }
-      if (action === "overlay.dismiss") {
+      if (action === "overlay.dismiss" || isEscapeKey(data)) {
+        if (this.activeDashboard?.handleEscape?.()) {
+          this.renderNow();
+          return { consume: true };
+        }
         this.exitAltScreen();
         return { consume: true };
+      }
+      if (isCtrlW(data)) {
+        this.openWorkflowDashboard();
+        return { consume: true };
+      }
+      if (isCtrlA(data)) {
+        this.openAgentsDashboard();
+        return { consume: true };
+      }
+      if (!action) {
+        return undefined;
       }
       const handled = this.onAction?.({
         action,

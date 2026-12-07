@@ -288,6 +288,7 @@ export class SimStore {
       rootCauseId: record.rootCauseId,
       summary: record.summary,
       createdAt: record.createdAt,
+      outcome: record.outcome,
       ...(record.revertedCommitSha !== undefined
         ? { revertedCommitSha: record.revertedCommitSha }
         : {}),

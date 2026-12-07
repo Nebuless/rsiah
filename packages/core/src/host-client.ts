@@ -41,6 +41,7 @@ export interface HostConversationUpdate {
     readonly message?: Message;
   }[];
   readonly streamingText?: string;
+  readonly turnError?: string;
   readonly nestedTools: readonly {
     readonly callId: string;
     readonly name: string;
@@ -75,6 +76,7 @@ export interface SimRecordSummary {
   readonly rootCauseId: string;
   readonly summary: string;
   readonly createdAt: number;
+  readonly outcome?: "promoted" | "rejected" | "reverted" | "canary_warning";
   readonly revertedCommitSha?: string;
 }
 

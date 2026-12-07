@@ -438,7 +438,7 @@ export class TranscriptView implements Component {
         truncateToWidth(
           this.theme.fg(
             "footerText",
-            "Ctrl+K command palette  |  Ctrl+A checkpoints  |  Type / for commands, @ for files",
+            "Ctrl+P command palette  |  Ctrl+K checkpoints  |  Ctrl+W workflows  |  Ctrl+A agents",
           ),
           width,
         ),
@@ -621,6 +621,16 @@ export class TranscriptView implements Component {
             });
           }
         }
+        if (
+          typeof assistant.errorMessage === "string" &&
+          assistant.errorMessage.trim().length > 0
+        ) {
+          nextItems.push({
+            kind: "system",
+            id: `err:${entryId}`,
+            text: `Error: ${assistant.errorMessage}`,
+          });
+        }
         continue;
       }
 
@@ -660,6 +670,15 @@ export class TranscriptView implements Component {
         kind: "card",
         id: liveCard.id,
         card: liveCard,
+      });
+    }
+
+    const turnError = this.conversation?.turnError;
+    if (typeof turnError === "string" && turnError.trim().length > 0) {
+      nextItems.push({
+        kind: "system",
+        id: "live:turn-error",
+        text: `Turn error: ${turnError}`,
       });
     }
 

@@ -26,7 +26,10 @@ import {
   withFileLock,
   writeFileAtomic,
 } from "./atomic-fs.js";
-import { syncCustomProvidersIntoModels } from "./better-custom-bridge.js";
+import {
+  ensureCustomProviderModel,
+  syncCustomProvidersIntoModels,
+} from "./better-custom-bridge.js";
 import { FileCredentialStore } from "./credential-store.js";
 
 export type ModelsCacheRecord = Record<string, ModelsStoreEntry>;
@@ -279,4 +282,34 @@ export function resolveModelAlias(
     source,
     ...(model ? { model, anyModel: model } : {}),
   };
+}
+
+/**
+ * Resolve a model reference via `resolveModelAlias`, and if it points to a
+ * configured `custom.<slug>/<modelId>` provider whose static `models` list does
+ * not yet contain `<modelId>`, dynamically register that model descriptor on
+ * the `custom.<slug>` provider and re-resolve.
+ */
+export async function resolveOrRegisterModel(
+  options: ResolveModelAliasOptions & {
+    readonly models: MutableModels;
+    readonly piHome: string;
+  },
+): Promise<ResolvedModelRef> {
+  const initial = resolveModelAlias(options);
+  if (initial.model) {
+    return initial;
+  }
+  if (initial.providerId.startsWith("custom.")) {
+    const registered = await ensureCustomProviderModel(
+      options.models,
+      options.piHome,
+      initial.providerId,
+      initial.modelId,
+    );
+    if (registered) {
+      return resolveModelAlias(options);
+    }
+  }
+  return initial;
 }

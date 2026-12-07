@@ -907,3 +907,57 @@ export async function syncCustomProvidersIntoModels(
 
   return customProviders;
 }
+
+/**
+ * Ensure a specific `modelId` is registered on an already-configured `custom.<slug>`
+ * provider in `models`. Used when `--model custom.<slug>/<modelId>` or `/model`
+ * targets a model not yet listed in `custom-providers.json`'s static `models` array.
+ */
+export async function ensureCustomProviderModel(
+  models: MutableModels,
+  piHome: string,
+  providerId: string,
+  modelId: string,
+): Promise<boolean> {
+  if (!providerId.startsWith("custom.") || modelId.trim().length === 0) {
+    return false;
+  }
+  if (models.getModel(providerId, modelId)) {
+    return true;
+  }
+
+  const [config, sync] = await Promise.all([
+    readCustomProvidersConfig(piHome),
+    readCustomProviderSyncFile(piHome),
+  ]);
+  const entry = config.providers.find(
+    (item) => toCustomProviderId(item.slug) === providerId,
+  );
+  if (!entry) {
+    return false;
+  }
+
+  const syncedModels = sync.providers[providerId]?.discoveredModels ?? [];
+  const existingModels: CustomModelConfig[] = models
+    .getModels(providerId)
+    .map((m) => ({
+    id: m.id,
+    name: m.name,
+    input: m.input,
+    cost: m.cost,
+    reasoning: m.reasoning,
+    contextWindow: m.contextWindow,
+    maxTokens: m.maxTokens,
+  }));
+  const dynamicModel: CustomModelConfig = {
+    id: modelId,
+    name: modelId,
+  };
+  const updatedProvider = buildSingleCustomProvider(piHome, entry, [
+    ...syncedModels,
+    ...existingModels,
+    dynamicModel,
+  ]);
+  models.setProvider(updatedProvider);
+  return true;
+}
