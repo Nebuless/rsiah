@@ -52,6 +52,12 @@ export interface TranscriptItemCard {
   readonly card: ReplCard;
 }
 
+interface TranscriptNoticeRecord {
+  readonly id: string;
+  readonly text: string;
+  readonly afterEntryIndex: number;
+}
+
 export type TranscriptItem =
   | TranscriptItemUser
   | TranscriptItemAssistantText
@@ -274,6 +280,8 @@ export class TranscriptView implements Component {
 
   private items: TranscriptItem[] = [];
   private cards: ReplCard[] = [];
+  private readonly notices: TranscriptNoticeRecord[] = [];
+  private readonly noticeIds = new Set<string>();
   private readonly cardModes = new Map<string, ReplCardMode>();
   private focusedCardId: string | undefined;
   private focusedCardIndex = -1;
@@ -310,6 +318,29 @@ export class TranscriptView implements Component {
 
   getItems(): readonly TranscriptItem[] {
     return this.items;
+  }
+
+  /**
+   * Append a deduplicated inline `[system]` notice anchored at the current
+   * transcript position without disturbing active REPL cards or streaming output.
+   */
+  addNotice(text: string, id?: string): boolean {
+    const trimmed = text.trim();
+    if (trimmed.length === 0) {
+      return false;
+    }
+    const noticeId = id ?? `notice:${this.notices.length + 1}`;
+    if (this.noticeIds.has(noticeId)) {
+      return false;
+    }
+    this.noticeIds.add(noticeId);
+    this.notices.push({
+      id: noticeId,
+      text: trimmed,
+      afterEntryIndex: this.conversation?.entries.length ?? 0,
+    });
+    this.rebuild();
+    return true;
   }
 
   getCards(): readonly ReplCard[] {
@@ -515,11 +546,43 @@ export class TranscriptView implements Component {
     const nextCards: ReplCard[] = [];
 
     if (!conv) {
+      for (const notice of this.notices) {
+        nextItems.push({
+          kind: "system",
+          id: notice.id,
+          text: notice.text,
+        });
+      }
       this.items = nextItems;
       this.cards = nextCards;
       this.focusedCardIndex = -1;
       return;
     }
+
+    const noticesByEntryIndex = new Map<number, TranscriptNoticeRecord[]>();
+    for (const notice of this.notices) {
+      const anchor = Math.min(notice.afterEntryIndex, conv.entries.length);
+      const bucket = noticesByEntryIndex.get(anchor);
+      if (bucket) {
+        bucket.push(notice);
+      } else {
+        noticesByEntryIndex.set(anchor, [notice]);
+      }
+    }
+
+    const appendNoticesAt = (entryIndex: number): void => {
+      const bucket = noticesByEntryIndex.get(entryIndex);
+      if (!bucket) {
+        return;
+      }
+      for (const notice of bucket) {
+        nextItems.push({
+          kind: "system",
+          id: notice.id,
+          text: notice.text,
+        });
+      }
+    };
 
     // Index tool results by toolCallId so assistant toolCalls can pair with them.
     const toolResultsByCallId = new Map<string, ToolResultMessage>();
@@ -549,10 +612,13 @@ export class TranscriptView implements Component {
       return created;
     };
 
-    for (const entry of conv.entries) {
+    appendNoticesAt(0);
+    for (let entryIdx = 0; entryIdx < conv.entries.length; entryIdx += 1) {
+      const entry = conv.entries[entryIdx]!;
       const msg: Message | undefined = entry.message;
       const entryId = String(entry.id);
       if (!msg) {
+        appendNoticesAt(entryIdx + 1);
         continue;
       }
 
@@ -562,6 +628,7 @@ export class TranscriptView implements Component {
           id: `user:${entryId}`,
           text: extractMessageText(msg.content),
         });
+        appendNoticesAt(entryIdx + 1);
         continue;
       }
 
@@ -574,6 +641,7 @@ export class TranscriptView implements Component {
             text,
           });
         }
+        appendNoticesAt(entryIdx + 1);
         continue;
       }
 
@@ -631,11 +699,13 @@ export class TranscriptView implements Component {
             text: `Error: ${assistant.errorMessage}`,
           });
         }
+        appendNoticesAt(entryIdx + 1);
         continue;
       }
 
       if (msg.role === "toolResult") {
         if (consumedToolResultIds.has(msg.toolCallId)) {
+          appendNoticesAt(entryIdx + 1);
           continue;
         }
         const cardData = buildCardDataFromToolCall(
@@ -652,6 +722,7 @@ export class TranscriptView implements Component {
           card,
         });
       }
+      appendNoticesAt(entryIdx + 1);
     }
 
     if (liveNested.length > 0 && !attachedLiveNested) {

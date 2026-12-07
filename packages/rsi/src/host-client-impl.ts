@@ -394,7 +394,40 @@ function extractMessageTokens(msg: unknown): number {
   return Number.isFinite(summed) && summed > 0 ? summed : 0;
 }
 
-function mapTaskGraphStatus(raw: string): HostTaskGraphNode["status"] {
+const CHECKPOINT_DECISION_SIGNAL_NAME = "harsi.workflow.checkpoint_decision";
+const REFINE_PLAN_TASK_KIND = "harsi.rsi.refine_plan";
+
+function extractCheckpointSignalKey(state: {
+  readonly status: string;
+  readonly signals?: readonly { readonly signal: string; readonly key: string }[];
+}): string | undefined {
+  if (state.status !== "sleeping" || !Array.isArray(state.signals)) {
+    return undefined;
+  }
+  const match = state.signals.find(
+    (s) => s.signal === CHECKPOINT_DECISION_SIGNAL_NAME && typeof s.key === "string" && s.key.length > 0,
+  );
+  return match?.key;
+}
+
+function mapTaskGraphStatus(state: {
+  readonly status: string;
+  readonly outcome?: string;
+  readonly signals?: readonly { readonly signal: string; readonly key: string }[];
+}): HostTaskGraphNode["status"] {
+  if (extractCheckpointSignalKey(state)) {
+    return "waiting_checkpoint";
+  }
+  const raw = state.status;
+  if (raw === "completing") {
+    if (state.outcome === "failed") {
+      return "failed";
+    }
+    if (state.outcome === "aborted") {
+      return "stopped";
+    }
+    return "completed";
+  }
   if (
     raw === "pending" ||
     raw === "running" ||
@@ -405,12 +438,14 @@ function mapTaskGraphStatus(raw: string): HostTaskGraphNode["status"] {
   ) {
     return raw;
   }
-  if (raw === "waiting" || raw === "paused") {
+  if (raw === "paused") {
     return "waiting_checkpoint";
   }
   if (raw === "aborted") {
     return "stopped";
   }
+  // Ordinary child-task joins (`waiting`) and timer sleeps (`sleeping` without
+  // CheckpointDecisionSignal) are running tasks, not human checkpoints.
   return "running";
 }
 
@@ -687,19 +722,224 @@ export function createHarsiHostClient(
         return;
       }
       rawWatch = graphWatch as WatchHandle<unknown>;
+      const liveRefineTasks = new Map<
+        string,
+        { readonly label: string; readonly startedAt: number }
+      >();
+      const settledRefineNodes = new Map<string, HostTaskGraphNode>();
+
+      const resolveCheckpointMetadata = (
+        stepKey: string,
+        taskId?: string,
+      ): { readonly runId: string; readonly stepKey: string; readonly label?: string } => {
+        try {
+          const journal = options.workflows?.journal;
+          const runs = journal ? journal.listRuns() : [];
+          const findMatchingStep = (runId: string) => {
+            const steps = journal!.listSteps(runId);
+            return (
+              steps.find(
+                (s) =>
+                  s.status !== "completed" &&
+                  (s.stepKey === stepKey ||
+                    s.stepKey === `checkpoint:${stepKey}` ||
+                    `checkpoint:${s.stepKey}` === stepKey),
+              ) ??
+              steps.find(
+                (s) =>
+                  s.stepKey === stepKey ||
+                  s.stepKey === `checkpoint:${stepKey}` ||
+                  `checkpoint:${s.stepKey}` === stepKey,
+              )
+            );
+          };
+
+          // 1. Exact workflow task ID match first (disambiguates repeated checkpoint names)
+          const exactRun = taskId
+            ? runs.find((run) => run.taskId !== null && String(run.taskId) === taskId)
+            : undefined;
+          const orderedRuns = exactRun
+            ? [exactRun, ...runs.filter((r) => r.runId !== exactRun.runId)]
+            : [...runs].sort((a, b) => {
+                const aWait = a.status === "waiting_checkpoint" ? 1 : 0;
+                const bWait = b.status === "waiting_checkpoint" ? 1 : 0;
+                if (aWait !== bWait) return bWait - aWait;
+                return b.updatedAt - a.updatedAt;
+              });
+
+          for (const run of orderedRuns) {
+            const matched = findMatchingStep(run.runId);
+            if (matched) {
+              const displayName = stepKey.startsWith("checkpoint:")
+                ? stepKey.slice("checkpoint:".length)
+                : stepKey;
+              return {
+                runId: run.runId,
+                stepKey: matched.stepKey,
+                label: displayName,
+              };
+            }
+          }
+        } catch {
+          // Fall back to raw signal key if journal lookup fails
+        }
+        const colonIdx = stepKey.indexOf(":");
+        if (colonIdx > 0 && !stepKey.startsWith("checkpoint:")) {
+          return {
+            runId: stepKey.slice(0, colonIdx),
+            stepKey: stepKey.slice(colonIdx + 1),
+          };
+        }
+        return {
+          runId: stepKey,
+          stepKey,
+        };
+      };
+
       graphWatch.start(async (call, callCtx) => {
         if (stopped || call.kind !== "value") {
           return;
         }
-        const nodes: HostTaskGraphNode[] = Object.values(call.value.tasks).map(
-          (taskRec) => ({
-            id: String(taskRec.id),
-            kind: "subagent",
-            label: taskRec.kind,
-            status: mapTaskGraphStatus(taskRec.state.status),
-            startedAt: Date.now(),
-          }),
-        );
+        const now = Date.now();
+        const activeIds = new Set<string>();
+        const nodes: HostTaskGraphNode[] = [];
+
+        for (const taskRec of Object.values(call.value.tasks)) {
+          const id = String(taskRec.id);
+          activeIds.add(id);
+          const checkpointKey = extractCheckpointSignalKey(taskRec.state);
+          const status = mapTaskGraphStatus(taskRec.state);
+
+          if (taskRec.kind === REFINE_PLAN_TASK_KIND) {
+            if (status === "completed" || status === "failed" || status === "stopped") {
+              const prev = liveRefineTasks.get(id);
+              settledRefineNodes.set(id, {
+                id,
+                kind: "subagent",
+                label: taskRec.kind,
+                status,
+                startedAt: prev?.startedAt ?? now,
+              });
+              liveRefineTasks.delete(id);
+            } else if (!liveRefineTasks.has(id)) {
+              liveRefineTasks.set(id, { label: taskRec.kind, startedAt: now });
+            }
+          }
+
+          if (checkpointKey) {
+            const cpMeta = resolveCheckpointMetadata(checkpointKey, id);
+            nodes.push({
+              id,
+              kind: "checkpoint",
+              label: cpMeta.label ?? taskRec.kind,
+              status: "waiting_checkpoint",
+              startedAt: now,
+              metadata: {
+                runId: cpMeta.runId,
+                stepKey: cpMeta.stepKey,
+                checkpointKey,
+                taskKind: taskRec.kind,
+              },
+            });
+          } else {
+            nodes.push({
+              id,
+              kind: taskRec.kind.includes("workflow") ? "workflow" : "subagent",
+              label: taskRec.kind,
+              status,
+              startedAt: now,
+            });
+          }
+        }
+
+        // Detect refine tasks that settled and disappeared from the live graph.
+        for (const [id, meta] of [...liveRefineTasks.entries()]) {
+          if (activeIds.has(id)) {
+            continue;
+          }
+          liveRefineTasks.delete(id);
+          if (!settledRefineNodes.has(id)) {
+            let terminalStatus: HostTaskGraphNode["status"] = "completed";
+            const metadata: Record<string, unknown> = {};
+            try {
+              const taskRecord = await options.harness.getTask(
+                Number(id) as Parameters<typeof options.harness.getTask>[0],
+                callCtx,
+              );
+              const state = taskRecord?.state as
+                | {
+                    readonly status?: string;
+                    readonly outcome?: {
+                      readonly status?: string;
+                      readonly error?: unknown;
+                      readonly value?: unknown;
+                    };
+                  }
+                | undefined;
+              const outcome = state?.outcome;
+              if (outcome?.status === "failed") {
+                terminalStatus = "failed";
+                const err = outcome.error;
+                const msg =
+                  err instanceof Error
+                    ? err.message
+                    : typeof err === "string"
+                      ? err
+                      : typeof err === "object" &&
+                          err !== null &&
+                          typeof (err as { message?: unknown }).message === "string"
+                        ? (err as { message: string }).message
+                        : undefined;
+                if (msg) {
+                  metadata.error = msg;
+                }
+              } else if (outcome?.status === "aborted") {
+                terminalStatus = "stopped";
+              } else if (
+                outcome?.status === "completed" &&
+                typeof outcome.value === "object" &&
+                outcome.value !== null
+              ) {
+                const val = outcome.value as Record<string, unknown>;
+                if (typeof val.applied === "boolean") {
+                  metadata.applied = val.applied;
+                }
+                if (typeof val.overlayKey === "string") {
+                  metadata.overlayKey = val.overlayKey;
+                }
+                if (typeof val.rejectedReason === "string") {
+                  metadata.rejectedReason = val.rejectedReason;
+                }
+              }
+            } catch {
+              // Keep default completed status if getTask is unavailable
+            }
+            settledRefineNodes.set(id, {
+              id,
+              kind: "subagent",
+              label: meta.label,
+              status: terminalStatus,
+              startedAt: meta.startedAt,
+              ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+            });
+          }
+        }
+
+        // Retain at most 20 recent settled refine nodes so the snapshot stays bounded.
+        while (settledRefineNodes.size > 20) {
+          const oldest = settledRefineNodes.keys().next().value;
+          if (oldest === undefined) {
+            break;
+          }
+          settledRefineNodes.delete(oldest);
+        }
+
+        for (const settledNode of settledRefineNodes.values()) {
+          if (!activeIds.has(settledNode.id)) {
+            nodes.push(settledNode);
+          }
+        }
+
         const snap: HostTaskGraphSnapshot = { nodes };
         watch.advance(
           { kind: "value", value: snap, ops: [], retired: false },
