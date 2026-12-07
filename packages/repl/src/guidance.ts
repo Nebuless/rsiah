@@ -271,8 +271,9 @@ export const BUILTIN_TOOL_GUIDANCE: readonly ToolGuidanceFile[] = [
       },
       "tools.describe": {
         signature: "tools.describe(qualified_name: str) -> str",
-        description: "Return a concise <=8-line usage card for a qualified tool name.",
+        description: "Return a <=8-line card for a 'ns.fn' tool or list all functions in a 'ns' namespace.",
         example: 'tools.describe("fs.read")',
+        notes: "Pass 'fs' for namespace summary or 'fs.read' for a single tool card.",
       },
     },
   },

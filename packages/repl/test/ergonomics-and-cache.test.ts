@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import path from "node:path";
 import { promisify } from "node:util";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import {
@@ -269,4 +270,78 @@ describe("AC 6, AC 7 & AC 8: Small-model ergonomics, 8-section prompt cache stab
     ]);
     expect(stdout.trim()).toBe("11");
   }, 30_000);
+
+  it("supports bare namespace listing, fuzzy ToolArgumentError suggestions, and intact card lookup in tools.describe()", async () => {
+    const fixture = await createReplTestFixture();
+    cleanups.push(fixture.cleanup);
+
+    const { seedToolGuidance } = await import("@harsi/repl");
+    await seedToolGuidance(`${fixture.piHome}/harness`);
+
+    const sup = new ReplSupervisor({
+      piHome: fixture.piHome,
+      workspaceDir: fixture.workspaceDir,
+      convId: "tools-describe-discovery",
+      pythonBin: fixture.venvPython,
+      noSandbox: true,
+    });
+    cleanups.push(() => sup.shutdown());
+    await sup.start();
+
+    // 1. Bare namespaces return compact formatted summaries instead of failing.
+    const fsNs = await sup.exec("print(tools.describe('fs'))");
+    expect(fsNs.ok).toBe(true);
+    expect(fsNs.stdout).toContain("fs —");
+    for (const fn of ["fs.read", "fs.write", "fs.edit", "fs.glob", "fs.grep", "fs.ls"]) {
+      expect(fsNs.stdout).toContain(fn);
+    }
+
+    const shNs = await sup.exec("print(tools.describe('sh'))");
+    expect(shNs.ok).toBe(true);
+    expect(shNs.stdout).toContain("sh.run");
+
+    const harnessNs = await sup.exec("print(tools.describe('harness'))");
+    expect(harnessNs.ok).toBe(true);
+    expect(harnessNs.stdout).toContain("harness.list");
+    expect(harnessNs.stdout).toContain("harness.upsert_skill");
+
+    // 2. Existing tools.describe('fs.read') card behavior remains intact.
+    const fsRead = await sup.exec("print(tools.describe('fs.read'))");
+    expect(fsRead.ok).toBe(true);
+    expect(fsRead.stdout.trim().split("\n").length).toBeLessThanOrEqual(8);
+    expect(fsRead.stdout).toContain("fs.read(path: str");
+    expect(fsRead.stdout).toContain("Example:");
+
+    // 3. Unknown qualified names raise compact ToolArgumentError with fuzzy suggestions.
+    const fsListErr = await sup.exec("tools.describe('fs.list')");
+    expect(fsListErr.ok).toBe(false);
+    expect(fsListErr.formattedError).toContain("ToolArgumentError:");
+    expect(fsListErr.formattedError).toContain("Did you mean:");
+    expect(fsListErr.formattedError).toContain("fs.ls");
+
+    const fsMkdirErr = await sup.exec("tools.describe('fs.mkdir')");
+    expect(fsMkdirErr.ok).toBe(false);
+    expect(fsMkdirErr.formattedError).toContain("ToolArgumentError:");
+    expect(fsMkdirErr.formattedError).toContain("Did you mean:");
+    expect(fsMkdirErr.formattedError).toContain("fs.write");
+    expect(fsMkdirErr.formattedError).toContain("sh.run");
+
+    // 4. Unknown bare name raises ToolArgumentError with namespace suggestion.
+    const filesErr = await sup.exec("tools.describe('files')");
+    expect(filesErr.ok).toBe(false);
+    expect(filesErr.formattedError).toContain("ToolArgumentError:");
+    expect(filesErr.formattedError).toContain("Did you mean: fs");
+
+    // 5. Run the Python unittest suite directly against the installed kernel venv.
+    const pythonTestsDir = path.resolve(import.meta.dirname, "../../../python/tests");
+    const pyTestRes = await execFileAsync(fixture.venvPython, [
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      pythonTestsDir,
+      "-v",
+    ]);
+    expect(pyTestRes.stderr + pyTestRes.stdout).toContain("OK");
+  }, 45_000);
 });
