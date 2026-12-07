@@ -11,6 +11,7 @@
 
 import {
   createModels,
+  type ModelThinkingLevel,
   type MutableModels,
 } from "@earendil-works/pi-ai";
 import {
@@ -147,6 +148,7 @@ export {
   type ThinkingBudgets,
   type ThinkingContent,
   type ThinkingLevel,
+  type ThinkingLevelMap,
   type Tool,
   type ToolCall,
   type ToolChoice,
@@ -192,6 +194,16 @@ export { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
 export { googleProvider } from "@earendil-works/pi-ai/providers/google";
 export { googleVertexProvider } from "@earendil-works/pi-ai/providers/google-vertex";
 export { amazonBedrockProvider } from "@earendil-works/pi-ai/providers/amazon-bedrock";
+
+export const MODEL_THINKING_LEVELS: readonly ModelThinkingLevel[] = [
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+] as const;
 
 /**
  * Paired `MutableModels` registry and `FauxProviderHandle` for deterministic

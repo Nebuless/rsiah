@@ -222,6 +222,7 @@ function createFallbackHostClient(
     submitPrompt: async () => undefined,
     switchModel: async () => undefined,
     switchRole: async () => undefined,
+    setThinkingLevel: async () => undefined,
     resolveCheckpoint: async () => undefined,
     steerSubagent: async () => undefined,
     stopSubagent: async () => undefined,

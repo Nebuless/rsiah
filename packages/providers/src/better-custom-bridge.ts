@@ -16,6 +16,7 @@ import {
   type Provider,
   type ProviderAuth,
   type ProviderStreams,
+  type ThinkingLevelMap,
 } from "@harsi/core";
 import {
   readJsonFileOrDefault,
@@ -45,6 +46,7 @@ export interface CustomModelConfig<
   readonly name?: string;
   readonly input?: readonly ModelInputModality[];
   readonly reasoning?: boolean;
+  readonly thinkingLevelMap?: ThinkingLevelMap;
   readonly contextWindow?: number;
   readonly maxTokens?: number;
   readonly cost?: ModelCost;
@@ -977,6 +979,9 @@ function buildBaseModelFields(
     input: modelCfg.input ? [...modelCfg.input] : (["text"] as ("text" | "image")[]),
     cost: modelCfg.cost ?? DEFAULT_COST,
     reasoning: modelCfg.reasoning ?? false,
+    ...(modelCfg.thinkingLevelMap
+      ? { thinkingLevelMap: modelCfg.thinkingLevelMap }
+      : {}),
     contextWindow: modelCfg.contextWindow ?? 128_000,
     maxTokens: modelCfg.maxTokens ?? 8192,
     ...(mergedHeaders ? { headers: mergedHeaders } : {}),

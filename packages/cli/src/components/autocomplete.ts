@@ -65,6 +65,16 @@ const HARNESS_UNDO_ARGS: readonly { readonly value: string; readonly description
   { value: "--dry-run", description: "[arg] Preview revert target without modifying files" },
 ];
 
+const REASONING_LEVEL_ARGS: readonly { readonly value: string; readonly description: string }[] = [
+  { value: "off", description: "[reasoning] Disable explicit reasoning effort" },
+  { value: "minimal", description: "[reasoning] Minimal thinking effort" },
+  { value: "low", description: "[reasoning] Low reasoning effort (fast)" },
+  { value: "medium", description: "[reasoning] Medium reasoning effort (balanced)" },
+  { value: "high", description: "[reasoning] High reasoning effort (thorough)" },
+  { value: "xhigh", description: "[reasoning] Extra-high reasoning effort (when model supports it)" },
+  { value: "max", description: "[reasoning] Maximum reasoning effort (when model supports it)" },
+];
+
 /**
  * Compute a compact 32-bit ASCII character presence bitmask for O(1) rejection
  * during 5,000+ entry fuzzy sweeps.
@@ -563,6 +573,16 @@ export class AutocompleteEngine implements AutocompleteProvider {
         buildIndexedEntry(m, "arg", "model", m, formatBadgeDescription("model")),
       );
       const items = this.searchEntries(modelEntries, argPrefix, limit);
+      return items.length > 0
+        ? { items, prefix: argPrefix, tokenStartCol, kind: "argument" }
+        : null;
+    }
+
+    if (cmdToken === "/reasoning" && tokens.length === 1) {
+      const levelEntries = REASONING_LEVEL_ARGS.map((item) =>
+        buildIndexedEntry(item.value, "arg", "reasoning", item.value, item.description),
+      );
+      const items = this.searchEntries(levelEntries, argPrefix, limit);
       return items.length > 0
         ? { items, prefix: argPrefix, tokenStartCol, kind: "argument" }
         : null;

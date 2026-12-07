@@ -2,6 +2,7 @@ import type {
   ConversationId,
   EntryId,
   Message,
+  ModelThinkingLevel,
   WatchHandle,
 } from "./adapters/index.js";
 import type { ModelProfileTier } from "./manifest.js";
@@ -10,6 +11,7 @@ export interface HostStatusSnapshot {
   readonly role: string;
   readonly model: string;
   readonly modelProfile: ModelProfileTier;
+  readonly thinkingLevel?: ModelThinkingLevel;
   readonly harnessSha: string;
   readonly sessionOverlayCount: number;
   readonly sandboxMode: "enforced" | "disabled";
@@ -114,6 +116,7 @@ export interface HarsiHostClient {
   submitPrompt(rawInput: string): Promise<void>;
   switchModel(id: string): Promise<void>;
   switchRole(name: string): Promise<void>;
+  setThinkingLevel?(level: ModelThinkingLevel): Promise<void>;
   resolveCheckpoint(
     runId: string,
     stepKey: string,

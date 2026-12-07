@@ -19,7 +19,9 @@ import {
   type HostTaskGraphSnapshot,
   LiveDoc,
   type LiveState,
+  MODEL_THINKING_LEVELS,
   type ModelProfileTier,
+  type ModelThinkingLevel,
   RsiSessionHarnessDoc,
   type SimRecordSummary,
   type SkillManagementCommand,
@@ -63,6 +65,7 @@ export interface HarsiHostClientOptions {
   readonly activeConversationId?: ConversationId;
   readonly initialModel?: string;
   readonly initialModelProfile?: ModelProfileTier;
+  readonly initialThinkingLevel?: ModelThinkingLevel;
   readonly noSandbox?: boolean;
   readonly context?: Context;
   readonly engramTopics?: () => Promise<readonly string[]> | readonly string[];
@@ -86,6 +89,7 @@ function defaultAutocompleteCommands(): readonly string[] {
     "/rsi resume",
     "/role",
     "/model",
+    "/reasoning",
     "/context",
   ];
 }
@@ -467,6 +471,8 @@ export function createHarsiHostClient(
   let activeModel = options.initialModel ?? "default";
   const activeModelProfile: ModelProfileTier =
     options.initialModelProfile ?? "frontier";
+  let activeThinkingLevel: ModelThinkingLevel =
+    options.initialThinkingLevel ?? "off";
   const statusSubscribers = new Set<(snap: HostStatusSnapshot) => void>();
 
   const previewContext = async (
@@ -538,6 +544,7 @@ export function createHarsiHostClient(
       role: activeRole?.name ?? "developer",
       model: activeModel,
       modelProfile: activeModelProfile,
+      thinkingLevel: activeThinkingLevel,
       harnessSha,
       sessionOverlayCount: sessionDoc?.tier1OverlayNotes.length ?? 0,
       sandboxMode,
@@ -1026,6 +1033,14 @@ export function createHarsiHostClient(
       await switchModel(trimmed.slice("/model ".length).trim());
       return;
     }
+    if (trimmed.startsWith("/reasoning ")) {
+      const rawLevel = trimmed.slice("/reasoning ".length).trim().toLowerCase();
+      const normalized = rawLevel === "none" ? "off" : rawLevel;
+      if ((MODEL_THINKING_LEVELS as readonly string[]).includes(normalized)) {
+        await setThinkingLevel(normalized as ModelThinkingLevel);
+      }
+      return;
+    }
 
     const parsedAuto = parseAutonomousSlashCommand(trimmed);
     if (parsedAuto) {
@@ -1093,6 +1108,20 @@ export function createHarsiHostClient(
   const switchRole = async (name: string): Promise<void> => {
     if (options.roles) {
       await options.roles.setActiveRole(activeConvId, name);
+    }
+    await emitStatus();
+  };
+
+  const setThinkingLevel = async (level: ModelThinkingLevel): Promise<void> => {
+    if (!(MODEL_THINKING_LEVELS as readonly string[]).includes(level)) {
+      throw new Error(
+        `Invalid reasoning level '${String(level)}'. Expected one of: ${MODEL_THINKING_LEVELS.join(", ")}`,
+      );
+    }
+    activeThinkingLevel = level;
+    const conv = await options.harness.conversation(activeConvId, ctx);
+    if (conv) {
+      await conv.configure({ thinkingLevel: level }, ctx);
     }
     await emitStatus();
   };
@@ -1391,6 +1420,7 @@ export function createHarsiHostClient(
     submitPrompt,
     switchModel,
     switchRole,
+    setThinkingLevel,
     resolveCheckpoint,
     steerSubagent,
     stopSubagent,

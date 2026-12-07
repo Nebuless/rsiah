@@ -15,6 +15,7 @@ import {
   type Harness,
   type HarsiHostClient,
   type ModelRef,
+  type ModelThinkingLevel,
   type MutableModels,
 } from "@harsi/core";
 import { createMemoryExtension, createMemoryStore } from "@harsi/memory";
@@ -45,6 +46,7 @@ export interface LiveHarsiHostOptions {
   readonly workspaceDir?: string;
   readonly model?: string;
   readonly role?: string;
+  readonly thinkingLevel?: ModelThinkingLevel;
   readonly noSandbox?: boolean;
   readonly networkAccess?: boolean;
   readonly pythonBin?: string;
@@ -311,6 +313,7 @@ export async function bootLiveHarsiHost(
         model: modelRef,
         cwd: workspaceDir,
         modelTools: [repl.replExecTool],
+        ...(options.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}),
       },
       BACKGROUND_CONTEXT,
     );
@@ -327,6 +330,9 @@ export async function bootLiveHarsiHost(
       activeConversationId: rootConv.id,
       initialModel: initialModelName,
       initialModelProfile: modelProfile,
+      ...(options.thinkingLevel
+        ? { initialThinkingLevel: options.thinkingLevel }
+        : {}),
       initialHarnessSha: bootstrap.seedCommitSha,
       noSandbox: options.noSandbox ?? false,
       onCustomProvidersUpdated: async () => {

@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { BACKGROUND_CONTEXT, type HostConversationUpdate } from "@harsi/core";
+import {
+  BACKGROUND_CONTEXT,
+  MODEL_THINKING_LEVELS,
+  type HostConversationUpdate,
+  type ModelThinkingLevel,
+} from "@harsi/core";
 import { HarsiTuiApp } from "./app.js";
 import { formatDoctorReport, runDoctor } from "./doctor.js";
 import {
@@ -21,6 +26,7 @@ export interface CliRunResult {
 export interface InteractiveCliOptions {
   readonly model?: string;
   readonly role?: string;
+  readonly thinkingLevel?: ModelThinkingLevel;
   readonly piHome?: string;
   readonly workspaceDir?: string;
   readonly noSandbox: boolean;
@@ -42,7 +48,7 @@ export interface CliRunHooks {
 
 export const CLI_USAGE_LINES = [
   "Usage:",
-  "  harsi [--model <id>] [--role <name>] [--pi-home <dir>] [--workspace <dir>] [--no-sandbox] [--prompt <text>] [--print] [--session-db <path>] [--engram-url <url>]",
+  "  harsi [--model <id>] [--role <name>] [--reasoning <level>] [--pi-home <dir>] [--workspace <dir>] [--no-sandbox] [--prompt <text>] [--print] [--session-db <path>] [--engram-url <url>]",
   "  harsi doctor [--fix] [--json] [--pi-home <path>] [--no-sandbox] [--engram-url <url>]",
   "  harsi replay <convId> --from <entryId> [--model <alias>] [--role <role>] [--dry-run] [--pi-home <dir>] [--workspace <dir>] [--session-db <path>] [--prompt <text>] [--json]",
 ] as const;
@@ -85,6 +91,7 @@ export function parseInteractiveCliArgs(
 ): ParsedInteractiveCliArgs {
   let model: string | undefined;
   let role: string | undefined;
+  let thinkingLevel: ModelThinkingLevel | undefined;
   let piHome: string | undefined;
   let workspaceDir: string | undefined;
   let noSandbox = false;
@@ -144,6 +151,22 @@ export function parseInteractiveCliArgs(
       }
       role = val.value;
       if (val.consumedNext) i += 1;
+    } else if (arg === "--reasoning" || arg === "--thinking") {
+      const val = takeValue(arg);
+      if (!val.ok) {
+        return { ok: false, stderr: val.stderr };
+      }
+      const normalized = val.value.trim().toLowerCase() === "none"
+        ? "off"
+        : val.value.trim().toLowerCase();
+      if (!(MODEL_THINKING_LEVELS as readonly string[]).includes(normalized)) {
+        return {
+          ok: false,
+          stderr: `Invalid value for ${arg}: '${val.value}'. Expected one of: ${MODEL_THINKING_LEVELS.join(", ")}\n`,
+        };
+      }
+      thinkingLevel = normalized as ModelThinkingLevel;
+      if (val.consumedNext) i += 1;
     } else if (arg === "--pi-home") {
       const val = takeValue("--pi-home");
       if (!val.ok) {
@@ -200,6 +223,7 @@ export function parseInteractiveCliArgs(
     options: {
       ...(model !== undefined ? { model } : {}),
       ...(role !== undefined ? { role } : {}),
+      ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
       ...(piHome !== undefined ? { piHome } : {}),
       ...(workspaceDir !== undefined ? { workspaceDir } : {}),
       noSandbox,
@@ -215,6 +239,9 @@ function toBootOptions(options: InteractiveCliOptions): LiveHarsiHostOptions {
   return {
     ...(options.model !== undefined ? { model: options.model } : {}),
     ...(options.role !== undefined ? { role: options.role } : {}),
+    ...(options.thinkingLevel !== undefined
+      ? { thinkingLevel: options.thinkingLevel }
+      : {}),
     ...(options.piHome !== undefined ? { piHome: options.piHome } : {}),
     ...(options.workspaceDir !== undefined
       ? { workspaceDir: options.workspaceDir }

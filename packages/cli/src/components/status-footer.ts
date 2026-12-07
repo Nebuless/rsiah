@@ -195,11 +195,15 @@ export class StatusFooter implements Component {
 
     const profileRole =
       status.modelProfile === "small" ? "badgeSmall" : "badgeFrontier";
+    const thinkingBadge =
+      status.thinkingLevel && status.thinkingLevel !== "off"
+        ? ` ${theme.fg("badgeFrontier", `[reasoning:${status.thinkingLevel}]`, { bold: true })}`
+        : "";
     const modelSegment = `${theme.fg("footerText", status.model, { bold: true })} ${theme.fg(
       profileRole,
       `[${status.modelProfile}]`,
       { bold: true },
-    )}`;
+    )}${thinkingBadge}`;
     leftParts.push(modelSegment);
 
     const isHexSha = /^[0-9a-f]+$/i.test(status.harnessSha);

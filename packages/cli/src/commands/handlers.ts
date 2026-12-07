@@ -1,7 +1,9 @@
-import type {
-  ConversationId,
-  HarsiHostClient,
-  HostStatusSnapshot,
+import {
+  MODEL_THINKING_LEVELS,
+  type ConversationId,
+  type HarsiHostClient,
+  type HostStatusSnapshot,
+  type ModelThinkingLevel,
 } from "@harsi/core";
 import { createDefaultHostStatus } from "../components/status-footer.js";
 import {
@@ -303,6 +305,49 @@ export class CommandDispatcher {
           ok: true,
           kind: "command",
           message: `Switched model to ${modelId}`,
+          parsed: cmd,
+        };
+      }
+
+      case "/reasoning": {
+        const rawLevel = cmd.args[0]?.trim().toLowerCase();
+        if (!rawLevel) {
+          const current = this.getStatus?.().thinkingLevel ?? "off";
+          return {
+            ok: true,
+            kind: "command",
+            message: `Reasoning effort: ${current} (usage: /reasoning <${MODEL_THINKING_LEVELS.join("|")}>)`,
+            parsed: cmd,
+          };
+        }
+        if (cmd.args.length > 1) {
+          return errorResult(
+            `Usage: /reasoning <${MODEL_THINKING_LEVELS.join("|")}>`,
+            cmd,
+          );
+        }
+        const normalized = rawLevel === "none" ? "off" : rawLevel;
+        if (!(MODEL_THINKING_LEVELS as readonly string[]).includes(normalized)) {
+          return errorResult(
+            `Invalid reasoning level '${rawLevel}'. Allowed: ${MODEL_THINKING_LEVELS.join(", ")}`,
+            cmd,
+          );
+        }
+        const check = requireHostClient(this.hostClient, "/reasoning", cmd);
+        if (!check.ok) {
+          return check.result;
+        }
+        if (!check.client.setThinkingLevel) {
+          return errorResult(
+            "/reasoning requires a host client that supports setThinkingLevel()",
+            cmd,
+          );
+        }
+        await check.client.setThinkingLevel(normalized as ModelThinkingLevel);
+        return {
+          ok: true,
+          kind: "command",
+          message: `Reasoning effort set to ${normalized}`,
           parsed: cmd,
         };
       }

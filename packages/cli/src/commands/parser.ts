@@ -31,6 +31,7 @@ export const BUILTIN_SLASH_COMMANDS: readonly BuiltinSlashCommandDef[] = [
   // Customization & Skills
   { name: "/role", category: "customization", description: "Switch active role or open role picker" },
   { name: "/model", category: "customization", description: "Switch active model or open model picker" },
+  { name: "/reasoning", category: "customization", description: "Set reasoning/thinking effort level (off|minimal|low|medium|high|xhigh|max)" },
   { name: "/custom-provider", category: "customization", description: "Manage custom providers" },
   { name: "/login", category: "customization", description: "Run OAuth login for a provider" },
   { name: "/logout", category: "customization", description: "Log out of an OAuth provider" },
