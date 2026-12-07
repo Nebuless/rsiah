@@ -483,7 +483,7 @@ export class HarsiTuiApp {
   private lastAccountedOverlayCount = 0;
   private hasSeenStatusUpdate = false;
   private pendingOverlayBumpFromRefine = 0;
-  private statusOverlayBumpsDuringActiveRefine = 0;
+  private deferredOverlayDeltaDuringActiveRefine = 0;
   private nextOverlayNoticeSeq = 0;
 
   private status: HostStatusSnapshot;
@@ -1385,7 +1385,7 @@ export class HarsiTuiApp {
       this.hasSeenStatusUpdate = true;
       this.lastAccountedOverlayCount = nextStatus.sessionOverlayCount;
       this.pendingOverlayBumpFromRefine = 0;
-      this.statusOverlayBumpsDuringActiveRefine = 0;
+      this.deferredOverlayDeltaDuringActiveRefine = 0;
       return;
     }
     const delta = nextStatus.sessionOverlayCount - this.lastAccountedOverlayCount;
@@ -1393,7 +1393,7 @@ export class HarsiTuiApp {
     if (delta < 0) {
       // Undo/restore decreased overlays; clear any pending refine bump credit.
       this.pendingOverlayBumpFromRefine = 0;
-      this.statusOverlayBumpsDuringActiveRefine = 0;
+      this.deferredOverlayDeltaDuringActiveRefine = 0;
       return;
     }
     if (delta === 0) {
@@ -1410,13 +1410,20 @@ export class HarsiTuiApp {
       (n) => isRefineTaskNode(n) && (n.status === "running" || n.status === "pending"),
     );
     if (hasActiveRefine) {
-      this.statusOverlayBumpsDuringActiveRefine += remainingDelta;
+      // Defer generic overlay toast until active refine tasks settle so status-first
+      // delivery neither duplicates nor suppresses a refine task's specific toast.
+      this.deferredOverlayDeltaDuringActiveRefine += remainingDelta;
+      return;
     }
 
+    this.emitGenericOverlayNotice(remainingDelta);
+  }
+
+  private emitGenericOverlayNotice(delta: number): void {
     this.nextOverlayNoticeSeq += 1;
-    const noteLabel = remainingDelta === 1 ? "session note" : "session notes";
+    const noteLabel = delta === 1 ? "session note" : "session notes";
     this.transcript.addNotice(
-      `Background refine.run() completed — +${remainingDelta} ${noteLabel} active (/harness diff)`,
+      `Background refine.run() completed — +${delta} ${noteLabel} active (/harness diff)`,
       `refine-overlay:${this.nextOverlayNoticeSeq}`,
     );
   }
@@ -1460,14 +1467,11 @@ export class HarsiTuiApp {
         continue;
       }
 
-      if (this.statusOverlayBumpsDuringActiveRefine > 0) {
-        // Status update already surfaced the overlay toast while this refine task was active;
-        // avoid emitting a duplicate success toast or reserving another credit.
-        this.statusOverlayBumpsDuringActiveRefine -= 1;
-        continue;
+      if (this.deferredOverlayDeltaDuringActiveRefine > 0) {
+        this.deferredOverlayDeltaDuringActiveRefine -= 1;
+      } else {
+        this.pendingOverlayBumpFromRefine += 1;
       }
-
-      this.pendingOverlayBumpFromRefine += 1;
       const overlayKey = extractRefineOverlayKey(node);
       if (overlayKey) {
         this.transcript.addNotice(
@@ -1492,8 +1496,10 @@ export class HarsiTuiApp {
     const stillHasActiveRefine = nextTaskGraph.nodes.some(
       (n) => isRefineTaskNode(n) && (n.status === "running" || n.status === "pending"),
     );
-    if (!stillHasActiveRefine) {
-      this.statusOverlayBumpsDuringActiveRefine = 0;
+    if (!stillHasActiveRefine && this.deferredOverlayDeltaDuringActiveRefine > 0) {
+      const unaccounted = this.deferredOverlayDeltaDuringActiveRefine;
+      this.deferredOverlayDeltaDuringActiveRefine = 0;
+      this.emitGenericOverlayNotice(unaccounted);
     }
 
     const currentWaitingKeys = new Set<string>();
