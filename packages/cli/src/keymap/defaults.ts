@@ -18,6 +18,7 @@ export const KEY_SCOPES: readonly KeyScope[] = [
 export const HARSI_KEY_ACTIONS = [
   "palette.open",
   "checkpoint.open",
+  "toggleTelemetryRail",
   "repl.togglePython",
   "repl.toggleDiff",
   "repl.toggleSpillover",
@@ -54,6 +55,13 @@ export const DEFAULT_KEYMAP_DEFINITIONS: Readonly<
     scope: "global",
     scopes: ["global"],
     description: "Open pending Tier 2 / workflow checkpoint approval overlay",
+  },
+  toggleTelemetryRail: {
+    action: "toggleTelemetryRail",
+    defaultKeys: ["ctrl+b"],
+    scope: "global",
+    scopes: ["global"],
+    description: "Toggle collapsible right-hand Telemetry Rail",
   },
   "repl.togglePython": {
     action: "repl.togglePython",

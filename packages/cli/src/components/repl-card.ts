@@ -1,4 +1,5 @@
 import type { ResolvedTheme } from "../theme/loader.js";
+import { styleVar } from "../theme/tokens.js";
 import type { TuiSlotRegistry } from "../slots/registry.js";
 import {
   truncateToWidth,
@@ -435,23 +436,30 @@ export class ReplCard implements Component, Focusable {
 
     const customRenderer = this.slots?.findToolRenderer(this.data.toolName);
     if (customRenderer) {
+      const contentWidth = Math.max(1, width - 2);
       const rendered = customRenderer.render({
         toolName: this.data.toolName,
         args: this.data.args,
         result: this.data.result,
         isError: this.data.isError,
         theme: this.theme,
-        width,
+        width: contentWidth,
       });
-      const rawLines = Array.isArray(rendered) ? rendered : rendered.render(width);
+      const rawLines = Array.isArray(rendered) ? rendered : rendered.render(contentWidth);
+      const accentBar = styleVar(
+        this.theme,
+        this.focused ? "accent" : "accent2",
+        "▎",
+        { bold: true },
+      );
       return rawLines.map((line, index) => {
         if (index === 0 && this.focused) {
           return truncateToWidth(
-            `${this.theme.fg("replCardAccent", "▸", { bold: true })} ${line}`,
+            `${accentBar}${this.theme.fg("replCardAccent", "▸", { bold: true })} ${line}`,
             width,
           );
         }
-        return truncateToWidth(line, width);
+        return truncateToWidth(`${accentBar} ${line}`, width);
       });
     }
 
@@ -470,9 +478,15 @@ export class ReplCard implements Component, Focusable {
   }
 
   private renderHeaderLine(width: number): string {
+    const accentBar = styleVar(
+      this.theme,
+      this.focused ? "accent" : "accent2",
+      "▎",
+      { bold: true },
+    );
     const focusGlyph = this.focused
-      ? this.theme.fg("replCardAccent", "▸ ", { bold: true })
-      : "  ";
+      ? this.theme.fg("replCardAccent", "▸", { bold: true })
+      : " ";
 
     const statusGlyph =
       this.data.status === "running"
@@ -502,7 +516,7 @@ export class ReplCard implements Component, Focusable {
       ? ` ${this.theme.fg("footerText", "[e:py d:diff o:out]")}`
       : "";
 
-    const content = `${focusGlyph}${statusGlyph} ${this.theme.fg("footerText", summary)}${durationHint}${spilloverHint}${modeTag}${focusHints}`;
+    const content = `${accentBar}${focusGlyph}${statusGlyph} ${styleVar(this.theme, "text", summary)}${durationHint}${spilloverHint}${modeTag}${focusHints}`;
     const truncated = truncateToWidth(content, width);
     const padLen = Math.max(0, width - visibleWidth(truncated));
     return this.theme.bg("replCardBg", `${truncated}${" ".repeat(padLen)}`);
@@ -515,7 +529,12 @@ export class ReplCard implements Component, Focusable {
   ): string[] {
     const out: string[] = [];
     const innerWidth = Math.max(1, width - 4);
-    const gutter = this.theme.fg("replCardAccent", "  │ ");
+    const accentKey = this.focused ? "accent" : "accent2";
+    const gutter = `${styleVar(this.theme, accentKey, "▎", { bold: true })} ${styleVar(
+      this.theme,
+      "border",
+      "│ ",
+    )}`;
     for (const raw of rawLines) {
       const wrapped = wrapTextWithAnsi(formatLine(raw), innerWidth);
       if (wrapped.length === 0) {

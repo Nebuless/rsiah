@@ -32,10 +32,11 @@ afterEach(() => {
 });
 
 describe("keymap defaults, overrides, conflict detection, and routing", () => {
-  it("defines all 10 Section 4.2 actions with expected defaults and scopes", () => {
-    expect(HARSI_KEY_ACTIONS).toHaveLength(10);
+  it("defines all 11 actions (including toggleTelemetryRail) with expected defaults and scopes", () => {
+    expect(HARSI_KEY_ACTIONS).toHaveLength(11);
     expect(DEFAULT_KEYMAP_DEFINITIONS["palette.open"].defaultKeys).toEqual(["ctrl+p"]);
     expect(DEFAULT_KEYMAP_DEFINITIONS["checkpoint.open"].defaultKeys).toEqual(["ctrl+k"]);
+    expect(DEFAULT_KEYMAP_DEFINITIONS["toggleTelemetryRail"].defaultKeys).toEqual(["ctrl+b"]);
     expect(DEFAULT_KEYMAP_DEFINITIONS["repl.togglePython"].defaultKeys).toEqual(["e"]);
     expect(DEFAULT_KEYMAP_DEFINITIONS["repl.toggleDiff"].defaultKeys).toEqual(["d"]);
     expect(DEFAULT_KEYMAP_DEFINITIONS["repl.toggleSpillover"].defaultKeys).toEqual(["o"]);
@@ -78,6 +79,7 @@ describe("keymap defaults, overrides, conflict detection, and routing", () => {
 
     // Global actions resolve from any scope
     expect(resolveAction("\x10", "editor", keymap)).toBe("palette.open");
+    expect(resolveAction("\x02", "editor", keymap)).toBe("toggleTelemetryRail");
     expect(resolveAction("\x0b", "replCard", keymap)).toBe("checkpoint.open");
     expect(resolveAction("\x10", "dashboard", keymap)).toBe("palette.open");
   });
@@ -94,7 +96,7 @@ describe("keymap defaults, overrides, conflict detection, and routing", () => {
     writeFileSync(
       filePath,
       JSON.stringify({
-        "palette.open": ["Ctrl+B", "f1"],
+        "palette.open": ["Ctrl+G", "f1"],
         "agent.steer": "t",
       }),
       "utf8",
@@ -104,7 +106,7 @@ describe("keymap defaults, overrides, conflict detection, and routing", () => {
     expect(keymap.source).toBe("file");
     expect(keymap.diagnostics).toEqual([]);
     expect(keymap.conflicts).toEqual([]);
-    expect(resolveAction("\x02", "editor", keymap)).toBe("palette.open");
+    expect(resolveAction("\x07", "editor", keymap)).toBe("palette.open");
     expect(resolveAction("\x1bOP", "editor", keymap)).toBe("palette.open");
     expect(resolveAction("\x10", "editor", keymap)).toBeNull();
     expect(resolveAction("t", "dashboard", keymap)).toBe("agent.steer");

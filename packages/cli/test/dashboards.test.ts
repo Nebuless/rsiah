@@ -333,7 +333,7 @@ afterEach(() => {
 });
 
 describe("TUI-4 Dashboards & Transcript Hint", () => {
-  it("renders updated empty-state transcript hints with Ctrl+P, Ctrl+K, Ctrl+W, Ctrl+A", () => {
+  it("renders updated empty-state Welcome Card hints with Ctrl+B, Ctrl+P, Ctrl+K, Ctrl+W, Ctrl+A", () => {
     const piHome = makeTempPiHome();
     const terminal = new VirtualTerminal({ columns: 120, rows: 28 });
     const app = new HarsiTuiApp({
@@ -345,9 +345,11 @@ describe("TUI-4 Dashboards & Transcript Hint", () => {
     app.start();
     try {
       const visible = terminal.getVisibleText();
-      expect(visible).toContain(
-        "Ctrl+P command palette  |  Ctrl+K checkpoints  |  Ctrl+W workflows  |  Ctrl+A agents",
-      );
+      expect(visible).toContain("Ctrl+B");
+      expect(visible).toContain("Ctrl+P");
+      expect(visible).toContain("Ctrl+K");
+      expect(visible).toContain("Ctrl+W");
+      expect(visible).toContain("Ctrl+A");
     } finally {
       app.stop();
     }

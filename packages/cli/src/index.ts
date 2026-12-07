@@ -7,6 +7,7 @@ export * from "./components/autocomplete.js";
 export * from "./components/editor-bar.js";
 export * from "./components/repl-card.js";
 export * from "./components/status-footer.js";
+export * from "./components/telemetry-rail.js";
 export * from "./components/transcript.js";
 export * from "./dashboards/agents-dashboard.js";
 export * from "./dashboards/context-inspector.js";
