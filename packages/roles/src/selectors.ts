@@ -117,6 +117,7 @@ export function deriveReplPermissions(
   const maxNamespaces: string[] = [...DEFAULT_ORCHESTRATION_NAMESPACES];
   if (hasFsTool) {
     maxNamespaces.unshift("fs");
+    if (allowedTools.includes("read")) maxNamespaces.push("media");
   }
   if (hasBash) {
     maxNamespaces.push("sh");

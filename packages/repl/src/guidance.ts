@@ -57,6 +57,18 @@ export const BUILTIN_TOOL_GUIDANCE: readonly ToolGuidanceFile[] = [
     },
   },
   {
+    namespace: "media",
+    summary: "Attach workspace images to the current REPL result.",
+    tools: {
+      "media.view": {
+        signature: "media.view(path: str, max_bytes: int | None = None) -> dict",
+        description: "Attach a PNG, JPEG, WebP, or GIF image for visual inspection.",
+        example: 'media.view("screenshot.png")',
+        notes: "Defaults to 8 MiB per image; at most four images per cell.",
+      },
+    },
+  },
+  {
     namespace: "sh",
     summary: "Host shell command execution via guarded bash tool.",
     tools: {

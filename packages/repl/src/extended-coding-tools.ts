@@ -537,6 +537,51 @@ const lsParams = obj({
 export function createExtendedCodingTools(
   options: ExtendedCodingToolsOptions,
 ): readonly ToolRegistration[] {
+  const mediaTool = defineTool({
+    name: "media.view",
+    description: "Read a guarded workspace image for a REPL attachment.",
+    parameters: obj({ path: str(), maxBytes: opt(int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })) }),
+    callers: ["tools"],
+    replay: "safe",
+    execute: async (args, api) => {
+      const workspace = effectiveWorkspaceDir(options, api);
+      const raw = args.path.startsWith("~/") ? path.join(os.homedir(), args.path.slice(2)) : args.path;
+      const decision = guardToolPath({ targetPath: raw, action: "read", workspaceDir: workspace, piHome: options.piHome });
+      if (!decision.allowed) throw new Error(decision.reason ?? "Image path denied");
+      const resolved = path.resolve(workspace, raw);
+      const handle = await open(resolved, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+      try {
+        const actual = await realpath(`${process.platform === "linux" ? "/proc/self/fd" : "/dev/fd"}/${handle.fd}`);
+        const relative = path.relative(await realpath(workspace), actual);
+        if (relative.startsWith("..") || path.isAbsolute(relative) || /(?:^|\/)(?:\.ssh|\.aws|\.pi\/credentials)(?:\/|$)/.test(actual)) {
+          throw new Error("Image path is outside the workspace or protected");
+        }
+        const checked = guardToolPath({ targetPath: actual, action: "read", workspaceDir: workspace, piHome: options.piHome });
+        if (!checked.allowed) throw new Error(checked.reason ?? "Image path denied");
+        const info = await handle.stat();
+        const limit = args.maxBytes ?? 8 * 1024 * 1024;
+        if (!info.isFile() || info.size > limit) throw new Error(`Image must be a regular file no larger than ${limit} bytes`);
+        const buffer = Buffer.alloc(Math.min(info.size + 1, limit + 1));
+        let length = 0;
+        while (length < buffer.length) {
+          const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+          if (!bytesRead) break;
+          length += bytesRead;
+        }
+        if (length > limit || length > info.size) throw new Error(`Image exceeds ${limit} bytes or changed during reading`);
+        const data = buffer.subarray(0, length);
+        const ext = path.extname(actual).toLowerCase();
+        const mimeType = ext === ".png" && data.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10])) ? "image/png"
+          : [".jpg", ".jpeg"].includes(ext) && data.subarray(0, 3).equals(Buffer.from([255,216,255])) ? "image/jpeg"
+          : ext === ".gif" && ["GIF87a", "GIF89a"].includes(data.subarray(0, 6).toString("ascii")) ? "image/gif"
+          : ext === ".webp" && data.subarray(0, 4).toString("ascii") === "RIFF" && data.subarray(8, 12).toString("ascii") === "WEBP" ? "image/webp" : null;
+        if (!mimeType) throw new Error("Unsupported image or file extension does not match image signature");
+        assertContentClean(data.toString("latin1"), "image");
+        return { output: [{ type: "text", text: "Image loaded" }], details: { data: data.toString("base64"), mimeType, bytes: length } };
+      } finally { await handle.close(); }
+    },
+  });
+
   const readTool = defineTool({
     name: "read",
     description: "Read a workspace UTF-8 text file with optional 1-based line offset and limit.",
@@ -841,5 +886,5 @@ export function createExtendedCodingTools(
     },
   });
 
-  return [readTool, writeTool, editTool, bashTool, globTool, findTool, grepTool, lsTool];
+  return [mediaTool, readTool, writeTool, editTool, bashTool, globTool, findTool, grepTool, lsTool];
 }
