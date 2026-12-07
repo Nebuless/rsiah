@@ -259,13 +259,20 @@ export class StatusFooter implements Component {
     const rightText = rightParts.join(sep);
     const rightWidth = visibleWidth(rightText);
 
-    // Drop trailing left segments (e.g. harness@...) cleanly at narrow widths
-    // rather than slicing a label mid-word.
+    // At narrow widths, drop the lower-priority harness@... label first (index 1)
+    // before dropping other trailing segments so urgent badges (WARN/RSI/CHECKPOINT)
+    // remain visible and labels are not sliced mid-word.
     const fittedLeft = [...leftParts];
+    let harnessDropped = false;
     let leftText = fittedLeft.join(sep);
     let leftWidth = visibleWidth(leftText);
     while (fittedLeft.length > 1 && leftWidth + rightWidth + 2 > width) {
-      fittedLeft.pop();
+      if (!harnessDropped && fittedLeft.length > 1) {
+        fittedLeft.splice(1, 1);
+        harnessDropped = true;
+      } else {
+        fittedLeft.pop();
+      }
       leftText = fittedLeft.join(sep);
       leftWidth = visibleWidth(leftText);
     }
