@@ -32,8 +32,8 @@ afterEach(() => {
 });
 
 describe("keymap defaults, overrides, conflict detection, and routing", () => {
-  it("defines all 11 actions (including toggleTelemetryRail) with expected defaults and scopes", () => {
-    expect(HARSI_KEY_ACTIONS).toHaveLength(11);
+  it("defines all 13 actions with expected defaults and scopes", () => {
+    expect(HARSI_KEY_ACTIONS).toHaveLength(13);
     expect(DEFAULT_KEYMAP_DEFINITIONS["palette.open"].defaultKeys).toEqual(["ctrl+p"]);
     expect(DEFAULT_KEYMAP_DEFINITIONS["checkpoint.open"].defaultKeys).toEqual(["ctrl+k"]);
     expect(DEFAULT_KEYMAP_DEFINITIONS["toggleTelemetryRail"].defaultKeys).toEqual(["ctrl+b"]);
