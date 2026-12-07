@@ -284,6 +284,8 @@ function classifySingleEntry(
   }
 
   if (
+    normalized.startsWith("prompt/addenda/") ||
+    normalized.startsWith("tools/guidance/") ||
     /^prompt\/[^/]+\.md$/.test(normalized) ||
     /^memory\/[^/]+\.md$/.test(normalized) ||
     normalized.startsWith("notes/")

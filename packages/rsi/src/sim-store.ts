@@ -38,6 +38,11 @@ export interface SimRecord {
   readonly commitSha?: string;
   readonly revertedCommitSha?: string;
   readonly reason?: string;
+  readonly operationKind?: "prune";
+  readonly promptTokensBefore?: number;
+  readonly promptTokensAfter?: number;
+  readonly tokensPerTaskBefore?: number;
+  readonly tokensPerTaskAfter?: number;
   readonly metrics?: SimEfficiencyMetrics;
   readonly baselineMetrics?: Readonly<Record<string, number>>;
   readonly candidateMetrics?: Readonly<Record<string, number>>;
@@ -60,6 +65,11 @@ export interface CreateSimRecordInput {
   readonly commitSha?: string;
   readonly revertedCommitSha?: string;
   readonly reason?: string;
+  readonly operationKind?: "prune";
+  readonly promptTokensBefore?: number;
+  readonly promptTokensAfter?: number;
+  readonly tokensPerTaskBefore?: number;
+  readonly tokensPerTaskAfter?: number;
   readonly metrics?: SimEfficiencyMetrics;
   readonly baselineMetrics?: Readonly<Record<string, number>>;
   readonly candidateMetrics?: Readonly<Record<string, number>>;
@@ -165,6 +175,11 @@ export class SimStore {
         ? { revertedCommitSha: input.revertedCommitSha }
         : {}),
       ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      ...(input.operationKind !== undefined ? { operationKind: input.operationKind } : {}),
+      ...(input.promptTokensBefore !== undefined ? { promptTokensBefore: input.promptTokensBefore } : {}),
+      ...(input.promptTokensAfter !== undefined ? { promptTokensAfter: input.promptTokensAfter } : {}),
+      ...(input.tokensPerTaskBefore !== undefined ? { tokensPerTaskBefore: input.tokensPerTaskBefore } : {}),
+      ...(input.tokensPerTaskAfter !== undefined ? { tokensPerTaskAfter: input.tokensPerTaskAfter } : {}),
       ...(input.metrics !== undefined ? { metrics: input.metrics } : {}),
       ...(input.baselineMetrics !== undefined
         ? { baselineMetrics: input.baselineMetrics }

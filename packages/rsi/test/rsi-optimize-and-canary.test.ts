@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -20,6 +20,7 @@ import {
   type CanaryEvent,
   CanaryMonitor,
   computeRsiScoreDelta,
+  proposePruningCandidates,
   createRsiOptimizeWorkflow,
   DEFAULT_CANARY_ERROR_SPIKE_THRESHOLD,
   DEFAULT_CANARY_MIN_SESSIONS,
@@ -73,6 +74,57 @@ afterEach(async () => {
 });
 
 describe("Deep-loop rsiOptimize & Composite ΔS", () => {
+  it("proposes and commits a measured Tier-1 deletion, and rejects regressions and Tier-3 deletions", async () => {
+    const piHome = await makeTempDir("harsi-prune-");
+    const repoDir = await makeTempDir("harsi-prune-repo-");
+    await initGitRepo(repoDir);
+    await bootstrapHarsiHome(piHome);
+    const harnessDir = path.join(piHome, "harness");
+    const note = "prompt/addenda/bloated.md";
+    await mkdir(path.dirname(path.join(harnessDir, note)), { recursive: true });
+    await writeFile(path.join(harnessDir, note), "Repeated guidance. ".repeat(200));
+    await execFileAsync("git", ["add", note], { cwd: harnessDir });
+    await execFileAsync("git", ["commit", "-m", "Add note"], { cwd: harnessDir });
+    const proposals = await proposePruningCandidates(harnessDir);
+    expect(proposals.map((p) => p.targetPath)).toContain(note);
+    const workflows = new WorkflowsEngine({ piHome, repoDir, defaultModel: { provider: "faux", modelId: "faux-model" } });
+    const baseline = { gatePass: 1, replErrorRate: 0, turns: 4, cost: 1, promptTokens: 1000 };
+    try {
+      workflows.defineWorkflowFunction({ name: "prune_success", execute: createRsiOptimizeWorkflow({
+        piHome, workspaceDir: repoDir, mode: "sequential", candidateCount: 0, baseline,
+        evaluator: async ({ harnessProbeDir }) => ({
+          candidate: { ...baseline, promptTokens: 900 },
+          regressionPassed: 1, regressionTotal: 1,
+          observedOutcome: await readFile(path.join(harnessProbeDir, note), "utf8").then(() => "still exists", () => "deleted"),
+        }),
+      }).execute });
+      const promoted = await workflows.executeDirect<RsiOptimizeResult>({ runId: "prune-success", workflowName: "prune_success", input: { piHome, workspaceDir: repoDir } });
+      expect(promoted.status).toBe("promoted");
+      expect(promoted.simRecords.at(-1)).toMatchObject({ operationKind: "prune", promptTokensBefore: 1000, promptTokensAfter: 900, observedOutcome: "deleted" });
+      await expect(readFile(path.join(harnessDir, note))).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await execFileAsync("git", ["status", "--porcelain", "--", note], { cwd: harnessDir })).stdout).toBe("");
+      const makeProposal = (targetPath: string): RsiProposal => ({ id: targetPath, rootCauseId: "prune-reject", summary: "Delete note", rationale: "Test", predictedOutcome: "Test", targetPath, action: "delete", content: "" });
+      for (const [name, targetPath] of [["regression", "prompt/addenda/load-bearing.md"], ["tier3", "prompt/core.md"]] as const) {
+        if (name === "regression") {
+          await writeFile(path.join(harnessDir, targetPath), "required note");
+          await execFileAsync("git", ["add", targetPath], { cwd: harnessDir });
+          await execFileAsync("git", ["commit", "-m", "Add required note"], { cwd: harnessDir });
+        }
+        workflows.defineWorkflowFunction({ name, execute: createRsiOptimizeWorkflow({
+          piHome, workspaceDir: repoDir, mode: "sequential", candidateCount: 1, enablePruning: false, baseline,
+          proposer: () => makeProposal(targetPath),
+          evaluator: () => ({ candidate: { ...baseline, gatePass: 0.5, promptTokens: 500 }, regressionPassed: 1, regressionTotal: 2, observedOutcome: "regression" }),
+        }).execute });
+        const rejected = await workflows.executeDirect<RsiOptimizeResult>({ runId: `prune-${name}`, workflowName: name, input: { piHome, workspaceDir: repoDir } });
+        expect(rejected.status).toBe("rejected");
+        expect(rejected.reason).toMatch(name === "tier3" ? /TIER3_FORBIDDEN/ : /REGRESSION_FAILED/);
+        expect(rejected.simRecords[0]).toMatchObject({ operationKind: "prune", outcome: "rejected" });
+      }
+      const records = await new SimStore(piHome).listRecords();
+      expect(records.filter((r) => r.operationKind === "prune")).toHaveLength(3);
+    } finally { await workflows.close(); }
+  });
+
   it("computes the exact Section 8.2 composite ΔS formula", () => {
     const delta = computeRsiScoreDelta(
       { gatePass: 0.5, replErrorRate: 0.4, turns: 10, cost: 2.0 },
