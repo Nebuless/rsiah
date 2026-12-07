@@ -126,6 +126,7 @@ export interface WorkflowTaskOutcome {
 export interface WorkflowsEngineOptions {
   readonly piHome: string;
   readonly repoDir: string;
+  readonly agentsHome?: string;
   readonly journalDbPath?: string;
   readonly defaultModel: ModelRef;
   readonly defaultBudget?: WorkflowBudgetConfig;
@@ -208,6 +209,7 @@ export class WorkflowsEngine {
 
   private readonly piHome: string;
   private readonly repoDir: string;
+  private readonly agentsHome: string | undefined;
   private readonly defaultModel: ModelRef;
   private readonly defaultBudget: WorkflowBudgetConfig | undefined;
   private readonly repl: ReplExtensionController | undefined;
@@ -234,6 +236,7 @@ export class WorkflowsEngine {
   constructor(options: WorkflowsEngineOptions) {
     this.piHome = path.resolve(options.piHome);
     this.repoDir = path.resolve(options.repoDir);
+    this.agentsHome = options.agentsHome;
     const dbPath =
       options.journalDbPath ??
       path.join(this.piHome, "run", "workflows.sqlite");
@@ -931,6 +934,7 @@ export class WorkflowsEngine {
             ctx: params.ctx,
             piHome: this.piHome,
             repoDir: this.repoDir,
+            ...(this.agentsHome !== undefined ? { agentsHome: this.agentsHome } : {}),
             defaultCwd: options?.cwd ?? params.cwd,
             defaultModel: this.defaultModel,
             workflowResultTool: this.workflowResultTool,
@@ -1046,6 +1050,7 @@ export class WorkflowsEngine {
               ctx: params.ctx,
               piHome: this.piHome,
               repoDir: this.repoDir,
+              ...(this.agentsHome !== undefined ? { agentsHome: this.agentsHome } : {}),
               defaultCwd: options?.cwd ?? params.cwd,
               defaultModel: this.defaultModel,
               workflowResultTool: this.workflowResultTool,

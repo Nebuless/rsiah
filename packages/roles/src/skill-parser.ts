@@ -1,16 +1,20 @@
-import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { parseMarkdownFrontmatter } from "@harsi/guardrails";
 import { isSkillAllowedByRole } from "./discovery.js";
 import { isProjectTrusted } from "./trust.js";
 import type {
+  DiscoveredSkillSummary,
   ParsedSkillInput,
   ResolvedRoleProfile,
   ResolvedSkill,
   RoleDiagnostic,
+  SkillDiscoveryResult,
   SkillPipelinePlan,
   SkillPipelineStage,
+  SkillRootKind,
+  SkillSource,
 } from "./types.js";
 
 export class UnauthorizedSkillError extends Error {
@@ -41,19 +45,213 @@ export class SkillNotFoundError extends Error {
 export interface LoadSkillOptions {
   readonly piHome: string;
   readonly repoDir?: string;
+  readonly agentsHome?: string;
+}
+
+export interface ListDiscoveredSkillsOptions extends LoadSkillOptions {
+  readonly includeUntrustedProjectSkills?: boolean;
 }
 
 export interface ExpandSkillPromptOptions extends LoadSkillOptions {
   readonly role: Pick<ResolvedRoleProfile, "name" | "allowedSkills" | "deniedSkills">;
 }
 
+interface SkillSearchRoot {
+  readonly dir: string;
+  readonly source: SkillSource;
+  readonly rootKind: SkillRootKind;
+}
+
+/**
+ * Resolve the global `.agents` home directory (`agentsHome`, `HARSI_AGENTS_HOME`, `AGENTS_HOME`, or `~/.agents`).
+ */
+export function resolveDefaultAgentsHome(explicitAgentsHome?: string): string {
+  if (explicitAgentsHome && explicitAgentsHome.trim().length > 0) {
+    return path.resolve(explicitAgentsHome.trim());
+  }
+  const fromEnv = process.env.HARSI_AGENTS_HOME ?? process.env.AGENTS_HOME;
+  if (fromEnv && fromEnv.trim().length > 0) {
+    return path.resolve(fromEnv.trim());
+  }
+  return path.join(os.homedir(), ".agents");
+}
+
+function getSkillSearchRoots(options: LoadSkillOptions): readonly SkillSearchRoot[] {
+  const roots: SkillSearchRoot[] = [];
+  if (options.repoDir) {
+    const resolvedRepo = path.resolve(options.repoDir);
+    roots.push(
+      {
+        dir: path.join(resolvedRepo, ".pi", "harness", "skills"),
+        source: "project",
+        rootKind: "project_pi",
+      },
+      {
+        dir: path.join(resolvedRepo, ".agents", "skills"),
+        source: "project",
+        rootKind: "project_agents",
+      },
+    );
+  }
+  roots.push(
+    {
+      dir: path.join(path.resolve(options.piHome), "harness", "skills"),
+      source: "global",
+      rootKind: "global_pi",
+    },
+    {
+      dir: path.join(resolveDefaultAgentsHome(options.agentsHome), "skills"),
+      source: "global",
+      rootKind: "global_agents",
+    },
+  );
+  return roots;
+}
+
 function isValidSkillSlug(slug: string): boolean {
   return /^[a-zA-Z0-9._-]+$/.test(slug) && !slug.includes("..");
 }
 
+async function readSkillFile(
+  slug: string,
+  filePath: string,
+  source: SkillSource,
+): Promise<ResolvedSkill | undefined> {
+  try {
+    const fileStat = await stat(filePath);
+    if (!fileStat.isFile()) {
+      return undefined;
+    }
+    const content = await readFile(filePath, "utf8");
+    const parsed = parseMarkdownFrontmatter(content);
+    const name =
+      typeof parsed.frontmatter?.["name"] === "string" &&
+      parsed.frontmatter["name"].trim().length > 0
+        ? parsed.frontmatter["name"].trim()
+        : undefined;
+    const description =
+      typeof parsed.frontmatter?.["description"] === "string"
+        ? parsed.frontmatter["description"]
+        : undefined;
+    return {
+      slug,
+      ...(name !== undefined ? { name } : {}),
+      ...(description !== undefined ? { description } : {}),
+      content,
+      body: parsed.body.trim(),
+      source,
+      filePath,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+async function readSkillsFromDirectory(
+  root: SkillSearchRoot,
+  trusted: boolean,
+): Promise<DiscoveredSkillSummary[]> {
+  let entries;
+  try {
+    entries = await readdir(root.dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const out: DiscoveredSkillSummary[] = [];
+  for (const entry of entries) {
+    if (!isValidSkillSlug(entry.name)) {
+      continue;
+    }
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) {
+      continue;
+    }
+    const entryDir = path.join(root.dir, entry.name);
+    try {
+      const dirStat = await stat(entryDir);
+      if (!dirStat.isDirectory()) {
+        continue;
+      }
+    } catch {
+      continue;
+    }
+
+    const skillPath = path.join(entryDir, "SKILL.md");
+    const resolved = await readSkillFile(entry.name, skillPath, root.source);
+    if (!resolved) {
+      continue;
+    }
+    out.push({
+      slug: entry.name,
+      name: resolved.name ?? entry.name,
+      description: resolved.description ?? "",
+      filePath: skillPath,
+      source: root.source,
+      rootKind: root.rootKind,
+      trusted,
+    });
+  }
+  return out;
+}
+
 /**
- * Load a skill definition (`SKILL.md`) from trusted `<repo>/.pi/harness/skills/<slug>/SKILL.md`
- * or global `<piHome>/harness/skills/<slug>/SKILL.md`.
+ * Discover skills across all roots in precedence order:
+ * 1. `<repo>/.pi/harness/skills/<slug>/SKILL.md` (`source: "project"`)
+ * 2. `<repo>/.agents/skills/<slug>/SKILL.md` (`source: "project"`)
+ * 3. `<piHome>/harness/skills/<slug>/SKILL.md` (`source: "global"`)
+ * 4. `<agentsHome>/skills/<slug>/SKILL.md` (`source: "global"`)
+ */
+export async function listDiscoveredSkills(
+  options: ListDiscoveredSkillsOptions,
+): Promise<SkillDiscoveryResult> {
+  const roots = getSkillSearchRoots(options);
+  const bySlug = new Map<string, DiscoveredSkillSummary>();
+  const diagnostics: RoleDiagnostic[] = [];
+
+  let cachedTrusted: boolean | undefined;
+  const checkProjectTrusted = async (): Promise<boolean> => {
+    if (cachedTrusted === undefined) {
+      cachedTrusted = options.repoDir
+        ? await isProjectTrusted(options.piHome, options.repoDir)
+        : false;
+    }
+    return cachedTrusted;
+  };
+
+  for (const root of roots) {
+    const trusted =
+      root.source === "project" ? await checkProjectTrusted() : true;
+    const entries = await readSkillsFromDirectory(root, trusted);
+    for (const entry of entries) {
+      if (root.source === "project" && !trusted) {
+        diagnostics.push({
+          code: "untrusted_project_skill",
+          message: `Ignored untrusted project skill '${entry.slug}' at '${entry.filePath}'.`,
+          filePath: entry.filePath,
+          slug: entry.slug,
+        });
+        if (!options.includeUntrustedProjectSkills) {
+          continue;
+        }
+      }
+      if (!bySlug.has(entry.slug)) {
+        bySlug.set(entry.slug, entry);
+      }
+    }
+  }
+
+  const skills = [...bySlug.values()].sort((a, b) =>
+    a.slug.localeCompare(b.slug),
+  );
+  return { skills, diagnostics };
+}
+
+/**
+ * Load a skill definition (`SKILL.md`) across project and global skill roots in precedence order:
+ * 1. `<repo>/.pi/harness/skills/<slug>/SKILL.md` (trusted projects only)
+ * 2. `<repo>/.agents/skills/<slug>/SKILL.md` (trusted projects only)
+ * 3. `<piHome>/harness/skills/<slug>/SKILL.md`
+ * 4. `<agentsHome>/skills/<slug>/SKILL.md`
  */
 export async function loadSkill(
   slug: string,
@@ -64,74 +262,39 @@ export async function loadSkill(
   }
 
   const warnings: RoleDiagnostic[] = [];
-
-  if (options.repoDir) {
-    const projectSkillPath = path.join(
-      path.resolve(options.repoDir),
-      ".pi",
-      "harness",
-      "skills",
-      slug,
-      "SKILL.md",
-    );
-    if (existsSync(projectSkillPath)) {
-      const trusted = await isProjectTrusted(options.piHome, options.repoDir);
-      if (trusted) {
-        const content = await readFile(projectSkillPath, "utf8");
-        const parsed = parseMarkdownFrontmatter(content);
-        const description =
-          typeof parsed.frontmatter?.["description"] === "string"
-            ? parsed.frontmatter["description"]
-            : undefined;
-        return {
-          skill: {
-            slug,
-            ...(description !== undefined ? { description } : {}),
-            content,
-            body: parsed.body.trim(),
-            source: "project",
-            filePath: projectSkillPath,
-          },
-          warnings,
-        };
-      }
-      warnings.push({
-        code: "untrusted_project_skill",
-        message: `Ignored untrusted project skill '${slug}' at '${projectSkillPath}'.`,
-        filePath: projectSkillPath,
-        slug,
-      });
+  const roots = getSkillSearchRoots(options);
+  let cachedTrusted: boolean | undefined;
+  const checkProjectTrusted = async (): Promise<boolean> => {
+    if (cachedTrusted === undefined) {
+      cachedTrusted = options.repoDir
+        ? await isProjectTrusted(options.piHome, options.repoDir)
+        : false;
     }
-  }
-
-  const globalSkillPath = path.join(
-    path.resolve(options.piHome),
-    "harness",
-    "skills",
-    slug,
-    "SKILL.md",
-  );
-  if (!existsSync(globalSkillPath)) {
-    throw new SkillNotFoundError(slug);
-  }
-
-  const content = await readFile(globalSkillPath, "utf8");
-  const parsed = parseMarkdownFrontmatter(content);
-  const description =
-    typeof parsed.frontmatter?.["description"] === "string"
-      ? parsed.frontmatter["description"]
-      : undefined;
-  return {
-    skill: {
-      slug,
-      ...(description !== undefined ? { description } : {}),
-      content,
-      body: parsed.body.trim(),
-      source: "global",
-      filePath: globalSkillPath,
-    },
-    warnings,
+    return cachedTrusted;
   };
+
+  for (const root of roots) {
+    const skillPath = path.join(root.dir, slug, "SKILL.md");
+    const skill = await readSkillFile(slug, skillPath, root.source);
+    if (!skill) {
+      continue;
+    }
+    if (root.source === "project") {
+      const trusted = await checkProjectTrusted();
+      if (!trusted) {
+        warnings.push({
+          code: "untrusted_project_skill",
+          message: `Ignored untrusted project skill '${slug}' at '${skillPath}'.`,
+          filePath: skillPath,
+          slug,
+        });
+        continue;
+      }
+    }
+    return { skill, warnings };
+  }
+
+  throw new SkillNotFoundError(slug);
 }
 
 function formatSkillRefBlock(skill: ResolvedSkill): string {

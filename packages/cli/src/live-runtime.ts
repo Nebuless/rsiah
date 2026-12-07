@@ -32,7 +32,11 @@ import {
   ensureKernelVenv,
   resolveModelProfile,
 } from "@harsi/repl";
-import { createRolesResolver, resolveRole } from "@harsi/roles";
+import {
+  createRolesResolver,
+  resolveDefaultAgentsHome,
+  resolveRole,
+} from "@harsi/roles";
 import {
   CanaryMonitor,
   createContinualRsiExtension,
@@ -44,6 +48,7 @@ import { WorkflowsEngine } from "@harsi/workflows";
 export interface LiveHarsiHostOptions {
   readonly piHome?: string;
   readonly workspaceDir?: string;
+  readonly agentsHome?: string;
   readonly model?: string;
   readonly role?: string;
   readonly thinkingLevel?: ModelThinkingLevel;
@@ -132,6 +137,7 @@ export async function bootLiveHarsiHost(
 ): Promise<LiveHarsiHostRuntime> {
   const piHome = resolveDefaultPiHome(options.piHome);
   const workspaceDir = path.resolve(options.workspaceDir ?? process.cwd());
+  const agentsHome = resolveDefaultAgentsHome(options.agentsHome);
   const sessionDbPath = options.sessionDbPath
     ? path.resolve(options.sessionDbPath)
     : resolveWorkspaceSessionDbPath(piHome, workspaceDir);
@@ -242,6 +248,7 @@ export async function bootLiveHarsiHost(
   const rolesResolver = createRolesResolver({
     piHome,
     repoDir: workspaceDir,
+    agentsHome,
     defaultRole: requestedRole,
     repl,
   });
@@ -249,6 +256,7 @@ export async function bootLiveHarsiHost(
   const workflows = new WorkflowsEngine({
     piHome,
     repoDir: workspaceDir,
+    agentsHome,
     defaultModel: modelRef,
     repl,
     roles: rolesResolver,
@@ -322,6 +330,7 @@ export async function bootLiveHarsiHost(
     const hostClient = createHarsiHostClient({
       piHome,
       workspaceDir,
+      agentsHome,
       harness,
       roles: rolesResolver,
       workflows,

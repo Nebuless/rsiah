@@ -784,7 +784,12 @@ export class CommandDispatcher {
       };
     }
 
-    if (action === "remove" || action === "inspect" || action === "toggle") {
+    if (
+      action === "remove" ||
+      action === "inspect" ||
+      action === "preview" ||
+      action === "toggle"
+    ) {
       const slug = cmd.args[1];
       if (!slug || cmd.args.length > 2) {
         return errorResult(`Usage: /skills ${action} <slug>`, cmd);
@@ -805,7 +810,7 @@ export class CommandDispatcher {
     }
 
     return errorResult(
-      "Usage: /skills [list | install <slug|source> [source] | remove <slug> | inspect <slug>]",
+      "Usage: /skills [list | install <slug|source> [source] | remove <slug> | inspect <slug> | preview <slug> | toggle <slug>]",
       cmd,
     );
   }

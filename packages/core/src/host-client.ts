@@ -90,7 +90,14 @@ export interface CustomProviderCommand {
 }
 
 export interface SkillManagementCommand {
-  readonly action: "list" | "install" | "remove" | "inspect" | "toggle" | "create";
+  readonly action:
+    | "list"
+    | "install"
+    | "remove"
+    | "inspect"
+    | "preview"
+    | "toggle"
+    | "create";
   readonly slug?: string;
   readonly source?: string;
   readonly enabled?: boolean;
