@@ -31,6 +31,8 @@ export const BUILTIN_SLASH_COMMANDS: readonly BuiltinSlashCommandDef[] = [
   { name: "/workflow", category: "workflow", description: "Open workflow Gantt inspector" },
   { name: "/agents", category: "workflow", description: "Open agents inspector" },
   { name: "/subagents", category: "workflow", description: "Manage or inspect active subagents" },
+  { name: "/copy", category: "customization", description: "Copy latest assistant reply" },
+  { name: "/export", category: "customization", description: "Export transcript to Markdown" },
   // Customization & Skills
   { name: "/role", category: "customization", description: "Switch active role or open role picker" },
   { name: "/model", category: "customization", description: "Switch active model or open model picker" },
