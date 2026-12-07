@@ -26,6 +26,7 @@ import {
   opt,
   RsiSessionHarnessDoc,
   str,
+  section,
   type TaskId,
   type ToolExecutionApi,
   type ToolRegistration,
@@ -74,6 +75,8 @@ export interface AutoCompactTriggerEvent {
 export interface ReplExtensionOptions {
   readonly piHome: string;
   readonly workspaceDir: string;
+  readonly minimalPrompt?: boolean;
+  readonly onHostRpc?: () => void;
   readonly manifest?: HarnessManifest;
   readonly modelProfile?: ModelProfile;
   readonly modelId?: string;
@@ -451,6 +454,7 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
     attachments: { type: "image"; data: string; mimeType: string }[],
     truncation: { value: boolean },
   ): Promise<unknown> => {
+    options.onHostRpc?.();
     if (req.qualifiedName === "media.view") {
       if (attachments.length >= 4) {
         truncation.value = true;
@@ -893,7 +897,7 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
     },
   });
 
-  const promptSections = createPromptSections({
+  const fullPromptSections = createPromptSections({
     piHome,
     modelProfile: resolvedProfile,
     ...(options.allowedNamespaces !== undefined
@@ -905,6 +909,10 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
       ? { includeInstructionsSection: options.includeInstructionsSection }
       : {}),
   });
+
+  const promptSections = options.minimalPrompt
+    ? [fullPromptSections[0]!, section("repl-primer", () => "Use repl_exec to run Python in the workspace."), fullPromptSections[3]!]
+    : fullPromptSections;
 
   const generationHook = hook(GenerationTask, {
     afterTools: async (_assistant, results, api) => {

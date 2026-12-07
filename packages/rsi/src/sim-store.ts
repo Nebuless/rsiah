@@ -13,6 +13,16 @@ export interface SimProvenance {
   readonly timestamp: number;
 }
 
+export interface SimEfficiencyMetrics {
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly cachedInputTokens?: number;
+  readonly tokensPerTask?: number;
+  readonly cacheHitRate?: number;
+  readonly opsPerCell?: number;
+  readonly usdPerTask?: number;
+}
+
 export interface SimRecord {
   readonly id: string;
   readonly rootCauseId: string;
@@ -28,6 +38,7 @@ export interface SimRecord {
   readonly commitSha?: string;
   readonly revertedCommitSha?: string;
   readonly reason?: string;
+  readonly metrics?: SimEfficiencyMetrics;
   readonly baselineMetrics?: Readonly<Record<string, number>>;
   readonly candidateMetrics?: Readonly<Record<string, number>>;
   readonly provenance: SimProvenance;
@@ -49,6 +60,7 @@ export interface CreateSimRecordInput {
   readonly commitSha?: string;
   readonly revertedCommitSha?: string;
   readonly reason?: string;
+  readonly metrics?: SimEfficiencyMetrics;
   readonly baselineMetrics?: Readonly<Record<string, number>>;
   readonly candidateMetrics?: Readonly<Record<string, number>>;
   readonly provenance: SimProvenance;
@@ -153,6 +165,7 @@ export class SimStore {
         ? { revertedCommitSha: input.revertedCommitSha }
         : {}),
       ...(input.reason !== undefined ? { reason: input.reason } : {}),
+      ...(input.metrics !== undefined ? { metrics: input.metrics } : {}),
       ...(input.baselineMetrics !== undefined
         ? { baselineMetrics: input.baselineMetrics }
         : {}),

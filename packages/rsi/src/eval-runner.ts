@@ -64,6 +64,7 @@ export interface EvalRsiOptions {
   readonly runFilter?: string;
   readonly toolTimeoutMs?: number;
   readonly noSandbox?: boolean;
+  readonly ablate?: boolean;
 }
 
 export interface EvalMetricDeltas {
@@ -72,6 +73,9 @@ export interface EvalMetricDeltas {
   readonly deltaTurns: number;
   readonly deltaCost: number;
   readonly deltaS: number;
+  readonly deltaTurnsRatio: number;
+  readonly deltaCostRatio: number;
+  readonly deltaScore: number;
 }
 
 export interface DiscoveredSkillFile {
@@ -130,9 +134,28 @@ export interface ToolSmokeResult {
   readonly error?: string;
 }
 
+export interface EvalMetrics {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly tokensPerTask: number;
+  readonly cacheHitRate: number;
+  readonly opsPerCell: number;
+  readonly usdPerTask: number;
+}
+
+export interface EfficiencyDeltas {
+  readonly deltaTokensPerTask: number;
+  readonly deltaCacheHitRate: number;
+  readonly deltaOpsPerCell: number;
+  readonly deltaUsdPerTask: number;
+}
+
 export interface ArmEvalResult {
-  readonly arm: "baseline" | "evolved";
+  readonly arm: "minimal" | "baseline" | "evolved";
   readonly scorecard: EvalScorecard;
+  readonly metrics: EvalMetrics;
+  readonly hostRpcCalls: number;
   readonly replCalls: number;
   readonly replErrors: number;
   readonly gatePassed: number;
@@ -140,16 +163,21 @@ export interface ArmEvalResult {
   readonly durationMs: number;
 }
 
-export interface RunComparisonResult {
+export interface RunComparisonResult extends EfficiencyDeltas {
   readonly runId: string;
   readonly agents: readonly string[];
   readonly baseline: ArmEvalResult;
   readonly evolved: ArmEvalResult;
+  readonly minimal?: ArmEvalResult;
+  readonly earnsItsTokens?: boolean;
   readonly deltaGatePass: number;
   readonly deltaReplErrorRate: number;
   readonly deltaTurns: number;
   readonly deltaCost: number;
   readonly deltaS: number;
+  readonly deltaTurnsRatio: number;
+  readonly deltaCostRatio: number;
+  readonly deltaScore: number;
   readonly passed: boolean;
   readonly blockedReason?: string;
   readonly skills: readonly SkillCheckResult[];
@@ -165,7 +193,7 @@ export interface EvalRsiReport {
   readonly duplicateThreshold: number;
   readonly generatedAt: string;
   readonly durationMs: number;
-  readonly summary: {
+  readonly summary: EfficiencyDeltas & {
     readonly runsTotal: number;
     readonly runsPassed: number;
     readonly skillsTotal: number;
@@ -174,11 +202,17 @@ export interface EvalRsiReport {
     readonly toolsPassed: number;
     readonly baseline: EvalScorecard;
     readonly evolved: EvalScorecard;
+    readonly baselineMetrics: EvalMetrics;
+    readonly evolvedMetrics: EvalMetrics;
+    readonly minimalMetrics?: EvalMetrics;
     readonly deltaGatePass: number;
     readonly deltaReplErrorRate: number;
     readonly deltaTurns: number;
     readonly deltaCost: number;
     readonly deltaS: number;
+    readonly deltaTurnsRatio: number;
+    readonly deltaCostRatio: number;
+    readonly deltaScore: number;
   };
   readonly runs: readonly RunComparisonResult[];
 }
@@ -899,6 +933,7 @@ function buildRunTaskSpec(run: DiscoveredHarnessRun): RunTaskSpec {
       `    raise RuntimeError("contrast or site audit check failed")`,
       `payload = {"runId": ${JSON.stringify(run.runId)}, "glyphFile": "glyph.svg", "telemetryFile": "telemetry.json", "htmlFile": "index.html", "tokensFile": "tokens.json", "contrast": {"pass": bool(contrast_out["pass"]), "ratio": contrast_out.get("ratio", 0)}, "siteAudit": {"ok": bool(audit_out["ok"])}}`,
       `(root / "eval_output.json").write_text(json.dumps(payload), encoding="utf-8")`,
+      `fs.read("eval_output.json")`,
       `print("ok")`,
     ].join("\n");
 
@@ -986,6 +1021,7 @@ function buildRunTaskSpec(run: DiscoveredHarnessRun): RunTaskSpec {
       `canon = json.loads(subprocess.check_output([sys.executable, str(root / "tools" / "url_canon.py"), "--url", "HTTPS://WWW.Ex.COM:443/a//b/?utm_source=x&b=2&a=1#frag", "--svg", str(root / "canon.svg"), "--json"], text=True))`,
       `payload = {"runId": ${JSON.stringify(run.runId)}, "slugs": {"normalizedUrl": b62["url"], "base62": b62["slug"], "memorable": mem["slug"]}, "canonical": {"ok": bool(canon["ok"]), "url": canon["canonical"], "svgFile": "canon.svg"}}`,
       `(root / "eval_output.json").write_text(json.dumps(payload), encoding="utf-8")`,
+      `fs.read("eval_output.json")`,
       `print("ok")`,
     ].join("\n");
 
@@ -1044,6 +1080,7 @@ function buildRunTaskSpec(run: DiscoveredHarnessRun): RunTaskSpec {
     `(root / "result.txt").write_text("ok\\n", encoding="utf-8")`,
     `payload = {"runId": ${JSON.stringify(run.runId)}, "status": "ok", "artifacts": {"result": "result.txt"}}`,
     `(root / "eval_output.json").write_text(json.dumps(payload), encoding="utf-8")`,
+    'fs.read("eval_output.json")',
     'print("ok")',
   ].join("\n");
 
@@ -1110,7 +1147,7 @@ async function hydrateEvolvedWorkspace(
 interface ArmExecutionConfig {
   readonly run: DiscoveredHarnessRun;
   readonly taskSpec: RunTaskSpec;
-  readonly arm: "baseline" | "evolved";
+  readonly arm: "minimal" | "baseline" | "evolved";
   readonly mode: EvalProviderMode;
   readonly modelOption?: string;
   readonly livePiHome?: string;
@@ -1246,9 +1283,12 @@ async function runArmEvaluation(
       workspaceDir,
       role: "developer",
     });
+    let hostRpcCalls = 0;
     repl = createReplExtension({
       piHome,
       workspaceDir,
+      minimalPrompt: config.arm === "minimal",
+      onHostRpc: () => { hostRpcCalls += 1; },
       pythonBin: config.pythonBin,
       readOnly: false,
       noSandbox: config.noSandbox,
@@ -1331,12 +1371,18 @@ async function runArmEvaluation(
     let replErrors = 0;
     let measuredCost = 0;
     let assistantChars = 0;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cachedInputTokens = 0;
 
     for (const entry of entries.items) {
       for (const msg of entry.model ?? []) {
         if (msg.role === "assistant") {
           turns += 1;
           measuredCost += msg.usage?.cost?.total ?? 0;
+          inputTokens += (msg.usage?.input ?? 0) + (msg.usage?.cacheRead ?? 0) + (msg.usage?.cacheWrite ?? 0);
+          outputTokens += msg.usage?.output ?? 0;
+          cachedInputTokens += msg.usage?.cacheRead ?? 0;
           assistantChars += JSON.stringify(msg.content).length;
         } else if (msg.role === "toolResult") {
           if (msg.toolName === "repl_exec") {
@@ -1358,8 +1404,10 @@ async function runArmEvaluation(
     let cost: number;
     if (config.mode === "faux") {
       // Deterministic controlled usage independent of volatile temp paths or toolResult text.
-      const promptTokens = turns * Math.ceil(config.taskSpec.prompt.length / 4);
-      const outputTokens = Math.ceil(assistantChars / 4);
+      const promptTokens = turns * Math.ceil((config.taskSpec.prompt.length + skillNotes.join("\n").length) / 4);
+      inputTokens = promptTokens;
+      outputTokens = Math.ceil(assistantChars / 4);
+      cachedInputTokens = 0;
       cost = Number(
         (
           promptTokens * FAUX_INPUT_RATE_PER_TOKEN +
@@ -1367,10 +1415,7 @@ async function runArmEvaluation(
         ).toFixed(6),
       );
     } else {
-      cost =
-        measuredCost > 0
-          ? Number(measuredCost.toFixed(6))
-          : Number(((turns * 400 + assistantChars) * 1e-6).toFixed(6));
+      cost = Number(measuredCost.toFixed(6));
     }
 
     return {
@@ -1383,6 +1428,8 @@ async function runArmEvaluation(
           turns,
           cost,
         },
+        metrics: makeMetrics(inputTokens, outputTokens, cachedInputTokens, hostRpcCalls, replCalls, cost),
+        hostRpcCalls,
         replCalls,
         replErrors,
         gatePassed,
@@ -1404,6 +1451,37 @@ async function runArmEvaluation(
   }
 }
 
+function makeMetrics(inputTokens: number, outputTokens: number, cachedInputTokens: number, hostRpcCalls: number, replCalls: number, cost: number, tasks = 1): EvalMetrics {
+  return {
+    inputTokens, outputTokens, cachedInputTokens,
+    tokensPerTask: (inputTokens + outputTokens) / Math.max(1, tasks),
+    cacheHitRate: Math.max(0, Math.min(1, cachedInputTokens / Math.max(1, inputTokens))),
+    opsPerCell: hostRpcCalls / Math.max(1, replCalls),
+    usdPerTask: cost / Math.max(1, tasks),
+  };
+}
+
+function efficiencyDeltas(baseline: EvalMetrics, evolved: EvalMetrics): EfficiencyDeltas {
+  return {
+    deltaTokensPerTask: evolved.tokensPerTask - baseline.tokensPerTask,
+    deltaCacheHitRate: evolved.cacheHitRate - baseline.cacheHitRate,
+    deltaOpsPerCell: evolved.opsPerCell - baseline.opsPerCell,
+    deltaUsdPerTask: evolved.usdPerTask - baseline.usdPerTask,
+  };
+}
+
+function aggregateMetrics(runs: readonly RunComparisonResult[], pick: (run: RunComparisonResult) => ArmEvalResult): EvalMetrics {
+  const arms = runs.map(pick);
+  return makeMetrics(
+    arms.reduce((n, a) => n + a.metrics.inputTokens, 0),
+    arms.reduce((n, a) => n + a.metrics.outputTokens, 0),
+    arms.reduce((n, a) => n + a.metrics.cachedInputTokens, 0),
+    arms.reduce((n, a) => n + a.hostRpcCalls, 0),
+    arms.reduce((n, a) => n + a.replCalls, 0),
+    arms.reduce((n, a) => n + a.metrics.usdPerTask, 0), arms.length,
+  );
+}
+
 export function computeEvalMetricDeltas(
   baseline: EvalScorecard,
   evolved: EvalScorecard,
@@ -1416,6 +1494,9 @@ export function computeEvalMetricDeltas(
     deltaTurns: Number((evolved.turns - baseline.turns).toFixed(4)),
     deltaCost: Number((evolved.cost - baseline.cost).toFixed(6)),
     deltaS: Number(computeRsiScoreDelta(baseline, evolved).toFixed(4)),
+    deltaScore: Number(computeRsiScoreDelta(baseline, evolved).toFixed(4)),
+    deltaTurnsRatio: baseline.turns ? (evolved.turns - baseline.turns) / baseline.turns : 0,
+    deltaCostRatio: baseline.cost ? (evolved.cost - baseline.cost) / baseline.cost : 0,
   };
 }
 
@@ -1508,7 +1589,7 @@ async function resolveReplPythonBin(
 }
 
 function buildBlockedArmResult(
-  arm: "baseline" | "evolved",
+  arm: "minimal" | "baseline" | "evolved",
   gateTotal: number,
   durationMs: number,
 ): ArmEvalResult {
@@ -1520,6 +1601,8 @@ function buildBlockedArmResult(
       turns: 0,
       cost: 0,
     },
+    metrics: makeMetrics(0, 0, 0, 0, 0, 0),
+    hostRpcCalls: 0,
     replCalls: 0,
     replErrors: 0,
     gatePassed: 0,
@@ -1613,6 +1696,8 @@ export async function runRsiEval(
           baseline: baselineBlocked,
           evolved: evolvedBlocked,
           ...deltas,
+          ...efficiencyDeltas(baselineBlocked.metrics, evolvedBlocked.metrics),
+          ...(options.ablate ? { minimal: buildBlockedArmResult("minimal", taskSpec.gateCount, elapsed), earnsItsTokens: false } : {}),
           passed: false,
           blockedReason,
           skills: skillResults,
@@ -1634,6 +1719,12 @@ export async function runRsiEval(
         skillResults,
         toolResults,
       });
+      const minimalExec = options.ablate ? await runArmEvaluation({
+        run, taskSpec, arm: "minimal", mode,
+        ...(options.model ? { modelOption: options.model } : {}),
+        ...(options.piHome ? { livePiHome: options.piHome } : {}),
+        pythonBin: replBinResolution.pythonBin, noSandbox, skillResults, toolResults,
+      }) : undefined;
       const evolvedExec = await runArmEvaluation({
         run,
         taskSpec,
@@ -1664,6 +1755,11 @@ export async function runRsiEval(
         baseline: baselineExec.armResult,
         evolved: evolvedExec.armResult,
         ...deltas,
+        ...efficiencyDeltas(baselineExec.armResult.metrics, evolvedExec.armResult.metrics),
+        ...(minimalExec ? {
+          minimal: minimalExec.armResult,
+          earnsItsTokens: computeRsiScoreDelta(minimalExec.armResult.scorecard, evolvedExec.armResult.scorecard) > 0 && evolvedExec.armResult.metrics.tokensPerTask < minimalExec.armResult.metrics.tokensPerTask,
+        } : {}),
         passed: skillsPassed && toolsPassed && evolvedPassed,
         skills: skillResults,
         tools: toolResults,
@@ -1681,6 +1777,8 @@ export async function runRsiEval(
   const baselineAvg = aggregateScorecards(runResults, (r) => r.baseline);
   const evolvedAvg = aggregateScorecards(runResults, (r) => r.evolved);
   const aggregateDeltas = computeEvalMetricDeltas(baselineAvg, evolvedAvg);
+  const baselineMetrics = aggregateMetrics(runResults, (r) => r.baseline);
+  const evolvedMetrics = aggregateMetrics(runResults, (r) => r.evolved);
 
   const runsPassed = runResults.filter((r) => r.passed).length;
   const skillsTotal = allSkillResults.length;
@@ -1713,6 +1811,9 @@ export async function runRsiEval(
       baseline: baselineAvg,
       evolved: evolvedAvg,
       ...aggregateDeltas,
+      baselineMetrics, evolvedMetrics,
+      ...efficiencyDeltas(baselineMetrics, evolvedMetrics),
+      ...(options.ablate ? { minimalMetrics: aggregateMetrics(runResults, (r) => r.minimal!) } : {}),
     },
     runs: runResults,
   };
@@ -1778,6 +1879,15 @@ export function formatEvalRsiMarkdown(report: EvalRsiReport): string {
   lines.push(
     `| **Aggregate** | ${formatSigned(report.summary.deltaGatePass)} | ${formatSigned(report.summary.deltaReplErrorRate)} | ${formatSigned(report.summary.deltaTurns)} | ${formatSigned(report.summary.deltaCost, 6)} | ${formatSigned(report.summary.deltaS)} | ${report.ok ? "PASS" : "FAIL"} |`,
   );
+
+  lines.push("", "## Efficiency", "", "| Run | Arm | tokens/task | cache hit % | ops/cell | $/task | earns its tokens |", "| --- | --- | ---: | ---: | ---: | ---: | --- |");
+  for (const run of report.runs) {
+    for (const arm of [run.minimal, run.baseline, run.evolved]) {
+      if (!arm) continue;
+      const m = arm.metrics;
+      lines.push(`| ${run.runId} | ${arm.arm} | ${m.tokensPerTask.toFixed(1)} | ${formatPct(m.cacheHitRate)} | ${m.opsPerCell.toFixed(2)} | ${m.usdPerTask.toFixed(6)} | ${arm.arm === "evolved" && run.earnsItsTokens !== undefined ? String(run.earnsItsTokens) : "—"} |`);
+    }
+  }
 
   lines.push(
     "",

@@ -190,6 +190,35 @@ describe("eval-rsi runner", () => {
     ).toBe(false);
   }, 30_000);
 
+  it("reports deterministic efficiency and an executed minimal ablation arm", async () => {
+    const args = ["--dir", EXAMPLES_HARNESS_DIR, "--run", "run-02-luna-vs-deepseek-v4-flash", "--faux", "--ablate", "--json"];
+    const first = await runEvalRsiCli(args);
+    const second = await runEvalRsiCli(args);
+    expect(first.exitCode).toBe(0);
+    const report = JSON.parse(first.stdout) as EvalRsiReport;
+    const again = JSON.parse(second.stdout) as EvalRsiReport;
+    const run = report.runs[0]!;
+    expect(run.minimal?.arm).toBe("minimal");
+    expect(run.minimal?.replCalls).toBe(1);
+    expect(typeof run.earnsItsTokens).toBe("boolean");
+    for (const arm of [run.baseline, run.evolved, run.minimal!]) {
+      const m = arm.metrics;
+      expect(Object.keys(m).sort()).toEqual(["cacheHitRate", "cachedInputTokens", "inputTokens", "opsPerCell", "outputTokens", "tokensPerTask", "usdPerTask"]);
+      expect(m.tokensPerTask).toBe(m.inputTokens + m.outputTokens);
+      expect(m.cacheHitRate).toBe(Math.min(1, m.cachedInputTokens / Math.max(1, m.inputTokens)));
+      expect(m.opsPerCell).toBe(arm.hostRpcCalls / Math.max(1, arm.replCalls));
+      expect(m.usdPerTask).toBe(arm.scorecard.cost);
+    }
+    expect(run.evolved.hostRpcCalls).toBe(1);
+    expect(run.evolved.metrics.opsPerCell).toBe(1);
+    expect(run.deltaTokensPerTask).toBe(run.evolved.metrics.tokensPerTask - run.baseline.metrics.tokensPerTask);
+    expect(run.deltaCacheHitRate).toBe(run.evolved.metrics.cacheHitRate - run.baseline.metrics.cacheHitRate);
+    expect(run.deltaOpsPerCell).toBe(run.evolved.metrics.opsPerCell - run.baseline.metrics.opsPerCell);
+    expect(run.deltaUsdPerTask).toBe(run.evolved.metrics.usdPerTask - run.baseline.metrics.usdPerTask);
+    expect(report.summary).toEqual(again.summary);
+    expect(formatEvalRsiMarkdown(report)).toContain("tokens/task | cache hit % | ops/cell | $/task");
+  }, 30_000);
+
   it("computes metric deltas and composite deltaS accurately for negative, zero, and positive cases", () => {
     const base = { gatePass: 0.75, replErrorRate: 0.25, turns: 4, cost: 0.01 };
 
@@ -200,6 +229,9 @@ describe("eval-rsi runner", () => {
       deltaTurns: 0,
       deltaCost: 0,
       deltaS: 0,
+      deltaScore: 0,
+      deltaTurnsRatio: 0,
+      deltaCostRatio: 0,
     });
 
     const regressed = computeEvalMetricDeltas(base, {
