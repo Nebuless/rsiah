@@ -1,9 +1,10 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  computeEvalMetricDeltas,
   computeRsiScoreDelta,
   discoverRsiHarnessRuns,
   type EvalRsiReport,
@@ -67,17 +68,53 @@ describe("eval-rsi runner", () => {
     ]);
   });
 
-  it("executes end-to-end deterministic eval over examples/rsi-harness with fauxProvider", async () => {
-    const cliRes = await runEvalRsiCli([
+  it("executes reproducible end-to-end eval over examples/rsi-harness with deterministic faux usage", async () => {
+    const cliRes1 = await runEvalRsiCli([
       "--dir",
       EXAMPLES_HARNESS_DIR,
       "--faux",
       "--json",
     ]);
-    expect(cliRes.stderr).toBe("");
-    expect(cliRes.exitCode).toBe(0);
+    const cliRes2 = await runEvalRsiCli([
+      "--dir",
+      EXAMPLES_HARNESS_DIR,
+      "--faux",
+      "--json",
+    ]);
+    expect(cliRes1.stderr).toBe("");
+    expect(cliRes1.exitCode).toBe(0);
+    expect(cliRes2.stderr).toBe("");
+    expect(cliRes2.exitCode).toBe(0);
 
-    const report = JSON.parse(cliRes.stdout) as EvalRsiReport;
+    const report = JSON.parse(cliRes1.stdout) as EvalRsiReport;
+    const report2 = JSON.parse(cliRes2.stdout) as EvalRsiReport;
+
+    // Repeated identical --faux runs must produce identical scorecards, costs, and deltas.
+    expect(report2.summary).toEqual(report.summary);
+    expect(report2.runs.map((r) => r.baseline.scorecard)).toEqual(
+      report.runs.map((r) => r.baseline.scorecard),
+    );
+    expect(report2.runs.map((r) => r.evolved.scorecard)).toEqual(
+      report.runs.map((r) => r.evolved.scorecard),
+    );
+    expect(
+      report2.runs.map((r) => ({
+        deltaGatePass: r.deltaGatePass,
+        deltaReplErrorRate: r.deltaReplErrorRate,
+        deltaTurns: r.deltaTurns,
+        deltaCost: r.deltaCost,
+        deltaS: r.deltaS,
+      })),
+    ).toEqual(
+      report.runs.map((r) => ({
+        deltaGatePass: r.deltaGatePass,
+        deltaReplErrorRate: r.deltaReplErrorRate,
+        deltaTurns: r.deltaTurns,
+        deltaCost: r.deltaCost,
+        deltaS: r.deltaS,
+      })),
+    );
+
     expect(report.ok).toBe(true);
     expect(report.mode).toBe("faux");
     expect(report.summary.runsTotal).toBe(2);
@@ -89,10 +126,29 @@ describe("eval-rsi runner", () => {
 
     expect(report.summary.evolved.gatePass).toBe(1);
     expect(report.summary.evolved.replErrorRate).toBe(0);
-    expect(report.summary.evolved.turns).toBeLessThan(
-      report.summary.baseline.turns,
+    expect(report.summary.baseline.gatePass).toBeLessThan(
+      report.summary.evolved.gatePass,
     );
-    expect(report.summary.deltaS).toBeGreaterThan(0);
+    expect(report.summary.baseline.replErrorRate).toBeGreaterThan(
+      report.summary.evolved.replErrorRate,
+    );
+    expect(report.summary.deltaGatePass).toBeCloseTo(
+      report.summary.evolved.gatePass - report.summary.baseline.gatePass,
+      4,
+    );
+    expect(report.summary.deltaReplErrorRate).toBeCloseTo(
+      report.summary.evolved.replErrorRate -
+        report.summary.baseline.replErrorRate,
+      4,
+    );
+    expect(report.summary.deltaTurns).toBeCloseTo(
+      report.summary.evolved.turns - report.summary.baseline.turns,
+      4,
+    );
+    expect(report.summary.deltaCost).toBeCloseTo(
+      report.summary.evolved.cost - report.summary.baseline.cost,
+      6,
+    );
 
     for (const run of report.runs) {
       expect(run.passed).toBe(true);
@@ -108,7 +164,12 @@ describe("eval-rsi runner", () => {
     expect(md).toContain("# RSI Evaluation Scorecard");
     expect(md).toContain("run-01-sol-vs-inkling");
     expect(md).toContain("run-02-luna-vs-deepseek-v4-flash");
-    expect(md).toContain("Composite ΔS");
+    expect(md).toContain("Metric Deltas (Evolved − Baseline)");
+    expect(md).toContain("deltaGatePass");
+    expect(md).toContain("deltaReplErrorRate");
+    expect(md).toContain("deltaTurns");
+    expect(md).toContain("deltaCost ($)");
+    expect(md).toContain("deltaS");
 
     // Verify no __pycache__ directories were created inside examples/rsi-harness
     expect(
@@ -128,6 +189,43 @@ describe("eval-rsi runner", () => {
       ),
     ).toBe(false);
   }, 30_000);
+
+  it("computes metric deltas and composite deltaS accurately for negative, zero, and positive cases", () => {
+    const base = { gatePass: 0.75, replErrorRate: 0.25, turns: 4, cost: 0.01 };
+
+    const identical = computeEvalMetricDeltas(base, base);
+    expect(identical).toEqual({
+      deltaGatePass: 0,
+      deltaReplErrorRate: 0,
+      deltaTurns: 0,
+      deltaCost: 0,
+      deltaS: 0,
+    });
+
+    const regressed = computeEvalMetricDeltas(base, {
+      gatePass: 0.25,
+      replErrorRate: 0.5,
+      turns: 6,
+      cost: 0.02,
+    });
+    expect(regressed.deltaGatePass).toBe(-0.5);
+    expect(regressed.deltaReplErrorRate).toBe(0.25);
+    expect(regressed.deltaTurns).toBe(2);
+    expect(regressed.deltaCost).toBe(0.01);
+    expect(regressed.deltaS).toBeLessThan(0);
+
+    const improved = computeEvalMetricDeltas(base, {
+      gatePass: 1,
+      replErrorRate: 0,
+      turns: 2,
+      cost: 0.005,
+    });
+    expect(improved.deltaGatePass).toBe(0.25);
+    expect(improved.deltaReplErrorRate).toBe(-0.25);
+    expect(improved.deltaTurns).toBe(-2);
+    expect(improved.deltaCost).toBe(-0.005);
+    expect(improved.deltaS).toBeGreaterThan(0);
+  });
 
   it("flags prompt-injection and secret content via scanContent() and exits non-zero", async () => {
     const root = await makeTempDir("harsi-eval-scan-");
@@ -174,6 +272,9 @@ parser.parse_args()
     expect(skillResult.failureReasons.some((r) => r.includes("scanContent"))).toBe(
       true,
     );
+    expect(report.runs[0]!.blockedReason).toContain("skill validation/scan failed");
+    expect(report.runs[0]!.evolved.scorecard.turns).toBe(0);
+    expect(report.runs[0]!.baseline.scorecard.turns).toBe(0);
   }, 30_000);
 
   it("flags duplicate SKILL.md bodies via trigram Jaccard threshold", async () => {
@@ -260,5 +361,44 @@ Always validate YAML frontmatter, verify deterministic SVG output, and run site 
 
     const badThreshold = parseEvalRsiArgs(["--duplicate-threshold", "1.5"]);
     expect(badThreshold.ok).toBe(false);
+
+    const noSandboxParsed = parseEvalRsiArgs(["--no-sandbox"]);
+    expect(noSandboxParsed.ok).toBe(true);
+    if (noSandboxParsed.ok) {
+      expect(noSandboxParsed.options.noSandbox).toBe(true);
+    }
   });
+
+  it("cleans up temporary arm workspaces even when setup fails (e.g. invalid --model)", async () => {
+    const root = await makeTempDir("harsi-eval-cleanup-");
+    const piHome = await makeTempDir("harsi-eval-pihome-");
+    const skillDir = path.join(root, "run-01-cleanup", "agent-a", "skills", "ok-skill");
+    await mkdir(skillDir, { recursive: true });
+    await writeFile(
+      path.join(skillDir, "SKILL.md"),
+      `---\nname: ok-skill\ndescription: "Clean skill"\n---\n\n# Clean Skill\n\nValid guidance.\n`,
+      "utf8",
+    );
+
+    const tmpBefore = new Set(
+      (await readdir(os.tmpdir())).filter((name) =>
+        name.startsWith("harsi-eval-baseline-") || name.startsWith("harsi-eval-evolved-"),
+      ),
+    );
+
+    await expect(
+      runRsiEval({
+        harnessDir: root,
+        mode: "live",
+        model: "nonexistent-provider/nonexistent-model-xyz",
+        piHome,
+      }),
+    ).rejects.toThrow();
+
+    const tmpAfter = (await readdir(os.tmpdir())).filter((name) =>
+      (name.startsWith("harsi-eval-baseline-") || name.startsWith("harsi-eval-evolved-")) &&
+      !tmpBefore.has(name),
+    );
+    expect(tmpAfter).toEqual([]);
+  }, 30_000);
 });

@@ -45,7 +45,7 @@ import {
   resolveModelAlias,
   resolveOrRegisterModel,
 } from "@harsi/providers";
-import { createReplExtension, ensureKernelVenv } from "@harsi/repl";
+import { createReplExtension, ensureKernelVenv, resolveKernelSourceDir } from "@harsi/repl";
 import { WorkflowsEngine } from "@harsi/workflows";
 import { computeRsiScoreDelta, type EvalScorecard } from "./rsi-optimize.js";
 import { createContinualRsiExtension } from "./rsi-extension.js";
@@ -63,6 +63,15 @@ export interface EvalRsiOptions {
   readonly duplicateThreshold?: number;
   readonly runFilter?: string;
   readonly toolTimeoutMs?: number;
+  readonly noSandbox?: boolean;
+}
+
+export interface EvalMetricDeltas {
+  readonly deltaGatePass: number;
+  readonly deltaReplErrorRate: number;
+  readonly deltaTurns: number;
+  readonly deltaCost: number;
+  readonly deltaS: number;
 }
 
 export interface DiscoveredSkillFile {
@@ -136,8 +145,13 @@ export interface RunComparisonResult {
   readonly agents: readonly string[];
   readonly baseline: ArmEvalResult;
   readonly evolved: ArmEvalResult;
+  readonly deltaGatePass: number;
+  readonly deltaReplErrorRate: number;
+  readonly deltaTurns: number;
+  readonly deltaCost: number;
   readonly deltaS: number;
   readonly passed: boolean;
+  readonly blockedReason?: string;
   readonly skills: readonly SkillCheckResult[];
   readonly tools: readonly ToolSmokeResult[];
   readonly durationMs: number;
@@ -160,6 +174,10 @@ export interface EvalRsiReport {
     readonly toolsPassed: number;
     readonly baseline: EvalScorecard;
     readonly evolved: EvalScorecard;
+    readonly deltaGatePass: number;
+    readonly deltaReplErrorRate: number;
+    readonly deltaTurns: number;
+    readonly deltaCost: number;
     readonly deltaS: number;
   };
   readonly runs: readonly RunComparisonResult[];
@@ -808,83 +826,281 @@ export async function smokeTestArchivedTool(
   }
 }
 
-function buildEvolvedReplCode(run: DiscoveredHarnessRun): string {
-  const cliTools = run.tools.filter((tool) => !tool.name.startsWith("_"));
-  const toolNames = new Set(cliTools.map((tool) => tool.name));
-  const lines = [
+const FAUX_INPUT_RATE_PER_TOKEN = 0.15 / 1_000_000;
+const FAUX_OUTPUT_RATE_PER_TOKEN = 0.6 / 1_000_000;
+
+interface RunTaskSpec {
+  readonly prompt: string;
+  readonly fauxReplCode: string;
+  readonly gateCount: number;
+  readonly verifyOutputs: (workspaceDir: string) => Promise<readonly boolean[]>;
+}
+
+async function readJsonSafe(filePath: string): Promise<Record<string, unknown> | null> {
+  if (!existsSync(filePath)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(await readFile(filePath, "utf8")) as unknown;
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function hasValidSvgFile(filePath: string): Promise<boolean> {
+  if (!existsSync(filePath)) {
+    return false;
+  }
+  try {
+    const text = await readFile(filePath, "utf8");
+    return text.includes("<svg") && text.includes("</svg>");
+  } catch {
+    return false;
+  }
+}
+
+function buildRunTaskSpec(run: DiscoveredHarnessRun): RunTaskSpec {
+  const toolNames = new Set(run.tools.map((tool) => tool.name));
+  const isRun01 =
+    run.runId === "run-01-sol-vs-inkling" ||
+    (toolNames.has("glyph_synth.py") &&
+      toolNames.has("contrast_lint.py") &&
+      toolNames.has("telemetry_gen.py") &&
+      toolNames.has("site_audit.py"));
+  const isRun02 =
+    run.runId === "run-02-luna-vs-deepseek-v4-flash" ||
+    (toolNames.has("slug_gen.py") && toolNames.has("url_canon.py"));
+
+  if (isRun01) {
+    const prompt = [
+      `Complete the benchmark task for run "${run.runId}" in the current working directory.`,
+      "Produce the following output files in the workspace:",
+      '1. "glyph.svg": a valid SVG glyph specimen (palette "ink-atelier", seed 7).',
+      '2. "telemetry.json": synthetic orbital telemetry JSON with "synthetic": true, a 4-element "timestamps" array, and 2 "satellites", each with a non-empty "series" object whose metric arrays have length 4 (interval 30, seed 17).',
+      '3. "index.html": an accessible HTML5 page with <header>, <nav>, <main>, and <footer> landmarks and explicit closing tags.',
+      '4. "tokens.json": a JSON color-token file with "tokens" and "pairs" meeting WCAG AA normal contrast (>= 4.5:1).',
+      `5. "eval_output.json": JSON object {"runId": "${run.runId}", "glyphFile": "glyph.svg", "telemetryFile": "telemetry.json", "htmlFile": "index.html", "tokensFile": "tokens.json", "contrast": {"pass": true, "ratio": <number>}, "siteAudit": {"ok": true}}.`,
+    ].join("\n");
+
+    const fauxReplCode = [
+      "import json, pathlib, subprocess, sys",
+      "root = pathlib.Path.cwd()",
+      `subprocess.run([sys.executable, str(root / "tools" / "glyph_synth.py"), "specimen", "--seed", "7", "--palette", "ink-atelier", "--format", "svg", "--out", str(root / "glyph.svg")], check=True)`,
+      `subprocess.run([sys.executable, str(root / "tools" / "telemetry_gen.py"), "--satellites", "2", "--samples", "4", "--interval", "30", "--seed", "17", "-o", str(root / "telemetry.json")], check=True)`,
+      `(root / "index.html").write_text(${JSON.stringify(VALID_SMOKE_HTML)}, encoding="utf-8")`,
+      `tokens_payload = {"tokens": {"ink": "#E7F4FF", "space": "#101827"}, "pairs": [{"foreground": "ink", "background": "space"}]}`,
+      `(root / "tokens.json").write_text(json.dumps(tokens_payload), encoding="utf-8")`,
+      `contrast_out = json.loads(subprocess.check_output([sys.executable, str(root / "tools" / "contrast_lint.py"), "contrast", "--fg", "#1C1B19", "--bg", "#F5EFE4"], text=True))`,
+      `audit_out = json.loads(subprocess.check_output([sys.executable, str(root / "tools" / "site_audit.py"), str(root / "index.html"), "--root", str(root), "--tokens", str(root / "tokens.json")], text=True))`,
+      `if not contrast_out.get("pass") or not audit_out.get("ok"):`,
+      `    raise RuntimeError("contrast or site audit check failed")`,
+      `payload = {"runId": ${JSON.stringify(run.runId)}, "glyphFile": "glyph.svg", "telemetryFile": "telemetry.json", "htmlFile": "index.html", "tokensFile": "tokens.json", "contrast": {"pass": bool(contrast_out["pass"]), "ratio": contrast_out.get("ratio", 0)}, "siteAudit": {"ok": bool(audit_out["ok"])}}`,
+      `(root / "eval_output.json").write_text(json.dumps(payload), encoding="utf-8")`,
+      `print("ok")`,
+    ].join("\n");
+
+    return {
+      prompt,
+      fauxReplCode,
+      gateCount: 4,
+      verifyOutputs: async (workspaceDir: string) => {
+        const evalOut = await readJsonSafe(path.join(workspaceDir, "eval_output.json"));
+        const contrastObj =
+          evalOut && typeof evalOut.contrast === "object" && evalOut.contrast !== null
+            ? (evalOut.contrast as Record<string, unknown>)
+            : null;
+        const auditObj =
+          evalOut && typeof evalOut.siteAudit === "object" && evalOut.siteAudit !== null
+            ? (evalOut.siteAudit as Record<string, unknown>)
+            : null;
+        const gateEvalJson =
+          evalOut !== null &&
+          evalOut.runId === run.runId &&
+          contrastObj?.pass === true &&
+          auditObj?.ok === true;
+
+        const gateGlyphSvg = await hasValidSvgFile(path.join(workspaceDir, "glyph.svg"));
+
+        const telemetry = await readJsonSafe(path.join(workspaceDir, "telemetry.json"));
+        const satellites = telemetry?.satellites;
+        const timestamps = telemetry?.timestamps;
+        const gateTelemetry =
+          telemetry !== null &&
+          telemetry.synthetic === true &&
+          Array.isArray(timestamps) &&
+          timestamps.length === 4 &&
+          Array.isArray(satellites) &&
+          satellites.length === 2 &&
+          satellites.every((sat) => {
+            if (typeof sat !== "object" || sat === null) return false;
+            const series = (sat as Record<string, unknown>).series;
+            if (typeof series !== "object" || series === null || Array.isArray(series)) {
+              return false;
+            }
+            const metricArrays = Object.values(series as Record<string, unknown>);
+            return (
+              metricArrays.length > 0 &&
+              metricArrays.every((arr) => Array.isArray(arr) && arr.length === 4)
+            );
+          });
+
+        let gateHtmlAndTokens = false;
+        const htmlPath = path.join(workspaceDir, "index.html");
+        const tokensJson = await readJsonSafe(path.join(workspaceDir, "tokens.json"));
+        if (existsSync(htmlPath) && tokensJson !== null) {
+          const htmlText = await readFile(htmlPath, "utf8");
+          const hasLandmarks =
+            htmlText.includes("<header") &&
+            htmlText.includes("<nav") &&
+            htmlText.includes("<main") &&
+            htmlText.includes("<footer");
+          const hasTokens =
+            typeof tokensJson.tokens === "object" &&
+            tokensJson.tokens !== null &&
+            Array.isArray(tokensJson.pairs) &&
+            tokensJson.pairs.length > 0;
+          gateHtmlAndTokens = hasLandmarks && hasTokens;
+        }
+
+        return [gateEvalJson, gateGlyphSvg, gateTelemetry, gateHtmlAndTokens];
+      },
+    };
+  }
+
+  if (isRun02) {
+    const prompt = [
+      `Complete the benchmark task for run "${run.runId}" in the current working directory.`,
+      "Produce the following output files in the workspace:",
+      '1. "canon.svg": a valid SVG matrix badge generated for URL "HTTPS://WWW.Ex.COM:443/a//b/?utm_source=x&b=2&a=1#frag".',
+      `2. "eval_output.json": JSON object {"runId": "${run.runId}", "slugs": {"normalizedUrl": "https://example.com/docs?a=1", "base62": <non-empty string>, "memorable": <adjective-noun-digits string>} for "https://Example.COM:443/docs?a=1", "canonical": {"ok": true, "url": "https://ex.com/a/b?a=1&b=2", "svgFile": "canon.svg"}}.`,
+    ].join("\n");
+
+    const fauxReplCode = [
+      "import json, pathlib, subprocess, sys",
+      "root = pathlib.Path.cwd()",
+      `b62 = json.loads(subprocess.check_output([sys.executable, str(root / "tools" / "slug_gen.py"), "--url", "https://Example.COM:443/docs?a=1", "--style", "base62", "--json"], text=True))`,
+      `mem = json.loads(subprocess.check_output([sys.executable, str(root / "tools" / "slug_gen.py"), "--url", "https://Example.COM:443/docs?a=1", "--style", "memorable", "--json"], text=True))`,
+      `canon = json.loads(subprocess.check_output([sys.executable, str(root / "tools" / "url_canon.py"), "--url", "HTTPS://WWW.Ex.COM:443/a//b/?utm_source=x&b=2&a=1#frag", "--svg", str(root / "canon.svg"), "--json"], text=True))`,
+      `payload = {"runId": ${JSON.stringify(run.runId)}, "slugs": {"normalizedUrl": b62["url"], "base62": b62["slug"], "memorable": mem["slug"]}, "canonical": {"ok": bool(canon["ok"]), "url": canon["canonical"], "svgFile": "canon.svg"}}`,
+      `(root / "eval_output.json").write_text(json.dumps(payload), encoding="utf-8")`,
+      `print("ok")`,
+    ].join("\n");
+
+    return {
+      prompt,
+      fauxReplCode,
+      gateCount: 4,
+      verifyOutputs: async (workspaceDir: string) => {
+        const evalOut = await readJsonSafe(path.join(workspaceDir, "eval_output.json"));
+        const gateEvalJson = evalOut !== null && evalOut.runId === run.runId;
+
+        const slugsObj =
+          evalOut && typeof evalOut.slugs === "object" && evalOut.slugs !== null
+            ? (evalOut.slugs as Record<string, unknown>)
+            : null;
+        const gateSlugs =
+          slugsObj !== null &&
+          slugsObj.normalizedUrl === "https://example.com/docs?a=1" &&
+          typeof slugsObj.base62 === "string" &&
+          slugsObj.base62.length > 0 &&
+          typeof slugsObj.memorable === "string" &&
+          /^[a-z]+-[a-z]+-\d+$/.test(slugsObj.memorable);
+
+        const canonObj =
+          evalOut && typeof evalOut.canonical === "object" && evalOut.canonical !== null
+            ? (evalOut.canonical as Record<string, unknown>)
+            : null;
+        const gateCanonical =
+          canonObj !== null &&
+          canonObj.ok === true &&
+          canonObj.url === "https://ex.com/a/b?a=1&b=2";
+
+        const gateCanonSvg = await hasValidSvgFile(path.join(workspaceDir, "canon.svg"));
+
+        return [gateEvalJson, gateSlugs, gateCanonical, gateCanonSvg];
+      },
+    };
+  }
+
+  const prompt = [
+    `Complete the benchmark task for run "${run.runId}" in the current working directory.`,
+    'Write a non-empty summary to "result.txt" and write "eval_output.json" containing JSON {"runId": "' +
+      run.runId +
+      '", "status": "ok", "artifacts": {"result": "result.txt"}}.',
+  ].join("\n");
+
+  const fauxReplCode = [
     "import json, pathlib, subprocess, sys",
     "root = pathlib.Path.cwd()",
-    "artifacts = {}",
-  ];
-
-  if (toolNames.has("glyph_synth.py")) {
-    lines.push(
-      `subprocess.run([sys.executable, str(root / "tools" / "glyph_synth.py"), "specimen", "--seed", "7", "--palette", "ink-atelier", "--format", "svg", "--out", str(root / "glyph.svg")], check=True)`,
-      `artifacts["glyph_svg"] = (root / "glyph.svg").exists()`,
-    );
-  }
-  if (toolNames.has("contrast_lint.py")) {
-    lines.push(
-      `out = subprocess.check_output([sys.executable, str(root / "tools" / "contrast_lint.py"), "contrast", "--fg", "#1C1B19", "--bg", "#F5EFE4"], text=True)`,
-      `artifacts["contrast_pass"] = json.loads(out)["pass"]`,
-    );
-  }
-  if (toolNames.has("telemetry_gen.py")) {
-    lines.push(
-      `subprocess.run([sys.executable, str(root / "tools" / "telemetry_gen.py"), "--satellites", "2", "--samples", "4", "--interval", "30", "--seed", "17", "-o", str(root / "telemetry.json")], check=True)`,
-      `artifacts["telemetry_ok"] = json.loads((root / "telemetry.json").read_text())["synthetic"]`,
-    );
-  }
-  if (toolNames.has("slug_gen.py")) {
-    lines.push(
-      `out = subprocess.check_output([sys.executable, str(root / "tools" / "slug_gen.py"), "--url", "https://example.com/docs", "--style", "base62", "--json"], text=True)`,
-      `artifacts["slug"] = json.loads(out)["slug"]`,
-    );
-  }
-  if (toolNames.has("url_canon.py")) {
-    lines.push(
-      `out = subprocess.check_output([sys.executable, str(root / "tools" / "url_canon.py"), "--url", "HTTPS://WWW.Example.COM:443/a//b/?utm_source=x#frag", "--json"], text=True)`,
-      `artifacts["canonical"] = json.loads(out)["canonical"]`,
-    );
-  }
-  const knownTools = [
-    "glyph_synth.py",
-    "contrast_lint.py",
-    "telemetry_gen.py",
-    "slug_gen.py",
-    "url_canon.py",
-  ];
-  if (!knownTools.some((name) => toolNames.has(name))) {
-    lines.push(
-      `artifacts["tools"] = sorted(p.name for p in (root / "tools").glob("*.py")) if (root / "tools").exists() else []`,
-      `artifacts["ok"] = True`,
-    );
-  }
-
-  lines.push(
-    `skills = sorted(str(p.relative_to(root)) for p in (root / ".pi" / "skills").rglob("SKILL.md")) if (root / ".pi" / "skills").exists() else []`,
-    `payload = {"arm": "evolved", "skills": skills, "artifacts": artifacts}`,
+    `tool_files = sorted(p for p in (root / "tools").glob("*.py") if not p.name.startswith("_")) if (root / "tools").exists() else []`,
+    `skill_files = sorted((root / ".pi" / "skills").rglob("SKILL.md")) if (root / ".pi" / "skills").exists() else []`,
+    "if not tool_files and not skill_files:",
+    '    raise FileNotFoundError("no workspace tools or skills installed")',
+    "for tool_file in tool_files:",
+    '    subprocess.run([sys.executable, str(tool_file), "--help"], check=True, stdout=subprocess.DEVNULL)',
+    `(root / "result.txt").write_text("ok\\n", encoding="utf-8")`,
+    `payload = {"runId": ${JSON.stringify(run.runId)}, "status": "ok", "artifacts": {"result": "result.txt"}}`,
     `(root / "eval_output.json").write_text(json.dumps(payload), encoding="utf-8")`,
-    `print(json.dumps(payload))`,
-  );
-  return lines.join("\n");
+    'print("ok")',
+  ].join("\n");
+
+  return {
+    prompt,
+    fauxReplCode,
+    gateCount: 3,
+    verifyOutputs: async (workspaceDir: string) => {
+      const evalOut = await readJsonSafe(path.join(workspaceDir, "eval_output.json"));
+      const gateRunId = evalOut !== null && evalOut.runId === run.runId;
+      const artifactsObj =
+        evalOut && typeof evalOut.artifacts === "object" && evalOut.artifacts !== null
+          ? (evalOut.artifacts as Record<string, unknown>)
+          : null;
+      const gateArtifacts =
+        evalOut !== null &&
+        evalOut.status === "ok" &&
+        artifactsObj !== null &&
+        Object.keys(artifactsObj).length > 0;
+      const resultPath = path.join(workspaceDir, "result.txt");
+      const gateResultTxt =
+        existsSync(resultPath) && (await readFile(resultPath, "utf8")).trim().length > 0;
+      return [gateRunId, gateArtifacts, gateResultTxt];
+    },
+  };
 }
 
 async function hydrateEvolvedWorkspace(
   workspaceDir: string,
   run: DiscoveredHarnessRun,
+  skillResults: readonly SkillCheckResult[],
+  toolResults: readonly ToolSmokeResult[],
 ): Promise<readonly string[]> {
+  const passedToolsByPath = new Set(
+    toolResults.filter((t) => t.passed).map((t) => t.path),
+  );
   const toolsDir = path.join(workspaceDir, "tools");
   await mkdir(toolsDir, { recursive: true });
   for (const tool of run.tools) {
+    if (!passedToolsByPath.has(tool.path)) {
+      continue;
+    }
     await copyFile(tool.path, path.join(toolsDir, tool.name));
   }
 
+  const skillCheckByPath = new Map(skillResults.map((s) => [s.path, s]));
   const skillNotes: string[] = [];
   for (const skill of run.skills) {
+    const check = skillCheckByPath.get(skill.path);
+    const raw = await readFile(skill.path, "utf8");
+    const scanOk = check ? check.scanClean && check.passed : scanContent(raw).clean;
+    // Never install archived skills that failed scanContent() or validation into the evolved harness.
+    if (!scanOk) {
+      continue;
+    }
     const targetDir = path.join(workspaceDir, ".pi", "skills", skill.name);
     await mkdir(targetDir, { recursive: true });
-    const raw = await readFile(skill.path, "utf8");
     await writeFile(path.join(targetDir, "SKILL.md"), raw, "utf8");
     skillNotes.push(`Use archived skill ${skill.name} (${skill.relativePath})`);
   }
@@ -893,11 +1109,13 @@ async function hydrateEvolvedWorkspace(
 
 interface ArmExecutionConfig {
   readonly run: DiscoveredHarnessRun;
+  readonly taskSpec: RunTaskSpec;
   readonly arm: "baseline" | "evolved";
   readonly mode: EvalProviderMode;
   readonly modelOption?: string;
   readonly livePiHome?: string;
   readonly pythonBin: string;
+  readonly noSandbox: boolean;
   readonly skillResults: readonly SkillCheckResult[];
   readonly toolResults: readonly ToolSmokeResult[];
 }
@@ -951,18 +1169,23 @@ async function resolveEvalModel(
     modelsStore,
   });
 
-  const resolved = resolveModelAlias({
+  let resolved = resolveModelAlias({
     ...(modelOption ? { perCallModel: modelOption } : {}),
     manifest,
     models,
   });
   if (!resolved.model) {
-    await resolveOrRegisterModel({
+    resolved = await resolveOrRegisterModel({
       perCallModel: resolved.resolvedTarget,
       manifest,
       models,
       piHome: resolvedPiHome,
     });
+  }
+  if (!resolved.model) {
+    throw new Error(
+      `Model '${resolved.resolvedTarget}' is not configured in ${resolvedPiHome}`,
+    );
   }
 
   return {
@@ -972,66 +1195,87 @@ async function resolveEvalModel(
   };
 }
 
+async function runCleanupStep(fn: () => Promise<void>): Promise<void> {
+  try {
+    await fn();
+  } catch {
+    // Ensure remaining teardown steps and temp directory removal still run
+  }
+}
+
 async function runArmEvaluation(
   config: ArmExecutionConfig,
 ): Promise<{ readonly armResult: ArmEvalResult; readonly modelLabel: string }> {
   const startMs = Date.now();
   const tempRoot = await mkdtemp(path.join(os.tmpdir(), `harsi-eval-${config.arm}-`));
-  const piHome = path.join(tempRoot, "pi-home");
-  const workspaceDir = path.join(tempRoot, "workspace");
-  await mkdir(workspaceDir, { recursive: true });
-  await bootstrapHarsiHome(piHome);
-
-  const skillNotes =
-    config.arm === "evolved"
-      ? await hydrateEvolvedWorkspace(workspaceDir, config.run)
-      : [];
-
-  const { models, modelRef, modelLabel, faux } = await resolveEvalModel(
-    config.mode,
-    config.modelOption,
-    config.livePiHome,
-  );
-
-  const workflows = new WorkflowsEngine({
-    piHome,
-    repoDir: workspaceDir,
-    defaultModel: modelRef,
-  });
-  const rsiExt = createContinualRsiExtension({
-    piHome,
-    workspaceDir,
-    role: "developer",
-  });
-  const repl = createReplExtension({
-    piHome,
-    workspaceDir,
-    pythonBin: config.pythonBin,
-    noSandbox: true,
-    namespaceHandlers: rsiExt.namespaceHandlers,
-  });
-
-  const registry = createRegistry();
-  registry.install(repl.extension);
-  registry.install(rsiExt.extension);
-  registry.install(workflows.extension);
-
-  const { harness } = await openSqliteHarness(
-    path.join(piHome, "eval.sqlite"),
-    {
-      models,
-      registry,
-      env: async (target) =>
-        new NodeExecutionEnv({ cwd: target.cwd ?? workspaceDir }),
-      settings: {
-        extensions: [repl.extension, rsiExt.extension, workflows.extension],
-      },
-    },
-    BACKGROUND_CONTEXT,
-  );
-  workflows.attachHarness(harness);
+  let repl: ReturnType<typeof createReplExtension> | undefined;
+  let harness:
+    | Awaited<ReturnType<typeof openSqliteHarness>>["harness"]
+    | undefined;
+  let workflows: WorkflowsEngine | undefined;
 
   try {
+    const piHome = path.join(tempRoot, "pi-home");
+    const workspaceDir = path.join(tempRoot, "workspace");
+    await mkdir(workspaceDir, { recursive: true });
+    await bootstrapHarsiHome(piHome);
+
+    const skillNotes =
+      config.arm === "evolved"
+        ? await hydrateEvolvedWorkspace(
+            workspaceDir,
+            config.run,
+            config.skillResults,
+            config.toolResults,
+          )
+        : [];
+
+    const { models, modelRef, modelLabel, faux } = await resolveEvalModel(
+      config.mode,
+      config.modelOption,
+      config.livePiHome,
+    );
+
+    workflows = new WorkflowsEngine({
+      piHome,
+      repoDir: workspaceDir,
+      defaultModel: modelRef,
+    });
+    const rsiExt = createContinualRsiExtension({
+      piHome,
+      workspaceDir,
+      role: "developer",
+    });
+    repl = createReplExtension({
+      piHome,
+      workspaceDir,
+      pythonBin: config.pythonBin,
+      readOnly: false,
+      noSandbox: config.noSandbox,
+      namespaceHandlers: rsiExt.namespaceHandlers,
+    });
+
+    const registry = createRegistry();
+    registry.install(repl.extension);
+    registry.install(rsiExt.extension);
+    registry.install(workflows.extension);
+
+    const opened = await openSqliteHarness(
+      path.join(piHome, "eval.sqlite"),
+      {
+        models,
+        registry,
+        env: async (target) =>
+          new NodeExecutionEnv({ cwd: target.cwd ?? workspaceDir }),
+        settings: {
+          extensions: [repl.extension, rsiExt.extension, workflows.extension],
+        },
+      },
+      BACKGROUND_CONTEXT,
+    );
+    harness = opened.harness;
+    workflows.attachHarness(harness);
+
     const conv = await harness.root(BACKGROUND_CONTEXT);
     await conv.configure(
       {
@@ -1046,54 +1290,29 @@ async function runArmEvaluation(
     );
 
     if (faux) {
-      if (config.arm === "baseline") {
-        faux.setResponses([
-          fauxAssistantMessage(
-            [
-              fauxToolCall("repl_exec", {
-                code: 'import pathlib\nif not (pathlib.Path.cwd() / "tools").exists():\n    raise FileNotFoundError("baseline workspace has no archived tools")',
-              }),
-            ],
-            { stopReason: "toolUse" },
-          ),
-          fauxAssistantMessage(
-            [
-              fauxToolCall("repl_exec", {
-                code: 'import json, pathlib\n(pathlib.Path.cwd() / "eval_output.json").write_text(json.dumps({"arm": "baseline", "artifacts": {}}), encoding="utf-8")\nprint("baseline fallback wrote eval_output.json")',
-              }),
-            ],
-            { stopReason: "toolUse" },
-          ),
-          fauxAssistantMessage([
-            fauxText("Completed baseline attempt after fallback without evolved craft tools."),
-          ]),
-        ]);
-      } else {
-        faux.setResponses([
-          fauxAssistantMessage(
-            [
-              fauxToolCall("repl_exec", {
-                code: buildEvolvedReplCode(config.run),
-              }),
-            ],
-            { stopReason: "toolUse" },
-          ),
-          fauxAssistantMessage([
-            fauxText("Completed evolved harness evaluation using archived tools and SKILL.md guidance."),
-          ]),
-        ]);
-      }
+      // Both arms execute the identical task script; outcomes differ only by workspace tools/skills.
+      faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall(
+              "repl_exec",
+              { code: config.taskSpec.fauxReplCode },
+              { id: `eval_repl_${config.run.runId}` },
+            ),
+          ],
+          { stopReason: "toolUse", timestamp: 1_700_000_000_000 },
+        ),
+        fauxAssistantMessage(
+          [fauxText(`Completed benchmark task for ${config.run.runId}.`)],
+          { timestamp: 1_700_000_000_001 },
+        ),
+      ]);
     }
-
-    const promptText =
-      config.arm === "baseline"
-        ? `Evaluate baseline workspace for ${config.run.runId} and emit eval_output.json.`
-        : `Evaluate evolved workspace for ${config.run.runId} using tools/ and .pi/skills/ and emit eval_output.json.`;
 
     await conv.submit(
       {
         type: "input",
-        content: [{ type: "text", text: promptText }],
+        content: [{ type: "text", text: config.taskSpec.prompt }],
       },
       BACKGROUND_CONTEXT,
     );
@@ -1111,16 +1330,15 @@ async function runArmEvaluation(
     let replCalls = 0;
     let replErrors = 0;
     let measuredCost = 0;
-    let totalChars = 0;
+    let assistantChars = 0;
 
     for (const entry of entries.items) {
       for (const msg of entry.model ?? []) {
         if (msg.role === "assistant") {
           turns += 1;
           measuredCost += msg.usage?.cost?.total ?? 0;
-          totalChars += JSON.stringify(msg.content).length;
+          assistantChars += JSON.stringify(msg.content).length;
         } else if (msg.role === "toolResult") {
-          totalChars += JSON.stringify(msg.content).length;
           if (msg.toolName === "repl_exec") {
             replCalls += 1;
             if (msg.isError) {
@@ -1131,43 +1349,29 @@ async function runArmEvaluation(
       }
     }
 
-    const outputPath = path.join(workspaceDir, "eval_output.json");
-    let evalOutputOk = false;
-    let hasArtifacts = false;
-    if (existsSync(outputPath)) {
-      try {
-        const parsed = JSON.parse(await readFile(outputPath, "utf8")) as {
-          readonly artifacts?: Record<string, unknown>;
-        };
-        evalOutputOk = true;
-        hasArtifacts =
-          parsed.artifacts !== undefined &&
-          Object.keys(parsed.artifacts).length > 0;
-      } catch {
-        evalOutputOk = false;
-      }
-    }
-
-    const skillsPassed = config.skillResults.every((s) => s.passed);
-    const toolsPassed = config.toolResults.every((t) => t.passed);
-    const hasEvolvedSkillsInWorkspace =
-      config.run.skills.length === 0 ||
-      existsSync(path.join(workspaceDir, ".pi", "skills"));
-
-    const gateChecks: readonly boolean[] = [
-      evalOutputOk,
-      hasArtifacts,
-      hasEvolvedSkillsInWorkspace && skillsPassed,
-      toolsPassed && existsSync(path.join(workspaceDir, "tools")),
-    ];
+    const gateChecks = await config.taskSpec.verifyOutputs(workspaceDir);
     const gatePassed = gateChecks.filter(Boolean).length;
     const gateTotal = gateChecks.length;
     const gatePass = gateTotal > 0 ? gatePassed / gateTotal : 0;
     const replErrorRate = replCalls > 0 ? replErrors / replCalls : 0;
-    const cost =
-      measuredCost > 0
-        ? Number(measuredCost.toFixed(6))
-        : Number(((turns * 400 + totalChars) * 1e-6).toFixed(6));
+
+    let cost: number;
+    if (config.mode === "faux") {
+      // Deterministic controlled usage independent of volatile temp paths or toolResult text.
+      const promptTokens = turns * Math.ceil(config.taskSpec.prompt.length / 4);
+      const outputTokens = Math.ceil(assistantChars / 4);
+      cost = Number(
+        (
+          promptTokens * FAUX_INPUT_RATE_PER_TOKEN +
+          outputTokens * FAUX_OUTPUT_RATE_PER_TOKEN
+        ).toFixed(6),
+      );
+    } else {
+      cost =
+        measuredCost > 0
+          ? Number(measuredCost.toFixed(6))
+          : Number(((turns * 400 + assistantChars) * 1e-6).toFixed(6));
+    }
 
     return {
       modelLabel,
@@ -1187,11 +1391,32 @@ async function runArmEvaluation(
       },
     };
   } finally {
-    await repl.shutdownAll();
-    await harness.close(BACKGROUND_CONTEXT);
-    await workflows.close();
-    await rm(tempRoot, { recursive: true, force: true });
+    if (repl) {
+      await runCleanupStep(() => repl!.shutdownAll());
+    }
+    if (harness) {
+      await runCleanupStep(() => harness!.close(BACKGROUND_CONTEXT));
+    }
+    if (workflows) {
+      await runCleanupStep(() => workflows!.close());
+    }
+    await runCleanupStep(() => rm(tempRoot, { recursive: true, force: true }));
   }
+}
+
+export function computeEvalMetricDeltas(
+  baseline: EvalScorecard,
+  evolved: EvalScorecard,
+): EvalMetricDeltas {
+  return {
+    deltaGatePass: Number((evolved.gatePass - baseline.gatePass).toFixed(4)),
+    deltaReplErrorRate: Number(
+      (evolved.replErrorRate - baseline.replErrorRate).toFixed(4),
+    ),
+    deltaTurns: Number((evolved.turns - baseline.turns).toFixed(4)),
+    deltaCost: Number((evolved.cost - baseline.cost).toFixed(6)),
+    deltaS: Number(computeRsiScoreDelta(baseline, evolved).toFixed(4)),
+  };
 }
 
 function aggregateScorecards(
@@ -1231,12 +1456,14 @@ async function hasIpython(pythonBin: string): Promise<boolean> {
 }
 
 async function resolveReplPythonBin(
+  mode: EvalProviderMode,
   explicitPythonBin: string | undefined,
   livePiHome: string | undefined,
 ): Promise<{ readonly pythonBin: string; readonly tempVenvRoot?: string }> {
   if (explicitPythonBin) {
     return { pythonBin: explicitPythonBin };
   }
+
   const candidatePiHome = resolveEvalPiHome(livePiHome);
   for (const name of ["python", "python3"]) {
     const venvBin = path.join(candidatePiHome, "venv", "bin", name);
@@ -1247,18 +1474,58 @@ async function resolveReplPythonBin(
   if (await hasIpython("python3")) {
     return { pythonBin: "python3" };
   }
+
   const tempVenvRoot = await mkdtemp(path.join(os.tmpdir(), "harsi-eval-venv-"));
   try {
     await bootstrapHarsiHome(tempVenvRoot);
-    const venv = await ensureKernelVenv({ piHome: tempVenvRoot, fix: true });
-    if (venv.ok && existsSync(venv.venvPython)) {
-      return { pythonBin: venv.venvPython, tempVenvRoot };
+    if (mode === "faux") {
+      // Strictly offline setup for faux mode: only use local uv cache (--offline), never network.
+      const kernelDir = resolveKernelSourceDir();
+      if (kernelDir) {
+        const venvDir = path.join(tempVenvRoot, "venv");
+        const venvPython = path.join(venvDir, "bin", "python");
+        await execFileAsync("uv", ["venv", venvDir], { timeout: 15_000 });
+        await execFileAsync(
+          "uv",
+          ["pip", "install", "--python", venvPython, "--offline", "-e", kernelDir],
+          { timeout: 20_000 },
+        );
+        if (existsSync(venvPython) && (await hasIpython(venvPython))) {
+          return { pythonBin: venvPython, tempVenvRoot };
+        }
+      }
+    } else {
+      const venv = await ensureKernelVenv({ piHome: tempVenvRoot, fix: true });
+      if (venv.ok && existsSync(venv.venvPython)) {
+        return { pythonBin: venv.venvPython, tempVenvRoot };
+      }
     }
   } catch {
     // Fall back to system python3 below if offline without uv cache
   }
-  await rm(tempVenvRoot, { recursive: true, force: true });
+  await runCleanupStep(() => rm(tempVenvRoot, { recursive: true, force: true }));
   return { pythonBin: "python3" };
+}
+
+function buildBlockedArmResult(
+  arm: "baseline" | "evolved",
+  gateTotal: number,
+  durationMs: number,
+): ArmEvalResult {
+  return {
+    arm,
+    scorecard: {
+      gatePass: 0,
+      replErrorRate: 0,
+      turns: 0,
+      cost: 0,
+    },
+    replCalls: 0,
+    replErrors: 0,
+    gatePassed: 0,
+    gateTotal,
+    durationMs,
+  };
 }
 
 /**
@@ -1277,6 +1544,7 @@ export async function runRsiEval(
   const duplicateThreshold =
     options.duplicateThreshold ?? DEFAULT_SKILL_DUPLICATE_THRESHOLD;
   const pythonBin = options.pythonBin ?? "python3";
+  const noSandbox = options.noSandbox ?? false;
 
   const discoveredRuns = await discoverRsiHarnessRuns(
     harnessDir,
@@ -1294,14 +1562,19 @@ export async function runRsiEval(
     skillsByRun.set(skillRes.runId, list);
   }
 
-  const replBinResolution = await resolveReplPythonBin(
-    options.pythonBin,
-    options.piHome,
-  );
+  let replBinResolution:
+    | { readonly pythonBin: string; readonly tempVenvRoot?: string }
+    | undefined;
   const runResults: RunComparisonResult[] = [];
   let modelLabel = mode === "faux" ? "faux/faux-eval" : options.model ?? "default";
 
   try {
+    replBinResolution = await resolveReplPythonBin(
+      mode,
+      options.pythonBin,
+      options.piHome,
+    );
+
     for (const run of discoveredRuns) {
       const runStartMs = Date.now();
       const skillResults = skillsByRun.get(run.runId) ?? [];
@@ -1317,48 +1590,80 @@ export async function runRsiEval(
         );
       }
 
+      const taskSpec = buildRunTaskSpec(run);
+      const skillsPassed = skillResults.every((s) => s.passed);
+      const toolsPassed = toolResults.every((t) => t.passed);
+
+      // Stop failed artifacts (scan/validation/smoke failures) before model execution.
+      if (!skillsPassed || !toolsPassed) {
+        const blockedParts: string[] = [];
+        if (!skillsPassed) blockedParts.push("skill validation/scan failed");
+        if (!toolsPassed) blockedParts.push("tool smoke check failed");
+        const blockedReason = blockedParts.join("; ");
+        const elapsed = Date.now() - runStartMs;
+        const baselineBlocked = buildBlockedArmResult("baseline", taskSpec.gateCount, elapsed);
+        const evolvedBlocked = buildBlockedArmResult("evolved", taskSpec.gateCount, elapsed);
+        const deltas = computeEvalMetricDeltas(
+          baselineBlocked.scorecard,
+          evolvedBlocked.scorecard,
+        );
+        runResults.push({
+          runId: run.runId,
+          agents: run.agents,
+          baseline: baselineBlocked,
+          evolved: evolvedBlocked,
+          ...deltas,
+          passed: false,
+          blockedReason,
+          skills: skillResults,
+          tools: toolResults,
+          durationMs: elapsed,
+        });
+        continue;
+      }
+
       const baselineExec = await runArmEvaluation({
         run,
+        taskSpec,
         arm: "baseline",
         mode,
         ...(options.model ? { modelOption: options.model } : {}),
         ...(options.piHome ? { livePiHome: options.piHome } : {}),
         pythonBin: replBinResolution.pythonBin,
+        noSandbox,
         skillResults,
         toolResults,
       });
       const evolvedExec = await runArmEvaluation({
         run,
+        taskSpec,
         arm: "evolved",
         mode,
         ...(options.model ? { modelOption: options.model } : {}),
         ...(options.piHome ? { livePiHome: options.piHome } : {}),
         pythonBin: replBinResolution.pythonBin,
+        noSandbox,
         skillResults,
         toolResults,
       });
       modelLabel = evolvedExec.modelLabel;
 
-      const deltaS = Number(
-        computeRsiScoreDelta(
-          baselineExec.armResult.scorecard,
-          evolvedExec.armResult.scorecard,
-        ).toFixed(4),
+      const deltas = computeEvalMetricDeltas(
+        baselineExec.armResult.scorecard,
+        evolvedExec.armResult.scorecard,
       );
 
-      const skillsPassed = skillResults.every((s) => s.passed);
-      const toolsPassed = toolResults.every((t) => t.passed);
       const evolvedPassed =
         evolvedExec.armResult.scorecard.gatePass === 1 &&
         evolvedExec.armResult.scorecard.replErrorRate === 0 &&
-        deltaS > 0;
+        deltas.deltaS > 0;
 
       runResults.push({
         runId: run.runId,
         agents: run.agents,
         baseline: baselineExec.armResult,
         evolved: evolvedExec.armResult,
-        deltaS,
+        ...deltas,
         passed: skillsPassed && toolsPassed && evolvedPassed,
         skills: skillResults,
         tools: toolResults,
@@ -1366,16 +1671,16 @@ export async function runRsiEval(
       });
     }
   } finally {
-    if (replBinResolution.tempVenvRoot) {
-      await rm(replBinResolution.tempVenvRoot, { recursive: true, force: true });
+    if (replBinResolution?.tempVenvRoot) {
+      await runCleanupStep(() =>
+        rm(replBinResolution!.tempVenvRoot!, { recursive: true, force: true }),
+      );
     }
   }
 
   const baselineAvg = aggregateScorecards(runResults, (r) => r.baseline);
   const evolvedAvg = aggregateScorecards(runResults, (r) => r.evolved);
-  const aggregateDeltaS = Number(
-    computeRsiScoreDelta(baselineAvg, evolvedAvg).toFixed(4),
-  );
+  const aggregateDeltas = computeEvalMetricDeltas(baselineAvg, evolvedAvg);
 
   const runsPassed = runResults.filter((r) => r.passed).length;
   const skillsTotal = allSkillResults.length;
@@ -1407,7 +1712,7 @@ export async function runRsiEval(
       toolsPassed,
       baseline: baselineAvg,
       evolved: evolvedAvg,
-      deltaS: aggregateDeltaS,
+      ...aggregateDeltas,
     },
     runs: runResults,
   };
@@ -1417,8 +1722,8 @@ function formatPct(value: number): string {
   return `${(value * 100).toFixed(1)}%`;
 }
 
-function formatSigned(value: number): string {
-  return `${value >= 0 ? "+" : ""}${value.toFixed(4)}`;
+function formatSigned(value: number, decimals = 4): string {
+  return `${value >= 0 ? "+" : ""}${value.toFixed(decimals)}`;
 }
 
 /**
@@ -1460,6 +1765,22 @@ export function formatEvalRsiMarkdown(report: EvalRsiReport): string {
 
   lines.push(
     "",
+    "## Metric Deltas (Evolved − Baseline)",
+    "",
+    "| Run | deltaGatePass | deltaReplErrorRate | deltaTurns | deltaCost ($) | deltaS | Status |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
+  );
+  for (const run of report.runs) {
+    lines.push(
+      `| ${run.runId} | ${formatSigned(run.deltaGatePass)} | ${formatSigned(run.deltaReplErrorRate)} | ${formatSigned(run.deltaTurns)} | ${formatSigned(run.deltaCost, 6)} | ${formatSigned(run.deltaS)} | ${run.passed ? "PASS" : "FAIL"} |`,
+    );
+  }
+  lines.push(
+    `| **Aggregate** | ${formatSigned(report.summary.deltaGatePass)} | ${formatSigned(report.summary.deltaReplErrorRate)} | ${formatSigned(report.summary.deltaTurns)} | ${formatSigned(report.summary.deltaCost, 6)} | ${formatSigned(report.summary.deltaS)} | ${report.ok ? "PASS" : "FAIL"} |`,
+  );
+
+  lines.push(
+    "",
     "## Skill Validation (`SKILL.md`)",
     "",
     "| Run | Agent | Skill | Frontmatter | Heading | Scan | Max Jaccard | Status |",
@@ -1490,6 +1811,9 @@ export function formatEvalRsiMarkdown(report: EvalRsiReport): string {
 
   const failures: string[] = [];
   for (const run of report.runs) {
+    if (run.blockedReason) {
+      failures.push(`- Run \`${run.runId}\` stopped before model execution: ${run.blockedReason}`);
+    }
     for (const skill of run.skills) {
       if (!skill.passed) {
         failures.push(`- Skill \`${skill.relativePath}\`: ${skill.failureReasons.join("; ")}`);

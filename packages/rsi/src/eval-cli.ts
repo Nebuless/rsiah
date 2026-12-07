@@ -18,7 +18,7 @@ export type ParsedEvalRsiCliArgs =
 
 export const EVAL_RSI_USAGE = [
   "Usage:",
-  "  eval-rsi [--dir <path>] [--run <runId>] [--faux] [--model <alias|id>] [--pi-home <dir>] [--duplicate-threshold <0..1>] [--json] [--help]",
+  "  eval-rsi [--dir <path>] [--run <runId>] [--faux] [--model <alias|id>] [--pi-home <dir>] [--duplicate-threshold <0..1>] [--no-sandbox] [--json] [--help]",
 ].join("\n");
 
 function readFlagValue(
@@ -42,6 +42,7 @@ export function parseEvalRsiArgs(
   let piHome: string | undefined;
   let duplicateThreshold: number | undefined;
   let forceFaux = false;
+  let noSandbox = false;
   let json = false;
   let help = false;
 
@@ -57,6 +58,10 @@ export function parseEvalRsiArgs(
     }
     if (arg === "--faux") {
       forceFaux = true;
+      continue;
+    }
+    if (arg === "--no-sandbox") {
+      noSandbox = true;
       continue;
     }
     if (arg === "--dir" || arg === "--harness-dir") {
@@ -112,6 +117,7 @@ export function parseEvalRsiArgs(
       ...(model ? { model } : {}),
       ...(piHome ? { piHome } : {}),
       ...(duplicateThreshold !== undefined ? { duplicateThreshold } : {}),
+      ...(noSandbox ? { noSandbox } : {}),
       mode: forceFaux ? "faux" : model ? "live" : "faux",
       json,
       help,
