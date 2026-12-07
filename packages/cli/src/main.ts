@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { BACKGROUND_CONTEXT, type HostConversationUpdate } from "@harsi/core";
 import { HarsiTuiApp } from "./app.js";
@@ -624,11 +625,19 @@ export async function runCli(
   return await runInteractiveTui(parsed.options, hooks);
 }
 
-const isEntrypoint =
-  process.argv[1] !== undefined &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
+function isExecutedAsEntrypoint(): boolean {
+  const entry = process.argv[1];
+  if (!entry) {
+    return false;
+  }
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+  } catch {
+    return import.meta.url === pathToFileURL(entry).href;
+  }
+}
 
-if (isEntrypoint) {
+if (isExecutedAsEntrypoint()) {
   runCli(process.argv.slice(2))
     .then((result) => {
       if (result.stdout.length > 0) {
