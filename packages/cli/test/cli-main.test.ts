@@ -48,6 +48,7 @@ describe("CLI argument parsing & headless --print mode", () => {
         piHome: "/tmp/custom-pi",
         workspaceDir: "/tmp/ws",
         noSandbox: true,
+        resume: false,
         prompt: "Summarize repo",
         print: true,
       },
@@ -68,6 +69,7 @@ describe("CLI argument parsing & headless --print mode", () => {
         role: "coder",
         workspaceDir: "/tmp/w2",
         noSandbox: false,
+        resume: false,
         print: false,
       },
     });
@@ -186,5 +188,21 @@ describe("CLI argument parsing & headless --print mode", () => {
     expect(res.exitCode).toBe(0);
     expect(res.stdout.trim()).toBe("Headless reply: 42");
     expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("defaults to fresh sessions and parses -r / --resume / --continue", () => {
+    const fresh = parseInteractiveCliArgs([]);
+    expect(fresh.ok).toBe(true);
+    if (fresh.ok) {
+      expect(fresh.options.resume).toBe(false);
+    }
+
+    for (const flag of ["-r", "--resume", "--continue"]) {
+      const resumed = parseInteractiveCliArgs([flag]);
+      expect(resumed.ok).toBe(true);
+      if (resumed.ok) {
+        expect(resumed.options.resume).toBe(true);
+      }
+    }
   });
 });

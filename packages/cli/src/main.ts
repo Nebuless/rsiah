@@ -30,6 +30,7 @@ export interface InteractiveCliOptions {
   readonly piHome?: string;
   readonly workspaceDir?: string;
   readonly noSandbox: boolean;
+  readonly resume: boolean;
   readonly prompt?: string;
   readonly print: boolean;
   readonly sessionDbPath?: string;
@@ -48,7 +49,7 @@ export interface CliRunHooks {
 
 export const CLI_USAGE_LINES = [
   "Usage:",
-  "  harsi [--model <id>] [--role <name>] [--reasoning <level>] [--pi-home <dir>] [--workspace <dir>] [--no-sandbox] [--prompt <text>] [--print] [--session-db <path>] [--engram-url <url>]",
+  "  harsi [-r|--resume] [--model <id>] [--role <name>] [--reasoning <level>] [--pi-home <dir>] [--workspace <dir>] [--no-sandbox] [--prompt <text>] [--print] [--session-db <path>] [--engram-url <url>]",
   "  harsi doctor [--fix] [--json] [--pi-home <path>] [--no-sandbox] [--engram-url <url>]",
   "  harsi replay <convId> --from <entryId> [--model <alias>] [--role <role>] [--dry-run] [--pi-home <dir>] [--workspace <dir>] [--session-db <path>] [--prompt <text>] [--json]",
 ] as const;
@@ -95,6 +96,7 @@ export function parseInteractiveCliArgs(
   let piHome: string | undefined;
   let workspaceDir: string | undefined;
   let noSandbox = false;
+  let resume = false;
   let prompt: string | undefined;
   let print = false;
   let sessionDbPath: string | undefined;
@@ -130,11 +132,16 @@ export function parseInteractiveCliArgs(
       return {
         ok: true,
         help: true,
-        options: { noSandbox, print },
+        options: { noSandbox, resume, print },
       };
     }
     if (arg === "--no-sandbox" && inlineValue === undefined) {
       noSandbox = true;
+    } else if (
+      (arg === "-r" || arg === "--resume" || arg === "--continue") &&
+      inlineValue === undefined
+    ) {
+      resume = true;
     } else if (arg === "--print" && inlineValue === undefined) {
       print = true;
     } else if (arg === "--model") {
@@ -227,6 +234,7 @@ export function parseInteractiveCliArgs(
       ...(piHome !== undefined ? { piHome } : {}),
       ...(workspaceDir !== undefined ? { workspaceDir } : {}),
       noSandbox,
+      resume,
       ...(prompt !== undefined ? { prompt } : {}),
       print,
       ...(sessionDbPath !== undefined ? { sessionDbPath } : {}),
@@ -247,6 +255,7 @@ function toBootOptions(options: InteractiveCliOptions): LiveHarsiHostOptions {
       ? { workspaceDir: options.workspaceDir }
       : {}),
     noSandbox: options.noSandbox,
+    resume: options.resume,
     ...(options.sessionDbPath !== undefined
       ? { sessionDbPath: options.sessionDbPath }
       : {}),

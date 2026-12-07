@@ -5,6 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { BACKGROUND_CONTEXT } from "@harsi/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   HarsiTuiApp,
@@ -463,5 +464,50 @@ describe("Live Interactive Harsi Runtime E2E", () => {
     } finally {
       app.stop();
     }
+  });
+
+  it("starts a fresh conversation by default while carrying over model/reasoning prefs, and resumes with resume:true", async () => {
+    const tempRoot = await makeTempDir("harsi-fresh-vs-resume-");
+    const piHome = path.join(tempRoot, "pi-home");
+    const workspaceDir = path.join(tempRoot, "workspace");
+    mkdirSync(workspaceDir, { recursive: true });
+
+    const first = await bootLiveHarsiHost({
+      piHome,
+      workspaceDir,
+      noSandbox: true,
+      autoInstallVenv: false,
+      thinkingLevel: "high",
+    });
+    const firstConvId = first.conversationId;
+    await first.dispose();
+
+    // Second launch without resume starts a fresh conversation ID and carries over thinkingLevel
+    const second = await bootLiveHarsiHost({
+      piHome,
+      workspaceDir,
+      noSandbox: true,
+      autoInstallVenv: false,
+    });
+    const secondConvId = second.conversationId;
+    expect(secondConvId).not.toBe(firstConvId);
+    const secondConv = await second.harness.conversation(
+      secondConvId,
+      BACKGROUND_CONTEXT,
+    );
+    const secondAgent = await secondConv?.agent(BACKGROUND_CONTEXT);
+    expect(secondAgent?.thinkingLevel).toBe("high");
+    await second.dispose();
+
+    // Third launch with resume:true (-r) reopens the previous (second) conversation ID
+    const resumed = await bootLiveHarsiHost({
+      piHome,
+      workspaceDir,
+      noSandbox: true,
+      autoInstallVenv: false,
+      resume: true,
+    });
+    expect(resumed.conversationId).toBe(secondConvId);
+    await resumed.dispose();
   });
 });

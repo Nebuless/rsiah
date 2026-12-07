@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -57,6 +57,7 @@ export interface LiveHarsiHostOptions {
   readonly pythonBin?: string;
   readonly sessionDbPath?: string;
   readonly conversationId?: ConversationId;
+  readonly resume?: boolean;
   readonly engramUrl?: string;
   readonly autoInstallVenv?: boolean;
   readonly onOAuthLogin?: (providerId: string) => Promise<void>;
@@ -73,6 +74,76 @@ export interface LiveHarsiHostRuntime {
   readonly modelRef: ModelRef;
   readonly role: string;
   readonly dispose: () => Promise<void>;
+}
+
+interface SessionMetaFile {
+  readonly lastConversationId?: number;
+  readonly lastModel?: string;
+  readonly lastThinkingLevel?: ModelThinkingLevel;
+  readonly updatedAt?: string;
+}
+
+async function readSessionMeta(filePath: string): Promise<SessionMetaFile> {
+  try {
+    const raw = await readFile(filePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const obj = parsed as Record<string, unknown>;
+    return {
+      ...(typeof obj.lastConversationId === "number" &&
+      Number.isInteger(obj.lastConversationId) &&
+      obj.lastConversationId > 0
+        ? { lastConversationId: obj.lastConversationId }
+        : {}),
+      ...(typeof obj.lastModel === "string" && obj.lastModel.trim().length > 0
+        ? { lastModel: obj.lastModel.trim() }
+        : {}),
+      ...(typeof obj.lastThinkingLevel === "string"
+        ? { lastThinkingLevel: obj.lastThinkingLevel as ModelThinkingLevel }
+        : {}),
+      ...(typeof obj.updatedAt === "string" ? { updatedAt: obj.updatedAt } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
+async function writeSessionMeta(
+  filePath: string,
+  patch: Partial<SessionMetaFile>,
+): Promise<void> {
+  try {
+    await mkdir(path.dirname(filePath), { recursive: true });
+    const existing = await readSessionMeta(filePath);
+    const next: SessionMetaFile = {
+      ...existing,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    const tmpPath = `${filePath}.${randomBytes(4).toString("hex")}.tmp`;
+    await writeFile(tmpPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+    await rename(tmpPath, filePath);
+  } catch {
+    // Preference persistence is best-effort and must never fail session boot.
+  }
+}
+
+function parseProviderModelString(
+  raw: string | undefined,
+): ModelRef | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const slash = raw.indexOf("/");
+  if (slash <= 0 || slash >= raw.length - 1) {
+    return undefined;
+  }
+  return {
+    provider: raw.slice(0, slash),
+    modelId: raw.slice(slash + 1),
+  };
 }
 
 /**
@@ -310,42 +381,73 @@ export async function bootLiveHarsiHost(
   try {
     workflows.attachHarness(harness);
 
-    const requestedConv =
+    const sessionMetaPath = `${sessionDbPath}.meta.json`;
+    const globalPrefsPath = path.join(piHome, "last-prefs.json");
+    const [workspaceMeta, globalPrefs] = await Promise.all([
+      readSessionMeta(sessionMetaPath),
+      readSessionMeta(globalPrefsPath),
+    ]);
+
+    let activeConv =
       options.conversationId !== undefined
         ? await harness.conversation(options.conversationId, BACKGROUND_CONTEXT)
         : undefined;
-    const rootConv = requestedConv ?? (await harness.root(BACKGROUND_CONTEXT));
 
-    // Preserve persisted model & thinkingLevel from the workspace session unless
-    // explicitly overridden via CLI flags (prevents clobbering a user's chosen
-    // custom model back to the manifest default on restart).
-    const persistedAgent = await rootConv
-      .agent(BACKGROUND_CONTEXT)
-      .catch(() => undefined);
+    if (!activeConv && options.resume) {
+      if (workspaceMeta.lastConversationId !== undefined) {
+        activeConv = await harness.conversation(
+          workspaceMeta.lastConversationId as ConversationId,
+          BACKGROUND_CONTEXT,
+        );
+      }
+      if (!activeConv) {
+        activeConv = await harness.root(BACKGROUND_CONTEXT);
+      }
+    }
+
+    // Carry over preferred model & thinkingLevel across fresh sessions (while
+    // starting a clean transcript) unless explicitly overridden via CLI flags.
+    const persistedAgent = activeConv
+      ? await activeConv.agent(BACKGROUND_CONTEXT).catch(() => undefined)
+      : await harness
+          .conversation(1 as ConversationId, BACKGROUND_CONTEXT)
+          .then((legacyRoot) => legacyRoot?.agent(BACKGROUND_CONTEXT))
+          .catch(() => undefined);
 
     let effectiveModelRef: ModelRef = modelRef;
-    if (
-      !options.model &&
-      persistedAgent?.model?.provider &&
-      persistedAgent.model.modelId
-    ) {
-      const persistedTarget = `${persistedAgent.model.provider}/${persistedAgent.model.modelId}`;
-      const existing = models.getModel(
-        persistedAgent.model.provider,
-        persistedAgent.model.modelId,
-      );
-      if (!existing) {
-        await resolveOrRegisterModel({
-          perCallModel: persistedTarget,
-          manifest,
-          models,
-          piHome,
-        });
+    if (!options.model) {
+      const preferredModelRef =
+        (activeConv && persistedAgent?.model?.provider && persistedAgent.model.modelId
+          ? {
+              provider: persistedAgent.model.provider,
+              modelId: persistedAgent.model.modelId,
+            }
+          : undefined) ??
+        parseProviderModelString(workspaceMeta.lastModel) ??
+        parseProviderModelString(globalPrefs.lastModel) ??
+        (persistedAgent?.model?.provider && persistedAgent.model.modelId
+          ? {
+              provider: persistedAgent.model.provider,
+              modelId: persistedAgent.model.modelId,
+            }
+          : undefined);
+
+      if (preferredModelRef) {
+        const persistedTarget = `${preferredModelRef.provider}/${preferredModelRef.modelId}`;
+        const existing = models.getModel(
+          preferredModelRef.provider,
+          preferredModelRef.modelId,
+        );
+        if (!existing) {
+          await resolveOrRegisterModel({
+            perCallModel: persistedTarget,
+            manifest,
+            models,
+            piHome,
+          });
+        }
+        effectiveModelRef = preferredModelRef;
       }
-      effectiveModelRef = {
-        provider: persistedAgent.model.provider,
-        modelId: persistedAgent.model.modelId,
-      };
     }
 
     const effectiveModelName = `${effectiveModelRef.provider}/${effectiveModelRef.modelId}`;
@@ -354,20 +456,62 @@ export async function bootLiveHarsiHost(
       manifest,
     ).profile;
     const effectiveThinkingLevel =
-      options.thinkingLevel ?? persistedAgent?.thinkingLevel;
+      options.thinkingLevel ??
+      (activeConv ? persistedAgent?.thinkingLevel : undefined) ??
+      workspaceMeta.lastThinkingLevel ??
+      globalPrefs.lastThinkingLevel ??
+      persistedAgent?.thinkingLevel;
 
-    await rootConv.configure(
-      {
-        model: effectiveModelRef,
-        cwd: workspaceDir,
-        modelTools: [repl.replExecTool],
-        ...(effectiveThinkingLevel ? { thinkingLevel: effectiveThinkingLevel } : {}),
-      },
-      BACKGROUND_CONTEXT,
-    );
-    await rolesResolver.setActiveRole(rootConv.id, requestedRole);
+    if (!activeConv) {
+      // Fresh session by default: create a brand-new ownerless conversation so
+      // prior transcripts stay archived for `-r` / `harsi replay`, while memory
+      // (Engram/FTS5 + STANDING.md + harness RSI) carries over.
+      activeConv = await harness.createConversation(
+        {
+          ownership: { kind: "ownerless" },
+          agent: {
+            model: effectiveModelRef,
+            cwd: workspaceDir,
+            modelTools: [repl.replExecTool],
+            ...(effectiveThinkingLevel
+              ? { thinkingLevel: effectiveThinkingLevel }
+              : {}),
+          },
+        },
+        BACKGROUND_CONTEXT,
+      );
+    } else {
+      await activeConv.configure(
+        {
+          model: effectiveModelRef,
+          cwd: workspaceDir,
+          modelTools: [repl.replExecTool],
+          ...(effectiveThinkingLevel
+            ? { thinkingLevel: effectiveThinkingLevel }
+            : {}),
+        },
+        BACKGROUND_CONTEXT,
+      );
+    }
 
-    const hostClient = createHarsiHostClient({
+    await rolesResolver.setActiveRole(activeConv.id, requestedRole);
+    await Promise.all([
+      writeSessionMeta(sessionMetaPath, {
+        lastConversationId: Number(activeConv.id),
+        lastModel: effectiveModelName,
+        ...(effectiveThinkingLevel
+          ? { lastThinkingLevel: effectiveThinkingLevel }
+          : {}),
+      }),
+      writeSessionMeta(globalPrefsPath, {
+        lastModel: effectiveModelName,
+        ...(effectiveThinkingLevel
+          ? { lastThinkingLevel: effectiveThinkingLevel }
+          : {}),
+      }),
+    ]);
+
+    const rawHostClient = createHarsiHostClient({
       piHome,
       workspaceDir,
       agentsHome,
@@ -376,7 +520,7 @@ export async function bootLiveHarsiHost(
       workflows,
       simStore,
       canary,
-      activeConversationId: rootConv.id,
+      activeConversationId: activeConv.id,
       initialModel: effectiveModelName,
       initialModelProfile: effectiveModelProfile,
       ...(effectiveThinkingLevel
@@ -399,12 +543,35 @@ export async function bootLiveHarsiHost(
       ...(options.onOAuthLogin ? { onOAuthLogin: options.onOAuthLogin } : {}),
     });
 
+    const hostClient: HarsiHostClient = {
+      ...rawHostClient,
+      switchModel: async (modelId: string) => {
+        await rawHostClient.switchModel(modelId);
+        const expanded = expandManifestAlias(modelId, manifest.aliases);
+        await Promise.all([
+          writeSessionMeta(sessionMetaPath, { lastModel: expanded }),
+          writeSessionMeta(globalPrefsPath, { lastModel: expanded }),
+        ]);
+      },
+      ...(rawHostClient.setThinkingLevel
+        ? {
+            setThinkingLevel: async (level: ModelThinkingLevel) => {
+              await rawHostClient.setThinkingLevel!(level);
+              await Promise.all([
+                writeSessionMeta(sessionMetaPath, { lastThinkingLevel: level }),
+                writeSessionMeta(globalPrefsPath, { lastThinkingLevel: level }),
+              ]);
+            },
+          }
+        : {}),
+    };
+
     return {
       piHome,
       workspaceDir,
       sessionDbPath,
       hostClient,
-      conversationId: rootConv.id,
+      conversationId: activeConv.id,
       harness,
       models,
       modelRef: effectiveModelRef,
