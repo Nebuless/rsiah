@@ -1,3 +1,4 @@
+import { BUILTIN_THEME_NAMES } from "../theme/defaults.js";
 import {
   MODEL_THINKING_LEVELS,
   type AutocompleteIndex,
@@ -68,6 +69,8 @@ const DEFAULT_PALETTE_COMMANDS: readonly {
   { label: "/skills", description: "Manage or preview skills" },
   { label: "/workflow", description: "Run a workflow by name" },
   { label: "/theme", description: "Switch TUI color theme" },
+  { label: "/themes", description: "Preview color themes" },
+  { label: "/help", description: "Show keybindings and commands" },
   { label: "/goal", description: "View or update active goal" },
   { label: "/refine", description: "Run fast-loop harness refinement" },
   { label: "/harness", description: "Inspect diff or undo last harness edit" },
@@ -127,13 +130,7 @@ const HARNESS_SUBCOMMANDS: readonly {
   { name: "undo", description: "Undo last harness edit" },
 ];
 
-const BUILTIN_THEMES: readonly {
-  readonly name: string;
-  readonly description: string;
-}[] = [
-  { name: "harsi-midnight", description: "Dark midnight theme" },
-  { name: "harsi-daylight", description: "Light daylight theme" },
-];
+const BUILTIN_THEMES = BUILTIN_THEME_NAMES.map((name) => ({ name, description: "Color theme" }));
 
 const CATEGORY_BADGES: Record<CommandPaletteCategory, string> = {
   command: "[cmd]",
