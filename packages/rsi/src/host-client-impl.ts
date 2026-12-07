@@ -1265,7 +1265,9 @@ export function createHarsiHostClient(
       const created = await createNewSession();
       return { conversationId: String(created.conversationId), restoredPrompt: prompt };
     }
+    const role = await options.roles?.getActiveRole(activeConvId);
     const forked = await conv.fork(boundary.id, { ownership: { kind: "ownerless" } }, ctx);
+    if (role) await options.roles?.setActiveRole(forked.id, role.name);
     await switchSession(forked.id);
     return { conversationId: String(forked.id), restoredPrompt: prompt, forkedFromEntryId: Number(boundary.id) };
   };
