@@ -1489,6 +1489,13 @@ export class HarsiTuiApp {
       }
     }
 
+    const stillHasActiveRefine = nextTaskGraph.nodes.some(
+      (n) => isRefineTaskNode(n) && (n.status === "running" || n.status === "pending"),
+    );
+    if (!stillHasActiveRefine) {
+      this.statusOverlayBumpsDuringActiveRefine = 0;
+    }
+
     const currentWaitingKeys = new Set<string>();
     for (const cp of extractPendingCheckpointsFromTaskGraph(nextTaskGraph)) {
       const dedupeKey = `${cp.runId}\0${cp.stepKey}`;
