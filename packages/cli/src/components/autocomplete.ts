@@ -262,6 +262,10 @@ export class AutocompleteEngine implements AutocompleteProvider {
     return this.index;
   }
 
+  getSkillScopes(): Readonly<Record<string, SkillScope>> {
+    return this.skillScopes;
+  }
+
   setIndex(
     index: AutocompleteIndex,
     extra?: {

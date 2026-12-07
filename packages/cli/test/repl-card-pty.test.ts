@@ -216,9 +216,9 @@ describe("ReplCard & TranscriptView PTY integration", () => {
       expect(app.getTranscript().getFocusedCard()?.getMode()).toBe("diff");
       expect(diffText).toContain("-const oldToken = true;");
       expect(diffText).toContain("+const newToken = verifyJwt();");
-      // harsi-midnight diffAdd (#3fb950 -> 63,185,80) & diffDel (#f85149 -> 248,81,73)
-      expect(diffRaw).toContain("\x1b[38;2;63;185;80m");
-      expect(diffRaw).toContain("\x1b[38;2;248;81;73m");
+      // harsi-midnight (Tokyo Dusk) diffAdd (#73daca -> 115,218,202) & diffDel (#f7768e -> 247,118,142)
+      expect(diffRaw).toContain("\x1b[38;2;115;218;202m");
+      expect(diffRaw).toContain("\x1b[38;2;247;118;142m");
 
       // Press 'o' -> _last_out spillover preview mode
       terminal.clearOutput();

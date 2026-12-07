@@ -1,10 +1,19 @@
 import { countPipelineStages } from "../commands/parser.js";
 import type { ResolvedTheme } from "../theme/loader.js";
 import {
+  fitWidthExact,
+  formatTokenShort,
+  getInnerWidth,
+  stylePill,
+  styleVar,
+  withOuterMargin,
+} from "../theme/tokens.js";
+import {
   Editor,
   piMatchesKey,
   SelectList,
   truncateToWidth,
+  visibleWidth,
   type Component,
   type EditorTheme,
   type Focusable,
@@ -24,6 +33,14 @@ export interface EditorBarOptions {
   readonly maxVisibleSuggestions?: number;
   readonly onSubmit?: (text: string) => void | Promise<void>;
   readonly onChange?: (text: string) => void;
+}
+
+export interface EditorBarDockState {
+  readonly contextTokens: number;
+  readonly overlayCount: number;
+  readonly workflowCount: number;
+  readonly checkpointCount: number;
+  readonly railExpanded: boolean;
 }
 
 const DEFAULT_MAX_VISIBLE_SUGGESTIONS = 6;
@@ -65,9 +82,11 @@ function extractCurrentToken(textBeforeCursor: string): string {
 }
 
 /**
- * Interactive Main Chat editor wrapping `@earendil-works/pi-tui`'s `Editor` with:
+ * Interactive Main Chat rounded pill-composer wrapping `@earendil-works/pi-tui`'s `Editor` with:
+ * - Rounded Tokyo Dusk container (`╭─...─╮` / `│ ❯ ... │` / `├─...─┤` / `│ <dock> │` / `╰─...─╯`)
+ * - Compact dock telemetry pills when the right-hand Telemetry Rail is collapsed
  * - Bracketed Paste (`\x1b[200~` ... `\x1b[201~`) preservation
- * - Low-latency synchronous multi-source `AutocompleteEngine` + `SelectList` popup
+ * - Low-latency synchronous multi-source `AutocompleteEngine` + `SelectList` popup above composer
  * - Contextual `Tab` argument completion
  * - Inline `Pipeline: N stages` preview badge when `->` chains are typed
  */
@@ -84,6 +103,14 @@ export class EditorBar implements Component, Focusable {
   private autocompleteList: SelectList | null = null;
   private autocompleteMode: "live" | "argument" | null = null;
   private inBracketedPaste = false;
+
+  private dockState: EditorBarDockState = {
+    contextTokens: 0,
+    overlayCount: 0,
+    workflowCount: 0,
+    checkpointCount: 0,
+    railExpanded: false,
+  };
 
   constructor(options: EditorBarOptions) {
     this.tui = options.tui;
@@ -135,6 +162,17 @@ export class EditorBar implements Component, Focusable {
     if (this.autocompleteResult) {
       this.rebuildSelectList(this.autocompleteResult);
     }
+  }
+
+  setDockState(next: Partial<EditorBarDockState>): void {
+    this.dockState = {
+      ...this.dockState,
+      ...next,
+    };
+  }
+
+  getDockState(): EditorBarDockState {
+    return this.dockState;
   }
 
   setAutocompleteEngine(engine: AutocompleteEngine | undefined): void {
@@ -404,36 +442,154 @@ export class EditorBar implements Component, Focusable {
     this.tui.requestRender();
   }
 
+  private renderBottomBar(barWidth: number): string {
+    const stageCount = this.getPipelineStageCount();
+    const leftPills: string[] = [];
+
+    if (stageCount >= 2) {
+      leftPills.push(
+        this.theme.fg("badgeFrontier", `Pipeline: ${stageCount} stages`, {
+          bold: true,
+        }),
+      );
+    }
+
+    if (!this.dockState.railExpanded) {
+      const { contextTokens, overlayCount, workflowCount, checkpointCount } =
+        this.dockState;
+      leftPills.push(
+        stylePill(this.theme, "accent", `[ctx ${formatTokenShort(contextTokens)}]`),
+      );
+      leftPills.push(
+        stylePill(this.theme, "ok", `[rsi +${overlayCount}]`),
+      );
+      leftPills.push(
+        stylePill(this.theme, "accent2", `[wf ${workflowCount}]`),
+      );
+      leftPills.push(
+        stylePill(
+          this.theme,
+          checkpointCount > 0 ? "err" : "muted",
+          `[ckpt ${checkpointCount}]`,
+        ),
+      );
+    }
+
+    const railAction = this.dockState.railExpanded
+      ? `${styleVar(this.theme, "accent", "^B")} ${styleVar(this.theme, "muted", "Hide Rail ◂")}`
+      : `${styleVar(this.theme, "accent", "^B")} ${styleVar(this.theme, "muted", "Rail ▸")}`;
+    const enterHint = styleVar(this.theme, "dim", "Enter ↵");
+
+    const rightCandidates = [`${railAction}  ${enterHint}`, railAction, ""];
+    let rightText = rightCandidates[0] ?? "";
+    const fittedLeft = [...leftPills];
+
+    // Pick the richest right hint + left pill set that fits without wrapping
+    let leftText = fittedLeft.join(" ");
+    while (
+      fittedLeft.length > (stageCount >= 2 ? 1 : 0) &&
+      visibleWidth(leftText) + visibleWidth(rightText) + 2 > barWidth
+    ) {
+      fittedLeft.pop();
+      leftText = fittedLeft.join(" ");
+    }
+
+    if (visibleWidth(leftText) + visibleWidth(rightText) + 2 > barWidth) {
+      rightText = rightCandidates[1] ?? "";
+    }
+    if (visibleWidth(leftText) + visibleWidth(rightText) + 2 > barWidth) {
+      fittedLeft.length = 0;
+      leftText = "";
+    }
+    if (visibleWidth(rightText) > barWidth) {
+      rightText = truncateToWidth(rightText, barWidth, "");
+    }
+
+    const leftWidth = visibleWidth(leftText);
+    const rightWidth = visibleWidth(rightText);
+    if (leftWidth + rightWidth <= barWidth) {
+      const gap = " ".repeat(barWidth - leftWidth - rightWidth);
+      return `${leftText}${gap}${rightText}`;
+    }
+    return fitWidthExact(truncateToWidth(`${leftText} ${rightText}`, barWidth, ""), barWidth);
+  }
+
   render(width: number): string[] {
     if (width <= 0) {
       return [];
     }
 
+    const { innerWidth } = getInnerWidth(width);
+    const boxWidth = Math.max(8, innerWidth);
     const lines: string[] = [];
-    const stageCount = this.getPipelineStageCount();
-    if (stageCount >= 2) {
-      const badge = this.theme.fg(
-        "badgeFrontier",
-        `Pipeline: ${stageCount} stages`,
-        { bold: true },
-      );
-      lines.push(truncateToWidth(badge, width));
-    }
 
-    for (const line of this.editor.render(width)) {
-      lines.push(line);
-    }
-
+    // Tab / live autocomplete popup renders ABOVE the composer
     if (this.autocompleteList) {
-      const popupHeader = this.theme.fg(
-        "footerText",
-        "Autocomplete (Up/Down navigate, Tab accept, Esc close)",
+      const popupHeader = styleVar(
+        this.theme,
+        "muted",
+        "Autocomplete (↑/↓ navigate · Tab accept · Esc close)",
       );
-      lines.push(truncateToWidth(popupHeader, width));
-      for (const itemLine of this.autocompleteList.render(width)) {
-        lines.push(truncateToWidth(itemLine, width));
+      lines.push(withOuterMargin(truncateToWidth(popupHeader, boxWidth), width));
+      for (const itemLine of this.autocompleteList.render(boxWidth)) {
+        lines.push(withOuterMargin(truncateToWidth(itemLine, boxWidth), width));
       }
     }
+
+    const borderColor = (text: string): string =>
+      styleVar(this.theme, this.focused ? "accent" : "border", text);
+    const dividerColor = (text: string): string =>
+      styleVar(this.theme, "border", text);
+
+    const horizontalSpan = Math.max(1, boxWidth - 2);
+    lines.push(
+      withOuterMargin(
+        `${borderColor("╭")}${borderColor("─".repeat(horizontalSpan))}${borderColor("╮")}`,
+        width,
+      ),
+    );
+
+    // Input rows: `│ ❯ <editor line> │`
+    const contentWidth = Math.max(1, boxWidth - 6);
+    const rawEditorLines = this.editor.render(contentWidth);
+    const contentLines =
+      rawEditorLines.length >= 3 ? rawEditorLines.slice(1, -1) : rawEditorLines;
+    const safeContentLines = contentLines.length > 0 ? contentLines : [""];
+
+    for (let i = 0; i < safeContentLines.length; i += 1) {
+      const promptPrefix =
+        i === 0
+          ? styleVar(this.theme, "accent", "❯ ", { bold: true })
+          : "  ";
+      const fitted = fitWidthExact(safeContentLines[i] ?? "", contentWidth);
+      const row = `${borderColor("│")} ${promptPrefix}${fitted} ${borderColor("│")}`;
+      lines.push(withOuterMargin(row, width));
+    }
+
+    // Inner hairline divider
+    lines.push(
+      withOuterMargin(
+        `${borderColor("├")}${dividerColor("─".repeat(horizontalSpan))}${borderColor("┤")}`,
+        width,
+      ),
+    );
+
+    // Bottom action bar inside the rounded box
+    const barWidth = Math.max(1, boxWidth - 4);
+    const barInner = fitWidthExact(this.renderBottomBar(barWidth), barWidth);
+    lines.push(
+      withOuterMargin(
+        `${borderColor("│")} ${barInner} ${borderColor("│")}`,
+        width,
+      ),
+    );
+
+    lines.push(
+      withOuterMargin(
+        `${borderColor("╰")}${borderColor("─".repeat(horizontalSpan))}${borderColor("╯")}`,
+        width,
+      ),
+    );
 
     return lines;
   }

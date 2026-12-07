@@ -5,6 +5,12 @@ import type {
 import type { TuiSlotRegistry } from "../slots/registry.js";
 import type { ResolvedTheme } from "../theme/loader.js";
 import {
+  getInnerWidth,
+  stylePill,
+  styleVar,
+  withOuterMargin,
+} from "../theme/tokens.js";
+import {
   truncateToWidth,
   visibleWidth,
   type Component,
@@ -15,6 +21,9 @@ export interface StatusChromeState {
   readonly taskGraph: HostTaskGraphSnapshot;
   readonly theme: ResolvedTheme;
   readonly extraDiagnostics?: readonly string[];
+  readonly workspaceLabel?: string;
+  readonly railExpanded?: boolean;
+  readonly showDivider?: boolean;
 }
 
 export function createDefaultHostStatus(): HostStatusSnapshot {
@@ -75,8 +84,8 @@ export function countPendingCheckpoints(taskGraph: HostTaskGraphSnapshot): numbe
 }
 
 /**
- * Top header bar rendering built-in `[role: ...]` and `[sandbox: ...]` pills
- * along with custom `TuiSlotRegistry` header pills.
+ * Single-line Tokyo Dusk top header bar (`◈ harsi  [role: ...]  [sandbox: ...]`)
+ * with optional bottom hairline divider and 2ch outer horizontal breathing margin.
  */
 export class HeaderPillBar implements Component {
   private state: StatusChromeState;
@@ -104,42 +113,113 @@ export class HeaderPillBar implements Component {
       return [];
     }
 
-    const { status, taskGraph, theme } = this.state;
-    const pills: string[] = [];
+    const { innerWidth } = getInnerWidth(width);
+    const {
+      status,
+      taskGraph,
+      theme,
+      workspaceLabel,
+      railExpanded = false,
+      showDivider = false,
+    } = this.state;
 
-    const rolePill = theme.style(` [role: ${status.role}] `, {
-      bg: "headerPillBg",
-      fg: "footerText",
-      bold: true,
-    });
-    pills.push(rolePill);
+    const brand = `${styleVar(theme, "accent2", "◈", { bold: true })} ${styleVar(
+      theme,
+      "text",
+      "harsi",
+      { bold: true },
+    )}`;
 
-    if (status.sandboxMode === "disabled") {
-      pills.push(
-        theme.style(" [sandbox: DISABLED] ", {
-          bg: "headerPillBg",
-          fg: "diagnosticError",
-          bold: true,
-        }),
-      );
-    } else {
-      pills.push(
-        theme.style(" [sandbox: enforced] ", {
-          bg: "headerPillBg",
-          fg: "diffAdd",
-        }),
-      );
+    const rolePill = stylePill(
+      theme,
+      "accent",
+      ` [role: ${status.role}] `,
+      { bold: true },
+    );
+
+    const sandboxPill =
+      status.sandboxMode === "disabled"
+        ? theme.style(" [sandbox: DISABLED] ", {
+            bg: "headerPillBg",
+            fg: "diagnosticError",
+            bold: true,
+          })
+        : theme.style(" [sandbox: enforced] ", {
+            bg: "headerPillBg",
+            fg: "diffAdd",
+          });
+
+    const leftPills: string[] = [brand, rolePill, sandboxPill];
+
+    if (workspaceLabel && workspaceLabel.trim().length > 0) {
+      leftPills.push(styleVar(theme, "dim", workspaceLabel.trim()));
     }
 
     for (const pill of this.slots.getHeaderPills()) {
-      const rendered = pill.render({ status, taskGraph, theme, width });
+      const rendered = pill.render({ status, taskGraph, theme, width: innerWidth });
       if (rendered && rendered.length > 0) {
-        pills.push(rendered);
+        leftPills.push(rendered);
       }
     }
 
-    const joined = pills.join(" ");
-    return [truncateToWidth(joined, width)];
+    const hintOrder = [
+      `${styleVar(theme, "muted", "^P")} ${styleVar(theme, "dim", "palette")}`,
+      `${styleVar(theme, "muted", "^K")} ${styleVar(theme, "dim", "ckpt")}`,
+      `${styleVar(theme, "muted", "^W")} ${styleVar(theme, "dim", "wf")}`,
+      `${styleVar(theme, "accent", "^B")} ${styleVar(theme, "dim", railExpanded ? "hide" : "rail")}`,
+    ];
+    // Drop priority at narrow widths: ^W wf -> ^K ckpt -> ^P palette -> ^B rail
+    const dropSequence = [2, 1, 0, 3];
+    const activeHints = [...hintOrder];
+
+    const joinLeft = (items: readonly string[]): string => items.join(" ");
+    let leftText = joinLeft(leftPills);
+
+    // If workspace label causes crowding against even 1 hint, drop workspace label when space is tight
+    if (
+      workspaceLabel &&
+      visibleWidth(leftText) + visibleWidth(activeHints[3] ?? "") + 2 > innerWidth &&
+      leftPills.length > 3
+    ) {
+      leftPills.splice(3, 1);
+      leftText = joinLeft(leftPills);
+    }
+
+    const activeIndices = new Set<number>([0, 1, 2, 3]);
+    for (const dropIdx of dropSequence) {
+      const hintsStr = activeHints
+        .filter((_, idx) => activeIndices.has(idx))
+        .join("  ");
+      if (visibleWidth(leftText) + (hintsStr ? visibleWidth(hintsStr) + 2 : 0) <= innerWidth) {
+        break;
+      }
+      activeIndices.delete(dropIdx);
+    }
+
+    const rightText = activeHints
+      .filter((_, idx) => activeIndices.has(idx))
+      .join("  ");
+    const leftWidth = visibleWidth(leftText);
+    const rightWidth = visibleWidth(rightText);
+
+    let headerInner: string;
+    if (rightWidth > 0 && leftWidth + rightWidth + 2 <= innerWidth) {
+      const gap = " ".repeat(innerWidth - leftWidth - rightWidth);
+      headerInner = `${leftText}${gap}${rightText}`;
+    } else {
+      headerInner = truncateToWidth(leftText, innerWidth, "…");
+    }
+
+    const lines = [withOuterMargin(headerInner, width)];
+    if (showDivider) {
+      lines.push(
+        withOuterMargin(
+          styleVar(theme, "border", "─".repeat(Math.max(1, innerWidth))),
+          width,
+        ),
+      );
+    }
+    return lines;
   }
 }
 
@@ -172,7 +252,14 @@ export class StatusFooter implements Component {
       return [];
     }
 
-    const { status, taskGraph, theme, extraDiagnostics = [] } = this.state;
+    const { innerWidth } = getInnerWidth(width);
+    const {
+      status,
+      taskGraph,
+      theme,
+      extraDiagnostics = [],
+      railExpanded = false,
+    } = this.state;
     const lines: string[] = [];
 
     const allDiagnostics = [...status.diagnostics, ...extraDiagnostics].filter(
@@ -187,10 +274,15 @@ export class StatusFooter implements Component {
         `! ${first}${suffix}`,
         { bold: true },
       );
-      lines.push(truncateToWidth(diagLine, width));
+      lines.push(withOuterMargin(truncateToWidth(diagLine, innerWidth), width));
     }
 
-    const leftParts: string[] = [];
+    interface FooterSegmentItem {
+      readonly key: "model" | "harness" | "sandbox" | "rsi" | "checkpoint" | "slot";
+      readonly text: string;
+    }
+
+    const leftItems: FooterSegmentItem[] = [];
     const rightParts: string[] = [];
 
     const profileRole =
@@ -199,12 +291,12 @@ export class StatusFooter implements Component {
       status.thinkingLevel && status.thinkingLevel !== "off"
         ? ` ${theme.fg("badgeFrontier", `[reasoning:${status.thinkingLevel}]`, { bold: true })}`
         : "";
-    const modelSegment = `${theme.fg("footerText", status.model, { bold: true })} ${theme.fg(
+    const modelSegment = `${styleVar(theme, "text", status.model, { bold: true })} ${theme.fg(
       profileRole,
       `[${status.modelProfile}]`,
       { bold: true },
     )}${thinkingBadge}`;
-    leftParts.push(modelSegment);
+    leftItems.push({ key: "model", text: modelSegment });
 
     const isHexSha = /^[0-9a-f]+$/i.test(status.harnessSha);
     const shortSha =
@@ -215,20 +307,23 @@ export class StatusFooter implements Component {
       status.sessionOverlayCount > 0
         ? ` (+${status.sessionOverlayCount} notes)`
         : "";
-    leftParts.push(
-      theme.fg("footerText", `harness@${shortSha}${notesSuffix}`),
-    );
+    leftItems.push({
+      key: "harness",
+      text: theme.fg("footerText", `harness@${shortSha}${notesSuffix}`),
+    });
 
     if (status.sandboxMode === "disabled") {
-      leftParts.push(
-        theme.fg("diagnosticError", "WARN: SANDBOX DISABLED", { bold: true }),
-      );
+      leftItems.push({
+        key: "sandbox",
+        text: theme.fg("diagnosticError", "WARN: SANDBOX DISABLED", { bold: true }),
+      });
     }
 
     if (status.rsiPaused) {
-      leftParts.push(
-        theme.fg("badgeSmall", "RSI PAUSED", { bold: true }),
-      );
+      leftItems.push({
+        key: "rsi",
+        text: theme.fg("badgeSmall", "RSI PAUSED", { bold: true }),
+      });
     }
 
     const pendingCheckpoints = countPendingCheckpoints(taskGraph);
@@ -237,19 +332,26 @@ export class StatusFooter implements Component {
         pendingCheckpoints === 1
           ? "CHECKPOINT [Ctrl+K]"
           : `CHECKPOINTS (${pendingCheckpoints}) [Ctrl+K]`;
-      leftParts.push(theme.fg("badgeFrontier", label, { bold: true }));
+      leftItems.push({
+        key: "checkpoint",
+        text: theme.fg("badgeFrontier", label, { bold: true }),
+      });
     }
 
     for (const seg of this.slots.getFooterSegments()) {
-      const rendered = seg.render({ status, taskGraph, theme, width });
+      const rendered = seg.render({ status, taskGraph, theme, width: innerWidth });
       if (!rendered || rendered.length === 0) {
         continue;
       }
       if (seg.align === "left") {
-        leftParts.push(rendered);
+        leftItems.push({ key: "slot", text: rendered });
       } else {
         rightParts.push(rendered);
       }
+    }
+
+    if (railExpanded) {
+      rightParts.push(styleVar(theme, "dim", "^B Hide Rail"));
     }
 
     rightParts.push(
@@ -259,37 +361,55 @@ export class StatusFooter implements Component {
       ),
     );
 
-    const sep = theme.fg("footerText", "  |  ");
-    const rightText = rightParts.join(sep);
-    const rightWidth = visibleWidth(rightText);
+    const sep = styleVar(theme, "border", " │ ");
+    const fitRight = [...rightParts];
+    let rightText = fitRight.join(sep);
+    let rightWidth = visibleWidth(rightText);
 
-    // At narrow widths, drop the lower-priority harness@... label first (index 1)
-    // before dropping other trailing segments so urgent badges (WARN/RSI/CHECKPOINT)
-    // remain visible and labels are not sliced mid-word.
-    const fittedLeft = [...leftParts];
-    let harnessDropped = false;
-    let leftText = fittedLeft.join(sep);
+    // At narrow widths, drop lower-priority segments first so urgent CHECKPOINT [Ctrl+K]
+    // and model badges stay visible without slicing mid-word.
+    const dropPriority: readonly FooterSegmentItem["key"][] = [
+      "harness",
+      "slot",
+      "rsi",
+      "sandbox",
+      "checkpoint",
+    ];
+    const fittedLeft = [...leftItems];
+    let leftText = fittedLeft.map((item) => item.text).join(sep);
     let leftWidth = visibleWidth(leftText);
-    while (fittedLeft.length > 1 && leftWidth + rightWidth + 2 > width) {
-      if (!harnessDropped && fittedLeft.length > 1) {
-        fittedLeft.splice(1, 1);
-        harnessDropped = true;
-      } else {
-        fittedLeft.pop();
+
+    // Drop optional "^B Hide Rail" hint before dropping left items if narrow
+    if (railExpanded && leftWidth + rightWidth + 2 > innerWidth && fitRight.length > 1) {
+      const idx = fitRight.findIndex((part) => part.includes("Hide Rail"));
+      if (idx !== -1) {
+        fitRight.splice(idx, 1);
+        rightText = fitRight.join(sep);
+        rightWidth = visibleWidth(rightText);
       }
-      leftText = fittedLeft.join(sep);
-      leftWidth = visibleWidth(leftText);
+    }
+
+    for (const dropKey of dropPriority) {
+      while (fittedLeft.length > 1 && leftWidth + rightWidth + 2 > innerWidth) {
+        const idx = fittedLeft.findIndex((item) => item.key === dropKey);
+        if (idx === -1) {
+          break;
+        }
+        fittedLeft.splice(idx, 1);
+        leftText = fittedLeft.map((item) => item.text).join(sep);
+        leftWidth = visibleWidth(leftText);
+      }
     }
 
     let footerLine: string;
-    if (leftWidth + rightWidth + 2 <= width) {
-      const gap = " ".repeat(width - leftWidth - rightWidth);
+    if (leftWidth + rightWidth + 2 <= innerWidth) {
+      const gap = " ".repeat(innerWidth - leftWidth - rightWidth);
       footerLine = `${leftText}${gap}${rightText}`;
     } else {
-      footerLine = truncateToWidth(`${leftText}  |  ${rightText}`, width, "…");
+      footerLine = truncateToWidth(`${leftText}${sep}${rightText}`, innerWidth, "…");
     }
 
-    lines.push(truncateToWidth(footerLine, width, "…"));
+    lines.push(withOuterMargin(truncateToWidth(footerLine, innerWidth, "…"), width));
     return lines;
   }
 }

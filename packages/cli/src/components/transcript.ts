@@ -10,6 +10,12 @@ import type {
 import type { TuiSlotRegistry } from "../slots/registry.js";
 import type { ResolvedTheme } from "../theme/loader.js";
 import {
+  getInnerWidth,
+  styleVar,
+  withOuterMargin,
+  type ThemeVarKey,
+} from "../theme/tokens.js";
+import {
   truncateToWidth,
   wrapTextWithAnsi,
   type Component,
@@ -446,11 +452,124 @@ export class TranscriptView implements Component {
     }
   }
 
+  private renderTimelineTurn(
+    markerChar: string,
+    markerColor: ThemeVarKey,
+    bodyLines: readonly string[],
+    totalWidth: number,
+  ): string[] {
+    if (bodyLines.length === 0) {
+      return [];
+    }
+    const { innerWidth } = getInnerWidth(totalWidth);
+    const marker = styleVar(this.theme, markerColor, `${markerChar} `, {
+      bold: true,
+    });
+    const out: string[] = [];
+    for (let i = 0; i < bodyLines.length; i += 1) {
+      const gutter = i === 0 ? marker : "  ";
+      const line = truncateToWidth(`${gutter}${bodyLines[i] ?? ""}`, innerWidth);
+      out.push(withOuterMargin(line, totalWidth));
+    }
+    return out;
+  }
+
+  private renderWelcomeCard(totalWidth: number): string[] {
+    const { innerWidth } = getInnerWidth(totalWidth);
+    const bar = styleVar(this.theme, "accent", "▎", { bold: true });
+    const contentWidth = Math.max(1, innerWidth - 2);
+    const pushCardLine = (out: string[], raw: string): void => {
+      const wrapped = wrapTextWithAnsi(raw, contentWidth);
+      if (wrapped.length === 0) {
+        out.push(withOuterMargin(bar, totalWidth));
+        return;
+      }
+      for (const seg of wrapped) {
+        out.push(withOuterMargin(truncateToWidth(`${bar} ${seg}`, innerWidth), totalWidth));
+      }
+    };
+
+    const role = this.status?.role ?? "default";
+    const model = this.status?.model ?? "unknown";
+    const profile = this.status?.modelProfile ?? "frontier";
+    const reasoning =
+      this.status?.thinkingLevel && this.status.thinkingLevel !== "off"
+        ? `reasoning:${this.status.thinkingLevel}`
+        : "reasoning:off";
+    const sandboxDisabled = this.status?.sandboxMode === "disabled";
+    const sandboxText = sandboxDisabled
+      ? styleVar(this.theme, "err", "DISABLED", { bold: true })
+      : styleVar(this.theme, "ok", "enforced");
+
+    const lines: string[] = [];
+    pushCardLine(
+      lines,
+      `${styleVar(this.theme, "accent2", "◈", { bold: true })} ${styleVar(
+        this.theme,
+        "text",
+        "harsi",
+        { bold: true },
+      )} ${styleVar(this.theme, "dim", `(${role})`)}`,
+    );
+    pushCardLine(
+      lines,
+      `${styleVar(this.theme, "dim", "SESSION")}   ${styleVar(
+        this.theme,
+        "text",
+        model,
+        { bold: true },
+      )} ${styleVar(this.theme, "accent", `[${profile}]`)} ${styleVar(
+        this.theme,
+        "dim",
+        "·",
+      )} ${styleVar(this.theme, "accent2", reasoning)} ${styleVar(
+        this.theme,
+        "dim",
+        "·",
+      )} ${styleVar(this.theme, "muted", "sandbox:")} ${sandboxText}`,
+    );
+    pushCardLine(
+      lines,
+      `${styleVar(this.theme, "dim", "SHORTCUTS")} ${styleVar(
+        this.theme,
+        "accent",
+        "Ctrl+B",
+      )} ${styleVar(this.theme, "muted", "telemetry rail")}  ${styleVar(
+        this.theme,
+        "dim",
+        "·",
+      )}  ${styleVar(this.theme, "accent", "Ctrl+P")} ${styleVar(
+        this.theme,
+        "muted",
+        "command palette",
+      )}  ${styleVar(this.theme, "dim", "·")}  ${styleVar(
+        this.theme,
+        "accent",
+        "Ctrl+K",
+      )} ${styleVar(this.theme, "muted", "checkpoints")}`,
+    );
+    pushCardLine(
+      lines,
+      `          ${styleVar(this.theme, "accent", "Ctrl+W")} ${styleVar(
+        this.theme,
+        "muted",
+        "workflows",
+      )}  ${styleVar(this.theme, "dim", "·")}  ${styleVar(
+        this.theme,
+        "accent",
+        "Ctrl+A",
+      )} ${styleVar(this.theme, "muted", "agents")}`,
+    );
+    return lines;
+  }
+
   render(width: number): string[] {
     if (width <= 0) {
       return [];
     }
 
+    const { innerWidth } = getInnerWidth(width);
+    const bodyWidth = Math.max(1, innerWidth - 2);
     const lines: string[] = [];
     const conv = this.conversation;
 
@@ -458,77 +577,45 @@ export class TranscriptView implements Component {
       this.items.length === 0 &&
       (!conv?.streamingText || conv.streamingText.length === 0)
     ) {
-      const role = this.status?.role ?? "default";
-      lines.push(
-        truncateToWidth(
-          this.theme.fg("replCardAccent", `harsi (${role})`, { bold: true }),
-          width,
-        ),
-      );
-      lines.push(
-        truncateToWidth(
-          this.theme.fg(
-            "footerText",
-            "Ctrl+P command palette  |  Ctrl+K checkpoints  |  Ctrl+W workflows  |  Ctrl+A agents",
-          ),
-          width,
-        ),
-      );
-      return lines;
+      return this.renderWelcomeCard(width);
     }
 
     for (const item of this.items) {
       if (item.kind === "user") {
-        const prefix = this.theme.fg("footerText", "you>", { bold: true });
-        const wrapped = wrapTextWithAnsi(`${prefix} ${item.text}`, width);
-        for (const line of wrapped) {
-          lines.push(truncateToWidth(line, width));
-        }
+        const wrapped = wrapTextWithAnsi(
+          styleVar(this.theme, "text", item.text),
+          bodyWidth,
+        );
+        lines.push(...this.renderTimelineTurn("●", "accent", wrapped, width));
       } else if (item.kind === "system") {
-        lines.push(
-          truncateToWidth(
-            this.theme.fg("footerText", `[system] ${item.text}`),
-            width,
-          ),
+        const bar = styleVar(this.theme, "ok", "▎", { bold: true });
+        const sysBody = wrapTextWithAnsi(
+          `${bar} ${styleVar(this.theme, "muted", `[system] ${item.text}`)}`,
+          bodyWidth,
         );
+        lines.push(...this.renderTimelineTurn("◈", "ok", sysBody, width));
       } else if (item.kind === "thinking") {
-        lines.push(
-          truncateToWidth(
-            this.theme.fg("footerText", `thinking: ${item.text}`),
-            width,
-          ),
+        const thinkingBody = wrapTextWithAnsi(
+          styleVar(this.theme, "dim", `thinking: ${item.text}`),
+          bodyWidth,
         );
+        lines.push(...this.renderTimelineTurn("○", "dim", thinkingBody, width));
       } else if (item.kind === "assistantText") {
-        const prefix = this.theme.fg("replCardAccent", "assistant>", {
-          bold: true,
-        });
-        const mdLines = formatMarkdownLines(item.text, Math.max(1, width - 2), this.theme);
-        if (mdLines.length > 0) {
-          lines.push(truncateToWidth(`${prefix} ${mdLines[0] ?? ""}`, width));
-          for (let i = 1; i < mdLines.length; i += 1) {
-            lines.push(truncateToWidth(`  ${mdLines[i] ?? ""}`, width));
-          }
-        }
+        const mdLines = formatMarkdownLines(item.text, bodyWidth, this.theme);
+        lines.push(...this.renderTimelineTurn("○", "muted", mdLines, width));
       } else if (item.kind === "card") {
-        lines.push(...item.card.render(width));
+        const cardLines = item.card.render(bodyWidth);
+        lines.push(...this.renderTimelineTurn("◆", "accent2", cardLines, width));
       }
     }
 
     if (conv?.streamingText && conv.streamingText.length > 0) {
-      const prefix = this.theme.fg("replCardAccent", "assistant>", {
-        bold: true,
-      });
       const mdLines = formatMarkdownLines(
         conv.streamingText,
-        Math.max(1, width - 2),
+        bodyWidth,
         this.theme,
       );
-      if (mdLines.length > 0) {
-        lines.push(truncateToWidth(`${prefix} ${mdLines[0] ?? ""}`, width));
-        for (let i = 1; i < mdLines.length; i += 1) {
-          lines.push(truncateToWidth(`  ${mdLines[i] ?? ""}`, width));
-        }
-      }
+      lines.push(...this.renderTimelineTurn("○", "muted", mdLines, width));
     }
 
     return lines;

@@ -24,9 +24,16 @@ import { EditorBar } from "./components/editor-bar.js";
 import {
   HeaderPillBar,
   StatusFooter,
+  countPendingCheckpoints,
   createDefaultHostStatus,
   createEmptyTaskGraph,
 } from "./components/status-footer.js";
+import {
+  TELEMETRY_RAIL_MIN_TERMINAL_WIDTH,
+  TELEMETRY_RAIL_WIDTH,
+  TelemetryRailComponent,
+  type TelemetrySkillEntry,
+} from "./components/telemetry-rail.js";
 import { TranscriptView } from "./components/transcript.js";
 import { AgentsDashboard } from "./dashboards/agents-dashboard.js";
 import { ContextInspectorDashboard } from "./dashboards/context-inspector.js";
@@ -70,8 +77,8 @@ import {
   type ResolvedTheme,
   type ThemeLoadResult,
 } from "./theme/loader.js";
+import { fitWidthExact, styleVar } from "./theme/tokens.js";
 import {
-  Container,
   ProcessTerminal,
   TuiAltScreen,
   TuiMainScreen,
@@ -180,6 +187,89 @@ function isCtrlA(data: string): boolean {
 
 function isCtrlC(data: string): boolean {
   return data === "\x03" || piMatchesKey(data, "ctrl+c");
+}
+
+function formatWorkspaceLabel(workspaceRoot: string | undefined): string | undefined {
+  if (!workspaceRoot || workspaceRoot.trim().length === 0) {
+    return undefined;
+  }
+  const home = os.homedir();
+  let display = workspaceRoot.startsWith(home)
+    ? `~${workspaceRoot.slice(home.length)}`
+    : workspaceRoot;
+  if (display.length > 22) {
+    const base = path.basename(display);
+    if (base.length > 0 && base.length <= 20) {
+      display = `…/${base}`;
+    } else {
+      display = `…${display.slice(-21)}`;
+    }
+  }
+  return display;
+}
+
+class MainWorkspaceLayout implements Component {
+  constructor(
+    private readonly deps: {
+      readonly headerBar: HeaderPillBar;
+      readonly transcript: TranscriptView;
+      readonly editorBar: EditorBar;
+      readonly statusFooter: StatusFooter;
+      readonly telemetryRail: TelemetryRailComponent;
+      readonly getTheme: () => ResolvedTheme;
+      readonly isRailOpen: () => boolean;
+      readonly syncRailVisibility: (expanded: boolean) => void;
+    },
+  ) {}
+
+  invalidate(): void {
+    this.deps.headerBar.invalidate();
+    this.deps.transcript.invalidate();
+    this.deps.editorBar.invalidate();
+    this.deps.statusFooter.invalidate();
+    this.deps.telemetryRail.invalidate();
+  }
+
+  render(width: number): string[] {
+    if (width <= 0) {
+      return [];
+    }
+
+    const showRail =
+      this.deps.isRailOpen() && width >= TELEMETRY_RAIL_MIN_TERMINAL_WIDTH;
+    this.deps.syncRailVisibility(showRail);
+
+    const railWidth = showRail ? TELEMETRY_RAIL_WIDTH : 0;
+    const mainWidth = Math.max(12, width - railWidth);
+
+    const mainLines: string[] = [
+      ...this.deps.headerBar.render(mainWidth),
+      ...this.deps.transcript.render(mainWidth),
+      ...this.deps.editorBar.render(mainWidth),
+      ...this.deps.statusFooter.render(mainWidth),
+    ];
+
+    if (!showRail) {
+      return mainLines.map((line) => truncateToWidth(line, width, ""));
+    }
+
+    const railLines = this.deps.telemetryRail.render(railWidth);
+    const theme = this.deps.getTheme();
+    const blankRailRow = fitWidthExact(
+      `${styleVar(theme, "border", "│")}${" ".repeat(Math.max(0, railWidth - 1))}`,
+      railWidth,
+    );
+    const totalRows = Math.max(mainLines.length, railLines.length);
+    const composed: string[] = [];
+
+    for (let i = 0; i < totalRows; i += 1) {
+      const left = fitWidthExact(mainLines[i] ?? "", mainWidth);
+      const right = fitWidthExact(railLines[i] ?? blankRailRow, railWidth);
+      composed.push(truncateToWidth(`${left}${right}`, width, ""));
+    }
+
+    return composed;
+  }
 }
 
 function isDashboardComponent(
@@ -467,11 +557,13 @@ export class HarsiTuiApp {
   private readonly editorBar: EditorBar;
   private readonly commandDispatcher: CommandDispatcher;
   private readonly statusFooter: StatusFooter;
+  private readonly telemetryRail: TelemetryRailComponent;
   private readonly altDashboard: AltScreenDashboard;
-  private readonly mainRoot: Container;
+  private readonly mainLayout: MainWorkspaceLayout;
 
   private mode: TuiScreenMode = "main";
   private mainScope: KeyScope = "editor";
+  private railOpen = false;
   private running = false;
   private isRendering = false;
   private savedMainRenderState: TuiMainScreenRenderState | undefined;
@@ -637,11 +729,15 @@ export class HarsiTuiApp {
       viewHooks,
     });
 
+    const workspaceLabel = formatWorkspaceLabel(this.workspaceRoot);
     const chromeState = {
       status: this.status,
       taskGraph: this.taskGraph,
       theme: this.themeManager.theme,
       extraDiagnostics: this.collectConfigDiagnostics(),
+      ...(workspaceLabel ? { workspaceLabel } : {}),
+      railExpanded: false,
+      showDivider: true,
     };
 
     this.headerBar = new HeaderPillBar(chromeState, this.slots);
@@ -662,18 +758,31 @@ export class HarsiTuiApp {
       },
     });
     this.statusFooter = new StatusFooter(chromeState, this.slots);
+    this.telemetryRail = new TelemetryRailComponent({
+      status: this.status,
+      taskGraph: this.taskGraph,
+      theme: this.themeManager.theme,
+      skills: this.getTelemetrySkills(),
+    });
     this.altDashboard = new AltScreenDashboard(
       this.status,
       this.taskGraph,
       this.themeManager.theme,
     );
 
-    this.mainRoot = new Container();
-    this.mainRoot.addChild(this.headerBar);
-    this.mainRoot.addChild(this.transcript);
-    this.mainRoot.addChild(this.editorBar);
-    this.mainRoot.addChild(this.statusFooter);
-    this.mainScreen.addChild(this.mainRoot);
+    this.mainLayout = new MainWorkspaceLayout({
+      headerBar: this.headerBar,
+      transcript: this.transcript,
+      editorBar: this.editorBar,
+      statusFooter: this.statusFooter,
+      telemetryRail: this.telemetryRail,
+      getTheme: () => this.themeManager.theme,
+      isRailOpen: () => this.railOpen,
+      syncRailVisibility: (expanded) => {
+        this.syncDockState(expanded);
+      },
+    });
+    this.mainScreen.addChild(this.mainLayout);
     this.mainScreen.setFocus(this.editorBar);
     this.altScreen.setLayoutRoot(this.altDashboard);
 
@@ -727,6 +836,31 @@ export class HarsiTuiApp {
 
   getCommandDispatcher(): CommandDispatcher {
     return this.commandDispatcher;
+  }
+
+  getTelemetryRail(): TelemetryRailComponent {
+    return this.telemetryRail;
+  }
+
+  renderMainLines(width = this.terminal.columns): string[] {
+    return this.mainLayout.render(width);
+  }
+
+  isTelemetryRailOpen(): boolean {
+    return this.railOpen;
+  }
+
+  setTelemetryRailOpen(open: boolean): void {
+    if (this.railOpen === open) {
+      return;
+    }
+    this.railOpen = open;
+    this.syncComponents();
+    this.renderNow();
+  }
+
+  toggleTelemetryRail(): void {
+    this.setTelemetryRailOpen(!this.railOpen);
   }
 
   setMainScope(scope: KeyScope): void {
@@ -788,6 +922,8 @@ export class HarsiTuiApp {
               : "G";
       }
       this.autocomplete.setIndex(index, { skillScopes });
+      this.telemetryRail.setSkills(this.getTelemetrySkills());
+      this.renderNow();
     } catch {
       // Non-fatal: keep existing index when host refresh fails.
     }
@@ -1543,21 +1679,62 @@ export class HarsiTuiApp {
     ];
   }
 
+  private getTelemetrySkills(): readonly TelemetrySkillEntry[] {
+    const index = this.autocomplete.getIndex();
+    const scopes = this.autocomplete.getSkillScopes();
+    return index.skills.map((slug) => ({
+      slug,
+      ...(scopes[slug] ? { scope: scopes[slug] } : {}),
+    }));
+  }
+
+  private countActiveWorkflows(): number {
+    let count = 0;
+    for (const node of this.taskGraph.nodes) {
+      if (
+        node.kind !== "checkpoint" &&
+        (node.status === "running" || node.status === "pending")
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private syncDockState(railExpanded: boolean): void {
+    this.headerBar.update({ railExpanded });
+    this.statusFooter.update({ railExpanded });
+    this.editorBar.setDockState({
+      contextTokens: this.status.contextTokens,
+      overlayCount: this.status.sessionOverlayCount,
+      workflowCount: this.countActiveWorkflows(),
+      checkpointCount: countPendingCheckpoints(this.taskGraph),
+      railExpanded,
+    });
+  }
+
   private syncComponents(): void {
     const theme = this.themeManager.theme;
     const extraDiagnostics = this.collectConfigDiagnostics();
+    const workspaceLabel = formatWorkspaceLabel(this.workspaceRoot);
+    const railExpanded =
+      this.railOpen && this.terminal.columns >= TELEMETRY_RAIL_MIN_TERMINAL_WIDTH;
 
     this.headerBar.update({
       status: this.status,
       taskGraph: this.taskGraph,
       theme,
       extraDiagnostics,
+      ...(workspaceLabel ? { workspaceLabel } : {}),
+      railExpanded,
+      showDivider: true,
     });
     this.statusFooter.update({
       status: this.status,
       taskGraph: this.taskGraph,
       theme,
       extraDiagnostics,
+      railExpanded,
     });
     this.transcript.update({
       status: this.status,
@@ -1567,6 +1744,11 @@ export class HarsiTuiApp {
         : {}),
     });
     this.editorBar.setTheme(theme);
+    this.syncDockState(railExpanded);
+    this.telemetryRail.setStatus(this.status);
+    this.telemetryRail.setTaskGraph(this.taskGraph);
+    this.telemetryRail.setTheme(theme);
+    this.telemetryRail.setSkills(this.getTelemetrySkills());
     this.altDashboard.update({
       status: this.status,
       taskGraph: this.taskGraph,
@@ -1807,6 +1989,10 @@ export class HarsiTuiApp {
           this.openCheckpointModal();
           return { consume: true };
         }
+        if (action === "toggleTelemetryRail") {
+          this.toggleTelemetryRail();
+          return { consume: true };
+        }
         if (isCtrlM(data)) {
           this.openModelSwitcher();
           return { consume: true };
@@ -1843,6 +2029,10 @@ export class HarsiTuiApp {
       }
       if (action === "checkpoint.open") {
         this.openCheckpointModal();
+        return { consume: true };
+      }
+      if (action === "toggleTelemetryRail") {
+        this.toggleTelemetryRail();
         return { consume: true };
       }
       if (isCtrlM(data)) {
