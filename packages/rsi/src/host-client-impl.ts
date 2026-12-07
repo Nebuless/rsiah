@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { readdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
@@ -27,9 +27,17 @@ import {
 import { detectSandboxBackend, parseMarkdownFrontmatter } from "@harsi/guardrails";
 import { synthesizeSkill } from "@harsi/memory";
 import {
+  type CustomAuthMode,
+  type CustomProtocolApi,
   type CustomProviderConfig,
+  type CustomProviderSecret,
+  discoverCustomProviderModels,
+  readCustomProvidersAuth,
   readCustomProvidersConfig,
+  readCustomProviderSyncFile,
   removeCustomProvider,
+  syncModelsDevMetadata,
+  toCustomProviderId,
   upsertCustomProvider,
 } from "@harsi/providers";
 import { previewContext as computePromptPreview } from "@harsi/repl";
@@ -76,10 +84,18 @@ function defaultAutocompleteCommands(): readonly string[] {
   ];
 }
 
-async function listSkillsFromDisk(
-  piHome: string,
-): Promise<readonly { readonly slug: string; readonly name: string; readonly description: string; readonly filePath: string }[]> {
-  const skillsDir = path.join(piHome, "harness", "skills");
+interface DiskSkillEntry {
+  readonly slug: string;
+  readonly name: string;
+  readonly description: string;
+  readonly filePath: string;
+  readonly source: "global" | "project";
+}
+
+async function readSkillsFromDirectory(
+  skillsDir: string,
+  source: "global" | "project",
+): Promise<DiskSkillEntry[]> {
   let dirs;
   try {
     dirs = await readdir(skillsDir, { withFileTypes: true });
@@ -87,13 +103,7 @@ async function listSkillsFromDisk(
     return [];
   }
 
-  const out: {
-    readonly slug: string;
-    readonly name: string;
-    readonly description: string;
-    readonly filePath: string;
-  }[] = [];
-
+  const out: DiskSkillEntry[] = [];
   for (const entry of dirs) {
     if (!entry.isDirectory()) {
       continue;
@@ -108,13 +118,152 @@ async function listSkillsFromDisk(
         typeof fm.frontmatter?.description === "string"
           ? fm.frontmatter.description
           : "";
-      out.push({ slug: entry.name, name, description, filePath: skillPath });
+      out.push({
+        slug: entry.name,
+        name,
+        description,
+        filePath: skillPath,
+        source,
+      });
     } catch {
       // Skip unreadable or incomplete skill directories
     }
   }
-
   return out;
+}
+
+async function listSkillsFromDisk(
+  piHome: string,
+  workspaceDir?: string,
+): Promise<readonly DiskSkillEntry[]> {
+  const globalSkills = await readSkillsFromDirectory(
+    path.join(piHome, "harness", "skills"),
+    "global",
+  );
+  const projectSkills = workspaceDir
+    ? await readSkillsFromDirectory(
+        path.join(workspaceDir, ".pi", "harness", "skills"),
+        "project",
+      )
+    : [];
+
+  const bySlug = new Map<string, DiskSkillEntry>();
+  for (const skill of globalSkills) {
+    bySlug.set(skill.slug, skill);
+  }
+  for (const skill of projectSkills) {
+    bySlug.set(skill.slug, skill);
+  }
+  return [...bySlug.values()];
+}
+
+async function readDisabledSkillsSet(piHome: string): Promise<Set<string>> {
+  const statePath = path.join(piHome, "harness", "skills", ".disabled.json");
+  try {
+    const raw = await readFile(statePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((v): v is string => typeof v === "string"));
+    }
+  } catch {
+    // Missing or unreadable disabled state defaults to all enabled
+  }
+  return new Set();
+}
+
+async function writeDisabledSkillsSet(
+  piHome: string,
+  disabled: ReadonlySet<string>,
+): Promise<void> {
+  const skillsDir = path.join(piHome, "harness", "skills");
+  await mkdir(skillsDir, { recursive: true });
+  const statePath = path.join(skillsDir, ".disabled.json");
+  await writeFile(
+    statePath,
+    `${JSON.stringify([...disabled].sort(), null, 2)}\n`,
+    "utf8",
+  );
+}
+
+function parseCustomProtocol(value: unknown): CustomProtocolApi {
+  if (
+    value === "openai-completions" ||
+    value === "openai-responses" ||
+    value === "anthropic-messages" ||
+    value === "google-generative-ai"
+  ) {
+    return value;
+  }
+  return "openai-completions";
+}
+
+function parseCustomAuthMode(value: unknown): CustomAuthMode | undefined {
+  if (
+    value === "api_key" ||
+    value === "bearer" ||
+    value === "x-api-key" ||
+    value === "none"
+  ) {
+    return value;
+  }
+  return undefined;
+}
+
+function toTypedCustomProviderConfig(
+  slug: string,
+  payload: Readonly<Record<string, unknown>>,
+): CustomProviderConfig {
+  const baseUrl = String(payload.baseUrl ?? "");
+  const protocol = parseCustomProtocol(payload.protocol);
+  const authMode = parseCustomAuthMode(payload.authMode);
+  const rawModels = Array.isArray(payload.models) ? payload.models : [];
+  const models = rawModels.map((m) =>
+    typeof m === "string"
+      ? { id: m }
+      : { id: String((m as { id?: unknown }).id ?? "default") },
+  );
+  const compat =
+    typeof payload.compat === "object" && payload.compat !== null
+      ? (payload.compat as Readonly<Record<string, unknown>>)
+      : undefined;
+
+  const base = {
+    slug,
+    name: String(payload.name ?? slug),
+    baseUrl,
+    models,
+    ...(authMode ? { authMode } : {}),
+    ...(typeof payload.envVar === "string" && payload.envVar.length > 0
+      ? { envVar: payload.envVar }
+      : {}),
+  };
+
+  if (protocol === "anthropic-messages") {
+    return {
+      ...base,
+      protocol: "anthropic-messages",
+      ...(compat ? { compat } : {}),
+    };
+  }
+  if (protocol === "openai-responses") {
+    return {
+      ...base,
+      protocol: "openai-responses",
+      ...(compat ? { compat } : {}),
+    };
+  }
+  if (protocol === "google-generative-ai") {
+    return {
+      ...base,
+      protocol: "google-generative-ai",
+      ...(compat ? { compat } : {}),
+    };
+  }
+  return {
+    ...base,
+    protocol: "openai-completions",
+    ...(compat ? { compat } : {}),
+  };
 }
 
 async function listRelativeFilesBounded(
@@ -557,12 +706,22 @@ export function createHarsiHostClient(
     runId: string,
     stepKey: string,
     decision: "approve" | "reject" | "edit",
+    resolveOptions?: {
+      readonly editedPayload?: unknown;
+      readonly reason?: string;
+    },
   ): Promise<void> => {
     if (!options.workflows) {
       throw new Error("WorkflowsEngine is not attached to HostClient");
     }
     await options.workflows.resolveCheckpoint(runId, stepKey, {
       decision,
+      ...(resolveOptions?.editedPayload !== undefined
+        ? { editedPayload: resolveOptions.editedPayload }
+        : {}),
+      ...(resolveOptions?.reason !== undefined
+        ? { reason: resolveOptions.reason }
+        : {}),
     });
     await emitStatus();
   };
@@ -651,9 +810,19 @@ export function createHarsiHostClient(
   ): Promise<Readonly<Record<string, unknown>>> => {
     if (command.action === "list") {
       const cfg = await readCustomProvidersConfig(piHome);
+      const authMap = await readCustomProvidersAuth(piHome);
+      const syncState = await readCustomProviderSyncFile(piHome);
+      const hasSecretBySlug: Record<string, boolean> = {};
+      for (const provider of cfg.providers) {
+        const providerId = toCustomProviderId(provider.slug);
+        const secret = authMap[providerId];
+        hasSecretBySlug[provider.slug] = Boolean(secret?.apiKey);
+      }
       return {
         providers: cfg.providers.map((p) => p.slug),
         config: cfg,
+        hasSecretBySlug,
+        syncState,
       };
     }
     if (command.action === "remove") {
@@ -668,40 +837,64 @@ export function createHarsiHostClient(
       if (!command.slug || !command.payload) {
         throw new Error("manageCustomProviders upsert requires slug and payload");
       }
-      const baseUrl = String(command.payload.baseUrl ?? "");
-      const protocol =
-        command.payload.protocol === "anthropic-messages"
-          ? "anthropic-messages"
-          : "openai-completions";
-      const rawModels = Array.isArray(command.payload.models)
-        ? command.payload.models
-        : [];
-      const models = rawModels.map((m) =>
-        typeof m === "string"
-          ? { id: m }
-          : { id: String((m as { id?: unknown }).id ?? "default") },
-      );
-      const providerCfg: CustomProviderConfig = {
-        slug: command.slug,
-        name: String(command.payload.name ?? command.slug),
-        protocol,
-        baseUrl,
-        models,
-        ...(typeof command.payload.envVar === "string"
-          ? { envVar: command.payload.envVar }
-          : {}),
-      };
-      const saved = await upsertCustomProvider(piHome, providerCfg);
+      const providerCfg = toTypedCustomProviderConfig(command.slug, command.payload);
+      const rawApiKey =
+        typeof command.payload.apiKey === "string" && command.payload.apiKey.length > 0
+          ? command.payload.apiKey
+          : undefined;
+      const secret: CustomProviderSecret | undefined = rawApiKey
+        ? { apiKey: rawApiKey }
+        : undefined;
+      const saved = await upsertCustomProvider(piHome, providerCfg, secret);
       return { ok: true, slug: saved.slug, provider: saved };
     }
-    const cfg = await readCustomProvidersConfig(piHome);
-    return { ok: true, synced: cfg.providers.length };
+    if (command.action === "discover") {
+      if (!command.slug) {
+        throw new Error("manageCustomProviders discover requires slug");
+      }
+      const models = await discoverCustomProviderModels(piHome, command.slug);
+      return {
+        ok: true,
+        slug: command.slug,
+        models,
+        count: models.length,
+      };
+    }
+    if (command.action === "test") {
+      if (!command.slug) {
+        throw new Error("manageCustomProviders test requires slug");
+      }
+      try {
+        const models = await discoverCustomProviderModels(piHome, command.slug);
+        return {
+          ok: true,
+          slug: command.slug,
+          reachable: true,
+          modelCount: models.length,
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          slug: command.slug,
+          reachable: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+    const syncRes = await syncModelsDevMetadata(piHome);
+    return {
+      ok: !syncRes.offline,
+      offline: syncRes.offline,
+      synced: Object.keys(syncRes.providers).length,
+      ...(syncRes.warning ? { warning: syncRes.warning } : {}),
+    };
   };
 
   const manageSkills = async (
     command: SkillManagementCommand,
   ): Promise<Readonly<Record<string, unknown>>> => {
-    const catalog = await listSkillsFromDisk(piHome);
+    const catalog = await listSkillsFromDisk(piHome, workspaceDir);
+    const disabled = await readDisabledSkillsSet(piHome);
     if (command.action === "list") {
       return {
         skills: catalog.map((s) => ({
@@ -709,6 +902,8 @@ export function createHarsiHostClient(
           name: s.name,
           description: s.description,
           path: s.filePath,
+          source: s.source,
+          enabled: !disabled.has(s.slug),
         })),
       };
     }
@@ -718,19 +913,64 @@ export function createHarsiHostClient(
         return { found: false, slug: command.slug ?? null };
       }
       const content = await readFile(found.filePath, "utf8");
-      return { found: true, slug: found.slug, content, path: found.filePath };
+      return {
+        found: true,
+        slug: found.slug,
+        content,
+        path: found.filePath,
+        source: found.source,
+        enabled: !disabled.has(found.slug),
+      };
     }
-    if (command.action === "install") {
-      if (!command.slug || !command.source) {
-        throw new Error("manageSkills install requires slug and source");
+    if (command.action === "install" || command.action === "create") {
+      const slug = command.slug ?? String(command.payload?.slug ?? "");
+      const title = String(command.payload?.title ?? slug);
+      const description =
+        typeof command.payload?.description === "string"
+          ? command.payload.description
+          : undefined;
+      const content =
+        command.source ??
+        (typeof command.payload?.content === "string"
+          ? command.payload.content
+          : "");
+      if (!slug || !content) {
+        throw new Error(`manageSkills ${command.action} requires slug and content`);
       }
       const res = await synthesizeSkill({
         piHome,
-        slug: command.slug,
-        title: command.slug,
-        content: command.source,
+        slug,
+        title,
+        ...(description ? { description } : {}),
+        content,
       });
       return { ok: res.written, ...res };
+    }
+    if (command.action === "toggle") {
+      if (!command.slug) {
+        throw new Error("manageSkills toggle requires slug");
+      }
+      const nextEnabled =
+        command.enabled !== undefined
+          ? command.enabled
+          : disabled.has(command.slug);
+      if (nextEnabled) {
+        disabled.delete(command.slug);
+      } else {
+        disabled.add(command.slug);
+      }
+      await writeDisabledSkillsSet(piHome, disabled);
+      return { ok: true, slug: command.slug, enabled: nextEnabled };
+    }
+    if (command.action === "remove") {
+      if (!command.slug) {
+        throw new Error("manageSkills remove requires slug");
+      }
+      const targetDir = path.join(piHome, "harness", "skills", command.slug);
+      await rm(targetDir, { recursive: true, force: true });
+      disabled.delete(command.slug);
+      await writeDisabledSkillsSet(piHome, disabled);
+      return { ok: true, removed: command.slug };
     }
     return { ok: false, action: command.action };
   };

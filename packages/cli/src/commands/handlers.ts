@@ -621,19 +621,24 @@ export class CommandDispatcher {
       };
     }
 
-    if (action === "remove") {
+    if (action === "remove" || action === "discover" || action === "test") {
       const slug = cmd.args[1];
       if (!slug || cmd.args.length > 2) {
-        return errorResult("Usage: /custom-provider remove <slug>", cmd);
+        return errorResult(`Usage: /custom-provider ${action} <slug>`, cmd);
       }
       const data = await check.client.manageCustomProviders({
-        action: "remove",
+        action,
         slug,
       });
       return {
         ok: true,
         kind: "command",
-        message: `Removed custom provider ${slug}`,
+        message:
+          action === "remove"
+            ? `Removed custom provider ${slug}`
+            : action === "discover"
+              ? `Discovered models for ${slug}`
+              : `Tested custom provider ${slug}`,
         data,
         parsed: cmd,
       };
@@ -734,7 +739,7 @@ export class CommandDispatcher {
       };
     }
 
-    if (action === "remove" || action === "inspect") {
+    if (action === "remove" || action === "inspect" || action === "toggle") {
       const slug = cmd.args[1];
       if (!slug || cmd.args.length > 2) {
         return errorResult(`Usage: /skills ${action} <slug>`, cmd);
@@ -743,7 +748,12 @@ export class CommandDispatcher {
       return {
         ok: true,
         kind: "command",
-        message: `${action === "remove" ? "Removed" : "Inspected"} skill ${slug}`,
+        message:
+          action === "remove"
+            ? `Removed skill ${slug}`
+            : action === "toggle"
+              ? `Toggled skill ${slug}`
+              : `Inspected skill ${slug}`,
         data,
         parsed: cmd,
       };

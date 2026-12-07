@@ -24,12 +24,27 @@ import {
   createEmptyTaskGraph,
 } from "./components/status-footer.js";
 import { TranscriptView } from "./components/transcript.js";
+import {
+  CustomProviderDrawer,
+} from "./drawers/custom-provider-drawer.js";
+import { SkillsDrawer } from "./drawers/skills-drawer.js";
 import type { HarsiKeyAction, KeyScope } from "./keymap/defaults.js";
 import {
   DEFAULT_KEYMAP_DEBOUNCE_MS,
   KeymapManager,
   type KeymapLoadResult,
 } from "./keymap/loader.js";
+import { CheckpointModal } from "./overlays/checkpoint-modal.js";
+import { CommandPaletteOverlay } from "./overlays/command-palette.js";
+import {
+  ModelSwitcherOverlay,
+  type ModelSwitcherEntry,
+} from "./overlays/model-switcher.js";
+import {
+  isEscapeKey,
+  type OverlayLifecycleComponent,
+} from "./overlays/overlay-frame.js";
+import { RoleSwitcherOverlay } from "./overlays/role-switcher.js";
 import { TuiSlotRegistry } from "./slots/registry.js";
 import type { BuiltinThemeName } from "./theme/defaults.js";
 import {
@@ -43,6 +58,7 @@ import {
   ProcessTerminal,
   TuiAltScreen,
   TuiMainScreen,
+  piMatchesKey,
   truncateToWidth,
   type Component,
   type OverlayHandle,
@@ -53,6 +69,43 @@ import {
 } from "./tui-adapter.js";
 
 export type TuiScreenMode = "main" | "alt";
+
+export type ActiveOverlayKind =
+  | "command-palette"
+  | "model-switcher"
+  | "role-switcher"
+  | "checkpoint-modal"
+  | "custom-provider"
+  | "skills"
+  | "custom";
+
+interface ActiveOverlayState {
+  readonly kind: ActiveOverlayKind;
+  readonly component: OverlayLifecycleComponent;
+  readonly handle: OverlayHandle;
+}
+
+function asRecord(
+  data: unknown,
+): Readonly<Record<string, unknown>> | undefined {
+  if (typeof data === "object" && data !== null && !Array.isArray(data)) {
+    return data as Readonly<Record<string, unknown>>;
+  }
+  return undefined;
+}
+
+function isCtrlP(data: string): boolean {
+  return data === "\x10" || piMatchesKey(data, "ctrl+p");
+}
+
+function isCtrlM(data: string): boolean {
+  // Legacy terminals encode Enter as '\r' (0x0d), which piMatchesKey also matches as ctrl+m.
+  return data !== "\r" && data !== "\n" && piMatchesKey(data, "ctrl+m");
+}
+
+function isCtrlR(data: string): boolean {
+  return data === "\x12" || piMatchesKey(data, "ctrl+r");
+}
 
 export interface AltScreenViewOptions {
   readonly title?: string;
@@ -69,6 +122,7 @@ export interface KeyActionEvent {
 
 export interface HarsiTuiAppOptions {
   readonly piHome?: string;
+  readonly workspaceRoot?: string;
   readonly hostClient?: HarsiHostClient;
   readonly conversationId?: ConversationId;
   readonly terminal?: Terminal;
@@ -82,6 +136,7 @@ export interface HarsiTuiAppOptions {
   readonly initialTaskGraph?: HostTaskGraphSnapshot;
   readonly initialConversation?: HostConversationUpdate;
   readonly initialAutocompleteIndex?: AutocompleteIndex;
+  readonly initialModels?: readonly ModelSwitcherEntry[];
   readonly viewHooks?: CommandViewHooks;
   readonly onCommandResult?: (result: CommandDispatchResult) => void;
   readonly onAction?: (event: KeyActionEvent) => boolean | void;
@@ -242,11 +297,13 @@ export class HarsiTuiApp {
   readonly altScreen: TuiAltScreen;
   readonly autocomplete: AutocompleteEngine;
 
+  private readonly workspaceRoot: string;
   private readonly hostClient: HarsiHostClient | undefined;
   private readonly conversationId: ConversationId | undefined;
   private readonly watchConfig: boolean;
   private readonly themeDebounceMs: number;
   private readonly keymapDebounceMs: number;
+  private readonly initialModels: readonly ModelSwitcherEntry[] | undefined;
   private readonly onCommandResult:
     | ((result: CommandDispatchResult) => void)
     | undefined;
@@ -269,7 +326,9 @@ export class HarsiTuiApp {
   private mode: TuiScreenMode = "main";
   private mainScope: KeyScope = "editor";
   private running = false;
+  private isRendering = false;
   private savedMainRenderState: TuiMainScreenRenderState | undefined;
+  private activeOverlay: ActiveOverlayState | undefined;
 
   private status: HostStatusSnapshot;
   private taskGraph: HostTaskGraphSnapshot;
@@ -286,6 +345,7 @@ export class HarsiTuiApp {
 
   constructor(options: HarsiTuiAppOptions = {}) {
     this.piHome = options.piHome ?? path.join(os.homedir(), ".pi");
+    this.workspaceRoot = options.workspaceRoot ?? process.cwd();
     this.hostClient = options.hostClient;
     this.conversationId = options.conversationId;
     this.terminal = options.terminal ?? new ProcessTerminal();
@@ -294,6 +354,7 @@ export class HarsiTuiApp {
     this.themeDebounceMs = options.themeDebounceMs ?? DEFAULT_THEME_DEBOUNCE_MS;
     this.keymapDebounceMs =
       options.keymapDebounceMs ?? DEFAULT_KEYMAP_DEBOUNCE_MS;
+    this.initialModels = options.initialModels;
     this.onCommandResult = options.onCommandResult;
     this.onAction = options.onAction;
     this.onThemeReloadCallback = options.onThemeReload;
@@ -325,6 +386,22 @@ export class HarsiTuiApp {
           await options.viewHooks.openOverlay(req);
           return;
         }
+        if (req.view === "role-picker") {
+          this.openRoleSwitcher();
+          return;
+        }
+        if (req.view === "model-picker") {
+          this.openModelSwitcher();
+          return;
+        }
+        if (req.view === "checkpoint") {
+          this.openCheckpointModal();
+          return;
+        }
+        if (req.view === "command-palette") {
+          this.openCommandPalette(req.args);
+          return;
+        }
         this.showOverlay(
           createTextOverlayComponent(req, this.themeManager.theme),
           { width: "80%" },
@@ -333,6 +410,14 @@ export class HarsiTuiApp {
       openDrawer: async (req) => {
         if (options.viewHooks?.openDrawer) {
           await options.viewHooks.openDrawer(req);
+          return;
+        }
+        if (req.view === "custom-provider") {
+          this.openCustomProviderDrawer(asRecord(req.data));
+          return;
+        }
+        if (req.view === "skills") {
+          this.openSkillsDrawer(asRecord(req.data));
           return;
         }
         this.showOverlay(
@@ -550,6 +635,10 @@ export class HarsiTuiApp {
     }
     this.running = false;
 
+    if (this.activeOverlay || this.mainScreen.hasOverlay()) {
+      this.hideOverlay();
+    }
+
     this.themeManager.stopWatching();
     this.keymapManager.stopWatching();
 
@@ -629,18 +718,237 @@ export class HarsiTuiApp {
     }
   }
 
+  getActiveOverlayKind(): ActiveOverlayKind | undefined {
+    return this.activeOverlay?.kind;
+  }
+
+  getActiveOverlayComponent(): OverlayLifecycleComponent | undefined {
+    return this.activeOverlay?.component;
+  }
+
+  openCommandPalette(initialQuery?: string): CommandPaletteOverlay {
+    const overlay = new CommandPaletteOverlay({
+      theme: this.themeManager.theme,
+      index: this.autocomplete.getIndex(),
+      slots: this.slots,
+      ...(initialQuery !== undefined ? { initialQuery } : {}),
+      onExecute: (item) => {
+        this.hideOverlay();
+        void this.submitInput(item.executeValue);
+      },
+      onClose: () => {
+        this.hideOverlay();
+      },
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    return this.openManagedOverlay("command-palette", overlay, { width: "80%" });
+  }
+
+  openModelSwitcher(): ModelSwitcherOverlay {
+    const overlay = new ModelSwitcherOverlay({
+      theme: this.themeManager.theme,
+      ...(this.hostClient ? { hostClient: this.hostClient } : {}),
+      currentModel: this.status.model,
+      ...(this.initialModels ? { models: this.initialModels } : {}),
+      onSelect: (entry) => {
+        this.status = {
+          ...this.status,
+          model: entry.id,
+          modelProfile: entry.profile,
+        };
+        this.hideOverlay();
+        this.syncComponents();
+        this.renderNow();
+      },
+      onClose: () => {
+        this.hideOverlay();
+      },
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    if (this.hostClient) {
+      void overlay.refreshFromHost();
+    }
+    return this.openManagedOverlay("model-switcher", overlay, { width: "82%" });
+  }
+
+  openRoleSwitcher(): RoleSwitcherOverlay {
+    const overlay = new RoleSwitcherOverlay({
+      theme: this.themeManager.theme,
+      ...(this.hostClient ? { hostClient: this.hostClient } : {}),
+      currentRole: this.status.role,
+      piHome: this.piHome,
+      repoDir: this.workspaceRoot,
+      onSelect: (role) => {
+        this.status = {
+          ...this.status,
+          role: role.name,
+        };
+        this.hideOverlay();
+        this.syncComponents();
+        this.renderNow();
+      },
+      onClose: () => {
+        this.hideOverlay();
+      },
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    return this.openManagedOverlay("role-switcher", overlay, { width: "85%" });
+  }
+
+  openCheckpointModal(): CheckpointModal {
+    const modal = new CheckpointModal({
+      theme: this.themeManager.theme,
+      ...(this.hostClient ? { hostClient: this.hostClient } : {}),
+      taskGraph: this.taskGraph,
+      onResolve: (event) => {
+        this.taskGraph = {
+          nodes: this.taskGraph.nodes.map((node) => {
+            const metaRun = node.metadata?.runId;
+            const metaStep = node.metadata?.stepKey;
+            const matchesMeta =
+              metaRun === event.runId && metaStep === event.stepKey;
+            const matchesId =
+              node.id === `${event.runId}:${event.stepKey}` ||
+              node.id === event.runId;
+            if (!matchesMeta && !matchesId) {
+              return node;
+            }
+            return {
+              ...node,
+              status: event.decision === "reject" ? "failed" : "completed",
+            };
+          }),
+        };
+        this.syncComponents();
+        if (modal.getCheckpoints().length === 0) {
+          this.hideOverlay();
+        } else {
+          this.renderNow();
+        }
+      },
+      onDefer: () => {
+        this.hideOverlay();
+      },
+      onClose: () => {
+        this.hideOverlay();
+      },
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    return this.openManagedOverlay("checkpoint-modal", modal, { width: "86%" });
+  }
+
+  openCustomProviderDrawer(
+    initialData?: Readonly<Record<string, unknown>>,
+  ): CustomProviderDrawer {
+    const drawer = new CustomProviderDrawer({
+      theme: this.themeManager.theme,
+      ...(this.hostClient ? { hostClient: this.hostClient } : {}),
+      ...(initialData ? { initialData } : {}),
+      onProvidersChanged: async () => {
+        await this.refreshAutocompleteIndex();
+      },
+      onClose: () => {
+        this.hideOverlay();
+      },
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    if (!initialData && this.hostClient) {
+      void drawer.refreshFromHost();
+    }
+    return this.openManagedOverlay("custom-provider", drawer, { width: "90%" });
+  }
+
+  openSkillsDrawer(
+    initialData?: Readonly<Record<string, unknown>>,
+  ): SkillsDrawer {
+    const drawer = new SkillsDrawer({
+      theme: this.themeManager.theme,
+      ...(this.hostClient ? { hostClient: this.hostClient } : {}),
+      ...(initialData ? { initialData } : {}),
+      onInsertSkill: (slug) => {
+        const token = `/skill:${slug}`;
+        const existing = this.editorBar.getText();
+        const nextText =
+          existing.trim().length === 0
+            ? `${token} `
+            : existing.endsWith(" ")
+              ? `${existing}${token} `
+              : `${existing} ${token} `;
+        this.editorBar.setText(nextText);
+        this.focusEditor();
+      },
+      onSkillsChanged: async () => {
+        await this.refreshAutocompleteIndex();
+      },
+      onClose: () => {
+        this.hideOverlay();
+      },
+      onInvalidate: () => {
+        this.renderNow();
+      },
+    });
+    if (!initialData && this.hostClient) {
+      void drawer.refreshFromHost();
+    }
+    return this.openManagedOverlay("skills", drawer, { width: "90%" });
+  }
+
+  private openManagedOverlay<T extends OverlayLifecycleComponent>(
+    kind: ActiveOverlayKind,
+    component: T,
+    options?: OverlayOptions,
+  ): T {
+    if (this.activeOverlay || this.mainScreen.hasOverlay()) {
+      this.closeOverlayInternal(false);
+    }
+    const handle = this.mainScreen.showOverlay(component, options);
+    this.activeOverlay = {
+      kind,
+      component,
+      handle,
+    };
+    if (this.running && this.mode === "main") {
+      this.mainScreen.renderNow();
+    }
+    return component;
+  }
+
+  private closeOverlayInternal(shouldRender: boolean): void {
+    const current = this.activeOverlay;
+    this.activeOverlay = undefined;
+    current?.component.dispose?.();
+    if (this.mainScreen.hasOverlay()) {
+      this.mainScreen.hideOverlay();
+    }
+    if (shouldRender && this.running && this.mode === "main") {
+      this.mainScreen.renderNow();
+    }
+  }
+
   showOverlay(
     component: Component,
     options?: OverlayOptions,
   ): OverlayHandle {
-    return this.mainScreen.showOverlay(component, options);
+    this.openManagedOverlay(
+      "custom",
+      component as OverlayLifecycleComponent,
+      options,
+    );
+    return this.activeOverlay!.handle;
   }
 
   hideOverlay(): void {
-    this.mainScreen.hideOverlay();
-    if (this.running && this.mode === "main") {
-      this.mainScreen.renderNow();
-    }
+    this.closeOverlayInternal(true);
   }
 
   updateStatus(nextStatus: HostStatusSnapshot): void {
@@ -672,15 +980,20 @@ export class HarsiTuiApp {
   }
 
   renderNow(force = false): void {
-    if (!this.running) {
+    if (!this.running || this.isRendering) {
       return;
     }
-    if (this.mode === "alt") {
-      this.altScreen.invalidate();
-      this.altScreen.renderNow(force);
-    } else {
-      this.mainScreen.invalidate();
-      this.mainScreen.renderNow(force);
+    this.isRendering = true;
+    try {
+      if (this.mode === "alt") {
+        this.altScreen.invalidate();
+        this.altScreen.renderNow(force);
+      } else {
+        this.mainScreen.invalidate();
+        this.mainScreen.renderNow(force);
+      }
+    } finally {
+      this.isRendering = false;
     }
   }
 
@@ -720,6 +1033,15 @@ export class HarsiTuiApp {
       taskGraph: this.taskGraph,
       theme,
     });
+    if (this.activeOverlay) {
+      this.activeOverlay.component.setTheme?.(theme);
+      if (
+        this.activeOverlay.kind === "checkpoint-modal" &&
+        this.activeOverlay.component instanceof CheckpointModal
+      ) {
+        this.activeOverlay.component.updateFromTaskGraph(this.taskGraph);
+      }
+    }
   }
 
   private attachHostWatches(): void {
@@ -785,7 +1107,11 @@ export class HarsiTuiApp {
       const action = this.keymapManager.resolveAction(data, scope);
 
       if (scope === "overlay") {
-        if (action === "overlay.dismiss") {
+        if (action === "overlay.dismiss" || isEscapeKey(data)) {
+          if (this.activeOverlay?.component.handleEscape?.()) {
+            this.renderNow();
+            return { consume: true };
+          }
           this.hideOverlay();
           return { consume: true };
         }
@@ -796,7 +1122,29 @@ export class HarsiTuiApp {
             scope,
             rawInput: data,
           });
-          return handled ? { consume: true } : undefined;
+          if (handled) {
+            return { consume: true };
+          }
+          if (action === "palette.open") {
+            this.openCommandPalette();
+            return { consume: true };
+          }
+          if (action === "checkpoint.open") {
+            this.openCheckpointModal();
+            return { consume: true };
+          }
+        }
+        if (isCtrlP(data)) {
+          this.openCommandPalette();
+          return { consume: true };
+        }
+        if (isCtrlM(data)) {
+          this.openModelSwitcher();
+          return { consume: true };
+        }
+        if (isCtrlR(data)) {
+          this.openRoleSwitcher();
+          return { consume: true };
         }
         return undefined;
       }
@@ -845,6 +1193,22 @@ export class HarsiTuiApp {
           this.renderNow();
           return { consume: true };
         }
+        if (action === "palette.open" || isCtrlP(data)) {
+          this.openCommandPalette();
+          return { consume: true };
+        }
+        if (action === "checkpoint.open") {
+          this.openCheckpointModal();
+          return { consume: true };
+        }
+        if (isCtrlM(data)) {
+          this.openModelSwitcher();
+          return { consume: true };
+        }
+        if (isCtrlR(data)) {
+          this.openRoleSwitcher();
+          return { consume: true };
+        }
         return undefined;
       }
 
@@ -858,6 +1222,22 @@ export class HarsiTuiApp {
         if (handled) {
           return { consume: true };
         }
+      }
+      if (action === "palette.open" || isCtrlP(data)) {
+        this.openCommandPalette();
+        return { consume: true };
+      }
+      if (action === "checkpoint.open") {
+        this.openCheckpointModal();
+        return { consume: true };
+      }
+      if (isCtrlM(data)) {
+        this.openModelSwitcher();
+        return { consume: true };
+      }
+      if (isCtrlR(data)) {
+        this.openRoleSwitcher();
+        return { consume: true };
       }
       return undefined;
     });

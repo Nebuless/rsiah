@@ -27,6 +27,7 @@ export interface HostTaskGraphNode {
   readonly startedAt: number;
   readonly finishedAt?: number;
   readonly parentId?: string;
+  readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
 export interface HostTaskGraphSnapshot {
@@ -78,15 +79,17 @@ export interface SimRecordSummary {
 }
 
 export interface CustomProviderCommand {
-  readonly action: "list" | "upsert" | "remove" | "sync";
+  readonly action: "list" | "upsert" | "remove" | "sync" | "discover" | "test";
   readonly slug?: string;
   readonly payload?: Readonly<Record<string, unknown>>;
 }
 
 export interface SkillManagementCommand {
-  readonly action: "list" | "install" | "remove" | "inspect";
+  readonly action: "list" | "install" | "remove" | "inspect" | "toggle" | "create";
   readonly slug?: string;
   readonly source?: string;
+  readonly enabled?: boolean;
+  readonly payload?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -112,6 +115,10 @@ export interface HarsiHostClient {
     runId: string,
     stepKey: string,
     decision: "approve" | "reject" | "edit",
+    options?: {
+      readonly editedPayload?: unknown;
+      readonly reason?: string;
+    },
   ): Promise<void>;
   steerSubagent(id: string, msg: string): Promise<void>;
   stopSubagent(id: string): Promise<void>;

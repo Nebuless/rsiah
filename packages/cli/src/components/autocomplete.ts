@@ -248,6 +248,10 @@ export class AutocompleteEngine implements AutocompleteProvider {
     this.rebuildIndex();
   }
 
+  getIndex(): AutocompleteIndex {
+    return this.index;
+  }
+
   setIndex(
     index: AutocompleteIndex,
     extra?: {
