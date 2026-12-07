@@ -24,6 +24,11 @@ export interface CanaryPromotion {
   readonly baselineErrorRate: number;
   readonly promotedAt: number;
   readonly summary?: string;
+  readonly operationKind?: "prune";
+  readonly promptTokensBefore?: number;
+  readonly promptTokensAfter?: number;
+  readonly tokensPerTaskBefore?: number;
+  readonly tokensPerTaskAfter?: number;
 }
 
 export interface CanaryTurnObservation {
@@ -308,6 +313,11 @@ export class CanaryMonitor {
       scoreDelta: -Math.max(0.01, errorRateDelta),
       changedFiles: [],
       revertedCommitSha: promo.commitSha,
+      ...(promo.operationKind ? { operationKind: promo.operationKind } : {}),
+      ...(promo.promptTokensBefore !== undefined ? { promptTokensBefore: promo.promptTokensBefore } : {}),
+      ...(promo.promptTokensAfter !== undefined ? { promptTokensAfter: promo.promptTokensAfter } : {}),
+      ...(promo.tokensPerTaskBefore !== undefined ? { tokensPerTaskBefore: promo.tokensPerTaskBefore } : {}),
+      ...(promo.tokensPerTaskAfter !== undefined ? { tokensPerTaskAfter: promo.tokensPerTaskAfter } : {}),
       reason: errorSpikeTriggered ? "CANARY_ERROR_SPIKE" : "CANARY_TARGETED_CORRECTIONS",
       baselineMetrics: { errorRate: promo.baselineErrorRate },
       candidateMetrics: { errorRate, targetedCorrections },
@@ -391,6 +401,13 @@ export class CanaryMonitor {
         changedFiles: [],
         revertedCommitSha: headSha,
         reason: "MANUAL_UNDO",
+        ...(promo?.commitSha === headSha ? {
+          ...(promo.operationKind !== undefined ? { operationKind: promo.operationKind } : {}),
+          ...(promo.promptTokensBefore !== undefined ? { promptTokensBefore: promo.promptTokensBefore } : {}),
+          ...(promo.promptTokensAfter !== undefined ? { promptTokensAfter: promo.promptTokensAfter } : {}),
+          ...(promo.tokensPerTaskBefore !== undefined ? { tokensPerTaskBefore: promo.tokensPerTaskBefore } : {}),
+          ...(promo.tokensPerTaskAfter !== undefined ? { tokensPerTaskAfter: promo.tokensPerTaskAfter } : {}),
+        } : {}),
         provenance: {
           authorRole: "optimizer",
           timestamp: Date.now(),

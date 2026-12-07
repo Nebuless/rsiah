@@ -344,6 +344,16 @@ describe("Fast-Loop RefinePlanTask & harness.* tools", () => {
       expect(fastState?.snapshots).toHaveLength(2);
       const snapId = fastState!.snapshots[0]!.snapId;
 
+      faux.setResponses([
+        fauxAssistantMessage([fauxToolCall("harness.delete", { path: "session-overlay/note-1" })], { stopReason: "toolUse" }),
+        fauxAssistantMessage([fauxText("Deleted overlay.")]),
+      ]);
+      await conv.submit({ type: "input", content: [{ type: "text", text: "Delete overlay" }] }, BACKGROUND_CONTEXT);
+      await conv.waitForIdle(BACKGROUND_CONTEXT);
+      await harness.waitForIdle(BACKGROUND_CONTEXT);
+      expect((await harness.snapshot(RsiSessionHarnessDoc, conv.id, BACKGROUND_CONTEXT))?.tier1OverlayNotes).toEqual([]);
+      expect((await harness.snapshot(RsiFastLoopDoc, conv.id, BACKGROUND_CONTEXT))?.snapshots.at(-1)?.notes).toEqual([]);
+
       // Test refine.status & refine.rollback
       faux.setResponses([
         fauxAssistantMessage([fauxToolCall("refine.status", {})], {

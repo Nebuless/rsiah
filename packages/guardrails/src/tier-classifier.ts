@@ -283,7 +283,14 @@ function classifySingleEntry(
     };
   }
 
+  if (normalized.startsWith("session-overlay/") && !/^session-overlay\/[A-Za-z0-9_-]+$/.test(normalized)) {
+    return { path: normalized, tier: 3, allowed: false, reason: "Invalid session overlay key" };
+  }
+
   if (
+    /^session-overlay\/[A-Za-z0-9_-]+$/.test(normalized) ||
+    normalized.startsWith("prompt/addenda/") ||
+    normalized.startsWith("tools/guidance/") ||
     /^prompt\/[^/]+\.md$/.test(normalized) ||
     /^memory\/[^/]+\.md$/.test(normalized) ||
     normalized.startsWith("notes/")

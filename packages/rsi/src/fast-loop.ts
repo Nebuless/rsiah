@@ -375,6 +375,32 @@ function applyNotesCommit(
   return { snapId, rejectedReason: null };
 }
 
+export function overlayKey(raw: string, index: number): string {
+  return /^\[([^\]]+)\]\s*/.exec(raw)?.[1]?.trim() || `note-${index + 1}`;
+}
+
+export function editOverlayNote(fastDoc: RsiFastLoopState, sessionDoc: { tier1OverlayNotes: string[]; updatedAt: number }, key: string, content: string | null, now: number): void {
+  const notes = [...sessionDoc.tier1OverlayNotes];
+  const index = notes.findIndex((note, i) => overlayKey(note, i) === key);
+  if (index < 0) throw new Error(`Session overlay note not found: ${key}`);
+  const keyed = { ...(fastDoc.snapshots.at(-1)?.keyedNotes ?? {}) };
+  if (fastDoc.snapshots.length === 0) {
+    fastDoc.seq += 1;
+    fastDoc.snapshots = [{ snapId: formatSnapId(fastDoc.seq), entryId: null, notes: [...notes], keyedNotes: { ...keyed }, observation: null, createdAt: now }];
+  }
+  if (content === null) { notes.splice(index, 1); delete keyed[key]; }
+  else { notes[index] = `[${key}] ${content}`; keyed[key] = notes[index]!; }
+  fastDoc.seq += 1;
+  const snapId = formatSnapId(fastDoc.seq);
+  fastDoc.snapshots = [...fastDoc.snapshots, { snapId, entryId: null, notes: [...notes], keyedNotes: keyed, observation: null, createdAt: now }];
+  fastDoc.activeSnapshotId = snapId;
+  fastDoc.status = "applied";
+  fastDoc.lastError = null;
+  fastDoc.updatedAt = now;
+  sessionDoc.tier1OverlayNotes = notes;
+  sessionDoc.updatedAt = now;
+}
+
 async function listHarnessFilesRecursive(
   harnessDir: string,
   role: string | undefined,
@@ -891,8 +917,8 @@ export function createFastLoopArtifacts(options: FastLoopOptions): FastLoopArtif
 
   const executeHarnessGet = async (
     args: Record<string, unknown>,
-    _api: ToolExecutionApi,
-    _context: Context,
+    api: ToolExecutionApi,
+    context: Context,
   ): Promise<JsonObject> => {
     const relPath = String(args.path ?? "").trim();
     if (!relPath) {
@@ -1027,12 +1053,21 @@ export function createFastLoopArtifacts(options: FastLoopOptions): FastLoopArtif
 
   const executeHarnessDelete = async (
     args: Record<string, unknown>,
-    _api: ToolExecutionApi,
-    _context: Context,
+    api: ToolExecutionApi,
+    context: Context,
   ): Promise<JsonObject> => {
     const relPath = String(args.path ?? "").trim();
     if (!relPath) {
       throw new Error("harness.delete requires a non-empty path");
+    }
+    const normalizedOverlay = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+    if (normalizedOverlay.startsWith("session-overlay/")) {
+      const classification = classifyHarnessDiff({ entries: [{ path: normalizedOverlay, changeType: "delete" }] });
+      if (!classification.allowed || classification.tier !== 1) throw new Error("Invalid session overlay path");
+      await api.commit(async (tx) => {
+        editOverlayNote(await tx.doc(RsiFastLoopDoc, api.conversationId), await tx.doc(RsiSessionHarnessDoc, api.conversationId), normalizedOverlay.slice("session-overlay/".length), null, api.now());
+      }, context);
+      return { ok: true, path: normalizedOverlay, deleted: true };
     }
     const targetPath = path.resolve(harnessDir, relPath);
     if (!targetPath.startsWith(harnessDir + path.sep)) {
