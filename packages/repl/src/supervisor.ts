@@ -116,11 +116,15 @@ function sanitizeId(raw: string): string {
 function resolveSocketPath(piHome: string, convId: string): string {
   const runDir = path.join(path.resolve(piHome), "run");
   const safeId = sanitizeId(convId);
-  const direct = path.join(runDir, `repl-${safeId}.sock`);
+  const pid = process.pid;
+  const direct = path.join(runDir, `repl-${safeId}-${pid}.sock`);
   if (Buffer.byteLength(direct, "utf8") <= MAX_UNIX_SOCKET_PATH_BYTES) {
     return direct;
   }
-  const shortHash = createHash("sha256").update(convId).digest("hex").slice(0, 12);
+  const shortHash = createHash("sha256")
+    .update(`${pid}:${convId}`)
+    .digest("hex")
+    .slice(0, 12);
   const hashed = path.join(runDir, `repl-${shortHash}.sock`);
   if (Buffer.byteLength(hashed, "utf8") <= MAX_UNIX_SOCKET_PATH_BYTES) {
     return hashed;
