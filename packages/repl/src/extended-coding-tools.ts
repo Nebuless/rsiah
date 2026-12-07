@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
-import { realpathSync } from "node:fs";
-import { mkdir, open, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { constants as fsConstants, realpathSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -104,26 +104,39 @@ function safeRealpath(targetPath: string): string {
   }
 }
 
-function resolveBackgroundLogPath(
+async function resolveBackgroundLogPath(
   options: ExtendedCodingToolsOptions,
   workspaceDir: string,
   rawLogPath?: string,
-): string {
-  if (!rawLogPath || rawLogPath.trim().length === 0) {
-    const bgDir = path.join(os.tmpdir(), "harsi-bg-logs");
-    return path.join(bgDir, `bg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.log`);
-  }
-  if (rawLogPath.includes("\0") || rawLogPath.replace(/\\/g, "/").split("/").some((seg) => seg === "..")) {
-    throw new Error("Blocked logPath: path traversal or null byte is not allowed");
-  }
-
-  const resolved = resolveWorkspaceTarget(workspaceDir, rawLogPath);
+): Promise<{ logPath: string; allowedRoot: string }> {
   const realTmpDir = safeRealpath(os.tmpdir());
   const resolvedTmpDir = path.resolve(os.tmpdir());
   const realPiHome = safeRealpath(options.piHome);
   const resolvedPiHome = path.resolve(options.piHome);
   const realWorkspace = safeRealpath(workspaceDir);
   const resolvedWorkspace = path.resolve(workspaceDir);
+
+  if (!rawLogPath || rawLogPath.trim().length === 0) {
+    const bgDir = await mkdtemp(path.join(realTmpDir, "harsi-bg-logs-"));
+    await chmod(bgDir, 0o700);
+    const defaultLogPath = path.join(bgDir, `bg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.log`);
+    const decision = guardToolPath({
+      targetPath: defaultLogPath,
+      action: "write",
+      workspaceDir: realTmpDir,
+      piHome: options.piHome,
+      ...(options.role !== undefined ? { role: options.role } : {}),
+    });
+    if (!decision.allowed) {
+      throw new Error(decision.reason ?? `Path access denied (${decision.code ?? "write"})`);
+    }
+    return { logPath: defaultLogPath, allowedRoot: realTmpDir };
+  }
+  if (rawLogPath.includes("\0") || rawLogPath.replace(/\\/g, "/").split("/").some((seg) => seg === "..")) {
+    throw new Error("Blocked logPath: path traversal or null byte is not allowed");
+  }
+
+  const resolved = resolveWorkspaceTarget(workspaceDir, rawLogPath);
 
   if (
     !isSubpathOrEqual(resolved, realWorkspace) &&
@@ -145,10 +158,57 @@ function resolveBackgroundLogPath(
     if (!decision.allowed) {
       throw new Error(decision.reason ?? `Path access denied (${decision.code ?? "write"})`);
     }
-    return tmpTarget;
+    return { logPath: tmpTarget, allowedRoot: realTmpDir };
   }
 
-  return assertPathAllowed(options, rawLogPath, "write", workspaceDir);
+  return {
+    logPath: assertPathAllowed(options, rawLogPath, "write", workspaceDir),
+    allowedRoot: realWorkspace,
+  };
+}
+
+async function openSafeBackgroundLog(
+  options: ExtendedCodingToolsOptions,
+  workspaceDir: string,
+  rawLogPath?: string,
+): Promise<{ logPath: string; logHandle: Awaited<ReturnType<typeof open>> }> {
+  const { logPath: resolvedLogPath, allowedRoot } = await resolveBackgroundLogPath(
+    options,
+    workspaceDir,
+    rawLogPath,
+  );
+  const parentDir = path.dirname(resolvedLogPath);
+  await mkdir(parentDir, { recursive: true });
+  const realParent = await realpath(parentDir);
+  const realCandidate = path.join(realParent, path.basename(resolvedLogPath));
+  const parentDecision = guardToolPath({
+    targetPath: realCandidate,
+    action: "write",
+    workspaceDir: allowedRoot,
+    piHome: options.piHome,
+    ...(options.role !== undefined ? { role: options.role } : {}),
+  });
+  if (!parentDecision.allowed) {
+    throw new Error(parentDecision.reason ?? `Blocked logPath: parent resolved outside allowed root`);
+  }
+
+  const flags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_APPEND |
+    (fsConstants.O_NOFOLLOW ?? 0) |
+    (fsConstants.O_NONBLOCK ?? 0);
+  const logHandle = await open(realCandidate, flags, 0o600);
+  try {
+    const info = await logHandle.stat();
+    if (!info.isFile()) {
+      throw new Error("Blocked logPath: target must be a regular file");
+    }
+  } catch (err) {
+    await logHandle.close();
+    throw err;
+  }
+  return { logPath: realCandidate, logHandle };
 }
 
 function assertContentClean(content: string, actionLabel: string): void {
@@ -534,9 +594,11 @@ export function createExtendedCodingTools(
       }
 
       if (args.background) {
-        const resolvedLogPath = resolveBackgroundLogPath(options, workspaceDir, args.logPath);
-        await mkdir(path.dirname(resolvedLogPath), { recursive: true });
-        const logHandle = await open(resolvedLogPath, "a");
+        const { logPath: resolvedLogPath, logHandle } = await openSafeBackgroundLog(
+          options,
+          workspaceDir,
+          args.logPath,
+        );
         let pid: number;
         try {
           const child = spawn("/bin/bash", ["-lc", args.command], {

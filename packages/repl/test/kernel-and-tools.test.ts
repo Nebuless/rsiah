@@ -350,7 +350,19 @@ describe("AC 1 & AC 2: harsi_kernel, Unix socket HMAC auth, 11 namespaces, Exten
 
     const spawnedPids: number[] = [];
     const logFilesToRemove: string[] = [];
+    const pidFile = path.join(bundle.fixture.workspaceDir, "spawned-pids.txt");
     cleanups.push(async () => {
+      try {
+        const rawPids = await readFile(pidFile, "utf8");
+        for (const line of rawPids.split(/\r?\n/)) {
+          const parsedPid = Number.parseInt(line.trim(), 10);
+          if (Number.isInteger(parsedPid) && parsedPid > 0 && !spawnedPids.includes(parsedPid)) {
+            spawnedPids.push(parsedPid);
+          }
+        }
+      } catch {
+        // pidFile may not exist if spawn never ran
+      }
       for (const pid of spawnedPids) {
         try {
           process.kill(-pid, "SIGKILL");
@@ -363,15 +375,26 @@ describe("AC 1 & AC 2: harsi_kernel, Unix socket HMAC auth, 11 namespaces, Exten
         }
       }
       for (const logFile of logFilesToRemove) {
-        await rm(logFile, { force: true });
+        const parent = path.dirname(logFile);
+        if (path.basename(parent).startsWith("harsi-bg-logs-")) {
+          await rm(parent, { recursive: true, force: true });
+        } else {
+          await rm(logFile, { force: true });
+        }
       }
     });
 
     const credPath = path.join(bundle.fixture.piHome, "credentials", "auth.json");
     const spawnCode = [
       "import json",
+      `pid_file = ${JSON.stringify(pidFile)}`,
+      "def _record_pid(p):",
+      "    with open(pid_file, 'a', encoding='utf-8') as fh:",
+      "        fh.write(f'{p}\\n')",
       "bg1 = sh.spawn_bg('echo bg_default_ok; sleep 30')",
+      "_record_pid(bg1['pid'])",
       "bg2 = sh.spawn_bg('pwd; echo bg_custom_ok; sleep 30', cwd='sub', log_path='sub/bg-custom.log')",
+      "_record_pid(bg2['pid'])",
       "blocked = {}",
       "for label, fn in [",
       "    ('traversal', lambda: sh.spawn_bg('echo nope', log_path='../escape.log')),",
