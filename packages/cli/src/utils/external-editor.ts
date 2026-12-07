@@ -14,6 +14,9 @@ export async function launchExternalEditor(text: string): Promise<string | null>
       child.once("error", reject);
       child.once("exit", resolve);
     });
+    if (code === 126 || code === 127) {
+      throw new Error(`Editor command "${command}" could not be executed (exit ${code})`);
+    }
     return code === 0 ? await readFile(file, "utf8") : null;
   } finally {
     await rm(dir, { recursive: true, force: true });

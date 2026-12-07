@@ -481,13 +481,15 @@ export class EditorBar implements Component, Focusable {
     const cursor = this.editor.getCursor();
     const lines = this.editor.getLines();
     if (!this.autocompleteList && this.history.length > 0) {
-      if (data === "\x1b[A" && cursor.line === 0) {
+      const isUp = data === "\x1b[A" || piMatchesKey(data, "up");
+      const isDown = data === "\x1b[B" || piMatchesKey(data, "down");
+      if (isUp && cursor.line === 0) {
         if (this.historyIndex === this.history.length) this.historyDraft = this.getRawText();
         this.historyIndex = Math.max(0, this.historyIndex - 1);
         this.setText(this.history[this.historyIndex] ?? "");
         return;
       }
-      if (data === "\x1b[B" && cursor.line === lines.length - 1 && this.historyIndex < this.history.length) {
+      if (isDown && cursor.line === lines.length - 1 && this.historyIndex < this.history.length) {
         this.historyIndex += 1;
         this.setText(this.history[this.historyIndex] ?? this.historyDraft);
         return;

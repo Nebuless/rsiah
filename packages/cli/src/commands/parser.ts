@@ -16,6 +16,9 @@ export interface BuiltinSlashCommandDef {
  * and `/harness` dispatches `diff` and `undo` subcommands.
  */
 export const BUILTIN_SLASH_COMMANDS: readonly BuiltinSlashCommandDef[] = [
+  { name: "/new", category: "customization", description: "Start a new session" },
+  { name: "/clear", category: "customization", description: "Start a new session" },
+  { name: "/sessions", category: "customization", description: "Switch sessions" },
   // Workflows & Agents
   { name: "/scout", category: "workflow", description: "Run single-pass scout workflow" },
   { name: "/parallel-scout", category: "workflow", description: "Run parallel scout workflow" },
@@ -29,6 +32,11 @@ export const BUILTIN_SLASH_COMMANDS: readonly BuiltinSlashCommandDef[] = [
   { name: "/agents", category: "workflow", description: "Open agents inspector" },
   { name: "/subagents", category: "workflow", description: "Manage or inspect active subagents" },
   { name: "/editor", category: "customization", description: "Edit the prompt in an external editor" },
+  { name: "/themes", category: "customization", description: "Preview color themes" },
+  { name: "/theme", category: "customization", description: "Select a color theme" },
+  { name: "/help", category: "customization", description: "Show keybindings and commands" },
+  { name: "/copy", category: "customization", description: "Copy latest assistant reply" },
+  { name: "/export", category: "customization", description: "Export transcript to Markdown" },
   // Customization & Skills
   { name: "/role", category: "customization", description: "Switch active role or open role picker" },
   { name: "/model", category: "customization", description: "Switch active model or open model picker" },
