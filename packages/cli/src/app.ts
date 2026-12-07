@@ -1,5 +1,6 @@
 import os from "node:os";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import type {
   AutocompleteIndex,
   ContextPreviewResult,
@@ -991,6 +992,31 @@ export class HarsiTuiApp {
   }
 
   async submitInput(rawInput: string): Promise<CommandDispatchResult> {
+    const input = rawInput.trim();
+    if (input.startsWith("!")) {
+      const command = input.slice(1).trim();
+      let message: string;
+      try {
+        if (!command) {
+          message = "Usage: !<command> (runs locally without invoking the LLM)";
+        } else if (!this.hostClient?.runShellEscape) {
+          message = "Shell escape is unavailable in this host";
+        } else {
+          const shell = await this.hostClient.runShellEscape(command);
+          const clean = (text: string): string => stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+          const lines = clean(shell.output).split("\n");
+          const preview = lines.slice(0, 16).join("\n").trimEnd();
+          message = [`$ ${clean(command)} (exit ${shell.exitCode}, ${shell.durationMs}ms)`, shell.blockedReason ? `Blocked: ${clean(shell.blockedReason)}` : "", preview, shell.truncated || lines.length > 16 ? "[output truncated]" : ""].filter(Boolean).join("\n");
+        }
+      } catch (error) {
+        message = `Shell escape failed: ${error instanceof Error ? error.message : String(error)}`;
+      }
+      this.transcript.addNotice(message);
+      const result: CommandDispatchResult = { ok: true, kind: "command", parsed: { kind: "empty", rawInput }, message };
+      this.onCommandResult?.(result);
+      this.renderNow();
+      return result;
+    }
     const result = await this.commandDispatcher.dispatch(rawInput);
     this.onCommandResult?.(result);
     if (!result.ok && result.message) {
