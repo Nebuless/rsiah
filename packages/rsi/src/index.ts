@@ -7,6 +7,8 @@ export * from "./canary.js";
 export * from "./autonomous.js";
 export * from "./rsi-extension.js";
 export * from "./host-client-impl.js";
+export * from "./eval-runner.js";
+export * from "./eval-cli.js";
 
 import { HARSI_CORE_DOCS } from "@harsi/core";
 import { RsiFastLoopDoc } from "./fast-loop.js";
