@@ -406,6 +406,11 @@ export function createHarsiHostClient(
     });
   };
 
+  let cachedSandboxMode: "enforced" | "disabled" | null = options.noSandbox
+    ? "disabled"
+    : null;
+  let lastStatusEmitAt = 0;
+
   const buildStatusSnapshot = async (): Promise<HostStatusSnapshot> => {
     const sessionDoc = await options.harness.snapshot(
       RsiSessionHarnessDoc,
@@ -418,11 +423,11 @@ export function createHarsiHostClient(
     const usage = await options.harness.usage(ctx);
     const harnessSha =
       sessionDoc?.activeCommitSha ?? (await readHeadSha(harnessDir));
-    const sandboxMode: "enforced" | "disabled" = options.noSandbox
-      ? "disabled"
-      : (await detectSandboxBackend()) === "none"
-        ? "disabled"
-        : "enforced";
+    if (cachedSandboxMode === null) {
+      cachedSandboxMode =
+        (await detectSandboxBackend()) === "none" ? "disabled" : "enforced";
+    }
+    const sandboxMode: "enforced" | "disabled" = cachedSandboxMode;
     const preview = await previewContext(activeConvId);
 
     return {
@@ -486,6 +491,10 @@ export function createHarsiHostClient(
         return;
       }
       const rawWatch = await conv.watch(ctx);
+      if (stopped) {
+        await rawWatch.stop();
+        return;
+      }
       underlying = rawWatch as WatchHandle<unknown>;
       rawWatch.start(async (call, callCtx) => {
         if (stopped || call.kind !== "value") {
@@ -544,7 +553,11 @@ export function createHarsiHostClient(
           { kind: "value", value: update, ops: [], retired: false },
           callCtx,
         );
-        void emitStatus();
+        const now = Date.now();
+        if (now - lastStatusEmitAt >= 250 || streamingText.length === 0) {
+          lastStatusEmitAt = now;
+          void emitStatus().catch(() => undefined);
+        }
       });
     })();
 

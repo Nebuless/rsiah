@@ -451,7 +451,12 @@ describe("HarsiTuiApp overlays and drawers PTY integration", () => {
       await flushAsync();
 
       terminal.sendInput("\x12"); // Ctrl+R
-      await flushAsync();
+      for (let i = 0; i < 20; i += 1) {
+        await flushAsync();
+        if (terminal.getVisibleText().includes("global-auditor")) {
+          break;
+        }
+      }
       expect(app.getActiveOverlayKind()).toBe("role-switcher");
 
       const text = terminal.getVisibleText();
