@@ -53,6 +53,7 @@ const DEFAULT_PALETTE_COMMANDS: readonly {
   readonly label: string;
   readonly description: string;
 }[] = [
+  { label: "/editor", description: "Edit prompt in external editor" },
   { label: "/model", description: "Switch active model" },
   {
     label: "/reasoning",

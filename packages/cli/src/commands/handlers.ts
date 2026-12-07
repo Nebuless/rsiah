@@ -217,6 +217,8 @@ export class CommandDispatcher {
     }
 
     switch (cmd.canonicalName) {
+      case "/editor":
+        return errorResult("External editor is only available in the TUI", cmd);
       case "/workflow": {
         await this.viewHooks.openDashboard?.({
           view: "workflow",

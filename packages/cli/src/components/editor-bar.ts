@@ -32,6 +32,8 @@ export interface EditorBarOptions {
   readonly theme: ResolvedTheme;
   readonly autocomplete?: AutocompleteEngine;
   readonly maxVisibleSuggestions?: number;
+  readonly history?: readonly string[];
+  readonly recordHistory?: (prompt: string) => void;
   readonly onSubmit?: (text: string) => void | Promise<void>;
   readonly onChange?: (text: string) => void;
 }
@@ -106,6 +108,10 @@ export class EditorBar implements Component, Focusable {
   private autocompleteList: SelectList | null = null;
   private autocompleteMode: "live" | "argument" | null = null;
   private inBracketedPaste = false;
+  private history: string[];
+  private historyIndex: number;
+  private historyDraft = "";
+  private readonly recordHistory: ((prompt: string) => void) | undefined;
 
   private dockState: EditorBarDockState = {
     contextTokens: 0,
@@ -117,6 +123,9 @@ export class EditorBar implements Component, Focusable {
   };
 
   constructor(options: EditorBarOptions) {
+    this.history = [...(options.history ?? [])].slice(-200);
+    this.historyIndex = this.history.length;
+    this.recordHistory = options.recordHistory;
     this.tui = options.tui;
     this.theme = options.theme;
     this.autocompleteEngine = options.autocomplete;
@@ -141,7 +150,10 @@ export class EditorBar implements Component, Focusable {
     editor.onSubmit = (submittedText: string) => {
       this.closeAutocomplete();
       if (submittedText.length > 0) {
-        editor.addToHistory(submittedText);
+        if (this.history.at(-1) !== submittedText) this.history.push(submittedText);
+        this.history = this.history.slice(-200);
+        this.historyIndex = this.history.length;
+        this.recordHistory?.(submittedText);
       }
       void this.onSubmitCallback?.(submittedText);
     };
@@ -466,6 +478,21 @@ export class EditorBar implements Component, Focusable {
       return;
     }
 
+    const cursor = this.editor.getCursor();
+    const lines = this.editor.getLines();
+    if (!this.autocompleteList && this.history.length > 0) {
+      if (data === "\x1b[A" && cursor.line === 0) {
+        if (this.historyIndex === this.history.length) this.historyDraft = this.getRawText();
+        this.historyIndex = Math.max(0, this.historyIndex - 1);
+        this.setText(this.history[this.historyIndex] ?? "");
+        return;
+      }
+      if (data === "\x1b[B" && cursor.line === lines.length - 1 && this.historyIndex < this.history.length) {
+        this.historyIndex += 1;
+        this.setText(this.history[this.historyIndex] ?? this.historyDraft);
+        return;
+      }
+    }
     this.editor.handleInput(data);
     this.refreshAutocomplete({ force: false });
     this.tui.requestRender();
