@@ -7,6 +7,13 @@ import type {
 } from "./adapters/index.js";
 import type { ModelProfileTier } from "./manifest.js";
 
+export interface HostModifiedFile {
+  readonly path: string;
+  readonly added: number;
+  readonly removed: number;
+  readonly untracked?: boolean;
+}
+
 export interface HostStatusSnapshot {
   readonly role: string;
   readonly model: string;
@@ -19,6 +26,7 @@ export interface HostStatusSnapshot {
   readonly usageUsd: number;
   readonly contextTokens: number;
   readonly diagnostics: readonly string[];
+  readonly modifiedFiles?: readonly HostModifiedFile[];
 }
 
 export interface HostTaskGraphNode {

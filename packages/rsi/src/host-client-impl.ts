@@ -15,6 +15,7 @@ import {
   type HarsiHostClient,
   type HostConversationUpdate,
   type HostStatusSnapshot,
+  type HostModifiedFile,
   type HostTaskGraphNode,
   type HostTaskGraphSnapshot,
   LiveDoc,
@@ -58,6 +59,32 @@ import { type CanaryMonitor } from "./canary.js";
 import { type SimStore } from "./sim-store.js";
 
 const execFileAsync = promisify(execFile);
+
+/** Collect workspace changes without blocking the event loop. */
+export async function collectModifiedFiles(workspaceDir: string): Promise<readonly HostModifiedFile[]> {
+  try {
+    const git = (args: string[]) => execFileAsync("git", args, {
+      cwd: workspaceDir, timeout: 3000, maxBuffer: 4 * 1024 * 1024,
+    });
+    // Only use the fallback for an unborn repository, not for arbitrary diff failures.
+    const head = await git(["rev-parse", "--verify", "HEAD"]).then(() => true, () => false);
+    const [diff, untracked] = await Promise.all([
+      git(["diff", "--numstat", "-z", "--no-renames", ...(head ? ["HEAD"] : [])]),
+      git(["ls-files", "--others", "--exclude-standard", "-z"]),
+    ]);
+    const files: HostModifiedFile[] = [];
+    for (const entry of diff.stdout.split("\0")) {
+      const match = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(entry);
+      if (match) files.push({ path: match[3]!, added: Number(match[1]) || 0, removed: Number(match[2]) || 0 });
+    }
+    for (const file of untracked.stdout.split("\0")) {
+      if (file) files.push({ path: file, added: 0, removed: 0, untracked: true });
+    }
+    return files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0).slice(0, 25);
+  } catch {
+    return [];
+  }
+}
 
 export interface HarsiHostClientOptions {
   readonly piHome: string;
@@ -502,6 +529,16 @@ export function createHarsiHostClient(
     : null;
   let lastStatusEmitAt = 0;
   let latestTurnContextTokens = 0;
+  let modifiedFilesPromise: Promise<readonly HostModifiedFile[]> | undefined;
+  let modifiedFilesAt = 0;
+  let statusTimer: ReturnType<typeof setInterval> | undefined;
+  const getModifiedFiles = (): Promise<readonly HostModifiedFile[]> => {
+    if (!modifiedFilesPromise || Date.now() - modifiedFilesAt >= 2000) {
+      modifiedFilesAt = Date.now();
+      modifiedFilesPromise = collectModifiedFiles(workspaceDir);
+    }
+    return modifiedFilesPromise;
+  };
 
   const buildStatusSnapshot = async (): Promise<HostStatusSnapshot> => {
     const sessionDoc = await options.harness.snapshot(
@@ -541,6 +578,7 @@ export function createHarsiHostClient(
       usageUsd: sumUsageUsd(usage),
       contextTokens,
       diagnostics: options.canary.isRsiPaused() ? ["RSI paused"] : [],
+      modifiedFiles: await getModifiedFiles(),
     };
   };
 
@@ -988,6 +1026,10 @@ export function createHarsiHostClient(
       () => {
         stopped = true;
         statusSubscribers.delete(listener);
+        if (statusSubscribers.size === 0 && statusTimer) {
+          clearInterval(statusTimer);
+          statusTimer = undefined;
+        }
       },
       () => undefined,
     );
@@ -999,7 +1041,9 @@ export function createHarsiHostClient(
     });
 
     statusSubscribers.add(listener);
-    void emitStatus();
+    statusTimer ??= setInterval(() => { void emitStatus().catch(() => undefined); }, 2000);
+    statusTimer.unref();
+    void emitStatus().catch(() => undefined);
     return watch;
   };
 

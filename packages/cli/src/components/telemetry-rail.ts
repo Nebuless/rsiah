@@ -150,6 +150,28 @@ export class TelemetryRailComponent implements Component {
 
     lines.push(blank());
 
+    const modifiedFiles = this.status.modifiedFiles ?? [];
+    if (modifiedFiles.length > 0) {
+      const added = modifiedFiles.reduce((sum, file) => sum + file.added, 0);
+      const removed = modifiedFiles.reduce((sum, file) => sum + file.removed, 0);
+      lines.push(sectionHeader("MODIFIED FILES"));
+      lines.push(frame(`${styleVar(this.theme, "ok", `+${added}`)} ${styleVar(this.theme, "err", `-${removed}`)}`));
+      for (const file of modifiedFiles.slice(0, 6)) {
+        const stats = file.untracked ? styleVar(this.theme, "ok", "[new]") :
+          `${styleVar(this.theme, "ok", `+${file.added}`)} ${styleVar(this.theme, "err", `-${file.removed}`)}`;
+        const available = Math.max(0, innerWidth - visibleWidth(stats) - 1);
+        let name = file.path;
+        if (visibleWidth(name) > available) {
+          const chars = Array.from(name);
+          while (chars.length && visibleWidth(`…${chars.join("")}`) > available) chars.shift();
+          name = available > 0 ? `…${chars.join("")}` : "";
+        }
+        lines.push(frame(`${name}${name ? " " : ""}${stats}`));
+      }
+      if (modifiedFiles.length > 6) lines.push(frame(styleVar(this.theme, "dim", `+${modifiedFiles.length - 6} more`)));
+      lines.push(blank());
+    }
+
     // RSI OVERLAYS (<count>)
     lines.push(
       sectionHeader(`RSI OVERLAYS (${this.status.sessionOverlayCount})`),

@@ -1778,6 +1778,7 @@ export class HarsiTuiApp {
     this.editorBar.setDockState({
       contextTokens: this.status.contextTokens,
       overlayCount: this.status.sessionOverlayCount,
+      modifiedFileCount: this.status.modifiedFiles?.length ?? 0,
       workflowCount: this.countActiveWorkflows(),
       checkpointCount: countPendingCheckpoints(this.taskGraph),
       railExpanded,

@@ -39,6 +39,7 @@ export interface EditorBarOptions {
 export interface EditorBarDockState {
   readonly contextTokens: number;
   readonly overlayCount: number;
+  readonly modifiedFileCount: number;
   readonly workflowCount: number;
   readonly checkpointCount: number;
   readonly railExpanded: boolean;
@@ -109,6 +110,7 @@ export class EditorBar implements Component, Focusable {
   private dockState: EditorBarDockState = {
     contextTokens: 0,
     overlayCount: 0,
+    modifiedFileCount: 0,
     workflowCount: 0,
     checkpointCount: 0,
     railExpanded: false,
@@ -484,11 +486,13 @@ export class EditorBar implements Component, Focusable {
     if (!this.dockState.railExpanded) {
       const {
         contextTokens,
+        modifiedFileCount,
         overlayCount,
         workflowCount,
         checkpointCount,
         thinkingLevel,
       } = this.dockState;
+      if (modifiedFileCount > 0) leftPills.push(stylePill(this.theme, "ok", `[mod ${modifiedFileCount}]`));
       leftPills.push(
         stylePill(this.theme, "accent", `[ctx ${formatTokenShort(contextTokens)}]`),
       );
