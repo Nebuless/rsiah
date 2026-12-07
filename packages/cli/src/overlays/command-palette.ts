@@ -54,6 +54,7 @@ const DEFAULT_PALETTE_COMMANDS: readonly {
   readonly label: string;
   readonly description: string;
 }[] = [
+  { label: "/editor", description: "Edit prompt in external editor" },
   { label: "/copy", description: "Copy latest assistant reply" },
   { label: "/export", description: "Export transcript to Markdown" },
   { label: "/new", description: "Start a new session" },

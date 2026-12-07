@@ -231,6 +231,8 @@ export class CommandDispatcher {
         const result = await check.client.undoLastTurn();
         return { ok: true, kind: "command", parsed: cmd, data: result, message: result ? "Rewound last turn — prompt restored to composer." : "Nothing to undo in this session." };
       }
+      case "/editor":
+        return errorResult("External editor is only available in the TUI", cmd);
       case "/copy":
       case "/export": {
         if (!this.runTranscriptCommand) return errorResult("Transcript commands are unavailable", cmd);
