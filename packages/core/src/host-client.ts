@@ -134,7 +134,14 @@ export interface HostSessionSummary {
   readonly updatedAt?: string;
 }
 
+export interface UndoTurnResult {
+  conversationId: string;
+  restoredPrompt: string;
+  forkedFromEntryId?: number;
+}
+
 export interface HarsiHostClient {
+  undoLastTurn?(): Promise<UndoTurnResult | null>;
   listSessions?(): Promise<readonly HostSessionSummary[]>;
   createNewSession?(): Promise<{ readonly conversationId: ConversationId }>;
   switchSession?(conversationId: ConversationId): Promise<{ readonly conversationId: ConversationId }>;
