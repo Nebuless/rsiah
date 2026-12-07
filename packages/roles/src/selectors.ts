@@ -11,6 +11,7 @@ export const DEFAULT_PARENT_TOOL_CEILING: readonly string[] = [
 
 export const DEFAULT_ORCHESTRATION_NAMESPACES: readonly string[] = [
   "tools",
+  "mcp",
   "goal",
   "mem",
   "roles",

@@ -5,3 +5,5 @@ export * from "./prompt-assembly.js";
 export * from "./repl-extension.js";
 export * from "./supervisor.js";
 export * from "./venv.js";
+
+export * from "./mcp-bridge.js";
