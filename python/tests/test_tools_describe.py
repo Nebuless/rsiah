@@ -158,6 +158,69 @@ class ToolsDescribeTests(unittest.TestCase):
             self.assertIn("custom.ping() -> str", card)
             self.assertIn("Example: custom.ping()", card)
 
+    def test_describe_handles_unqualified_guidance_key_without_index_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "misc.json").write_text(
+                json.dumps(
+                    {
+                        "namespace": "misc",
+                        "tools": {
+                            "unqualified_helper": {
+                                "signature": "unqualified_helper() -> None",
+                                "description": "Edge-case unqualified key.",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tools = _make_tools(guidance_dir=tmpdir)
+            with self.assertRaises(ToolArgumentError):
+                tools.describe("definitely_unknown_bare_query")
+
+    def test_describe_preserves_namespace_file_precedence_over_other_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "fs.json").write_text(
+                json.dumps(
+                    {
+                        "namespace": "fs",
+                        "tools": {
+                            "fs.read": {
+                                "signature": "fs.read(path) -> str",
+                                "description": "Canonical fs.json description.",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (Path(tmpdir) / "zzz_other.json").write_text(
+                json.dumps(
+                    {
+                        "namespace": "zzz_other",
+                        "tools": {
+                            "fs.read": {
+                                "signature": "fs.read(hijacked) -> str",
+                                "description": "Should not override fs.json.",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tools = _make_tools(guidance_dir=tmpdir)
+            card = tools.describe("fs.read")
+            self.assertIn("Canonical fs.json description.", card)
+            self.assertNotIn("Should not override fs.json.", card)
+
+    def test_describe_fallback_example_respects_role_permissions(self) -> None:
+        tools = _make_tools(allowed={"sh.run", "tools.*"})
+        with self.assertRaises(ToolArgumentError) as ctx:
+            tools.describe("zzzzzz_no_match")
+        msg = str(ctx.exception)
+        self.assertNotIn('tools.describe("fs.read")', msg)
+        self.assertIn('tools.describe("sh")', msg)
+
 
 if __name__ == "__main__":
     unittest.main()

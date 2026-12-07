@@ -597,18 +597,19 @@ class ToolsNamespace(BaseNamespace):
         ns_close = get_close_matches(target.lower(), permitted_ns, n=3, cutoff=0.5)
         _append_unique(suggestions, ns_close)
 
+        qualified_permitted = [q for q in permitted_tools if "." in q]
         exact_fn_matches = [
-            q for q in permitted_tools if q.split(".", 1)[1].lower() == target.lower()
+            q for q in qualified_permitted if q.split(".", 1)[1].lower() == target.lower()
         ]
         _append_unique(suggestions, exact_fn_matches)
 
         if len(suggestions) < 4:
-            fn_names = sorted({q.split(".", 1)[1] for q in permitted_tools})
+            fn_names = sorted({q.split(".", 1)[1] for q in qualified_permitted})
             fn_close = get_close_matches(target.lower(), fn_names, n=3, cutoff=0.6)
             for fn_name in fn_close:
                 _append_unique(
                     suggestions,
-                    [q for q in permitted_tools if q.split(".", 1)[1] == fn_name],
+                    [q for q in qualified_permitted if q.split(".", 1)[1] == fn_name],
                 )
 
         tool_close = get_close_matches(target.lower(), permitted_tools, n=3, cutoff=0.55)
@@ -650,12 +651,25 @@ class ToolsNamespace(BaseNamespace):
                 example=_TOOLS_DESCRIBE_EXAMPLE,
             )
 
+        if "." in target:
+            ns = target.split(".", 1)[0]
+            ns_catalog, _ = self._load_guidance_data(ns)
+            entry = ns_catalog.get(target)
+            if entry is not None:
+                if not self._is_tool_permitted(target):
+                    raise PermissionError(f"Tool '{target}' is not permitted for the current role.")
+                return self._format_tool_card(entry)
+
         all_catalog, summaries = self._load_guidance_data()
 
         if "." not in target:
+            ns_catalog, ns_summaries = self._load_guidance_data(target)
             ns_all = {
-                q: entry for q, entry in all_catalog.items() if q.split(".", 1)[0] == target
+                q: entry for q, entry in all_catalog.items() if "." in q and q.split(".", 1)[0] == target
             }
+            for q, entry in ns_catalog.items():
+                if "." in q and q.split(".", 1)[0] == target:
+                    ns_all[q] = entry
             if ns_all:
                 ns_permitted = {
                     q: entry for q, entry in ns_all.items() if self._is_tool_permitted(q)
@@ -665,7 +679,7 @@ class ToolsNamespace(BaseNamespace):
                         f"Namespace '{target}' is not permitted for the current role."
                     )
                 return self._format_namespace_summary(
-                    target, ns_permitted, summaries.get(target)
+                    target, ns_permitted, ns_summaries.get(target) or summaries.get(target)
                 )
 
         entry = all_catalog.get(target)
@@ -679,7 +693,7 @@ class ToolsNamespace(BaseNamespace):
         )
         if "." in target:
             ns = target.split(".", 1)[0]
-            if any(q.split(".", 1)[0] == ns for q in all_catalog) and not available_in_ns:
+            if any("." in q and q.split(".", 1)[0] == ns for q in all_catalog) and not available_in_ns:
                 raise PermissionError(
                     f"Namespace '{ns}' is not permitted for the current role."
                 )
@@ -694,7 +708,16 @@ class ToolsNamespace(BaseNamespace):
         elif available_ns:
             issue += f" Available namespaces: {', '.join(available_ns)}."
 
-        example = f'tools.describe("{suggestions[0]}")' if suggestions else _TOOLS_DESCRIBE_EXAMPLE
+        if suggestions:
+            example = f'tools.describe("{suggestions[0]}")'
+        elif available_in_ns:
+            example = f'tools.describe("{available_in_ns[0]}")'
+        elif available_ns:
+            example = f'tools.describe("{available_ns[0]}")'
+        elif self._is_tool_permitted("fs.read"):
+            example = _TOOLS_DESCRIBE_EXAMPLE
+        else:
+            example = "tools.list()"
         raise ToolArgumentError(
             signature=_TOOLS_DESCRIBE_SIGNATURE,
             issue=issue,
