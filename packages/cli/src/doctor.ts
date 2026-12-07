@@ -18,6 +18,7 @@ import {
   probeSandbox,
   validateStandingMarkdown,
 } from "@harsi/guardrails";
+import { EngramClient, MIN_ENGRAM_VERSION } from "@harsi/memory";
 import {
   getBetterCustomPaths,
   readCustomProvidersConfig,
@@ -52,6 +53,8 @@ export interface DoctorOptions {
   readonly nodeVersion?: string;
   readonly pythonBin?: string;
   readonly engramBin?: string;
+  readonly engramUrl?: string;
+  readonly engramTimeoutMs?: number;
   readonly expectedTier3Pin?: Tier3Pin;
   readonly workspaceDir?: string;
 }
@@ -227,7 +230,11 @@ async function checkOsSandbox(
   };
 }
 
-async function checkEngramAndFts5(engramBin: string): Promise<DoctorCheckResult> {
+async function checkEngramAndFts5(
+  engramBin: string,
+  engramUrl?: string,
+  engramTimeoutMs?: number,
+): Promise<DoctorCheckResult> {
   let engramVersion: string | null = null;
   try {
     const { stdout } = await execFileAsync(engramBin, ["--version"], {
@@ -255,6 +262,40 @@ async function checkEngramAndFts5(engramBin: string): Promise<DoctorCheckResult>
     }
   } catch (error) {
     fts5Error = error instanceof Error ? error.message : String(error);
+  }
+
+  const trimmedUrl = engramUrl?.trim();
+  if (trimmedUrl) {
+    const client = new EngramClient({
+      baseUrl: trimmedUrl,
+      timeoutMs: engramTimeoutMs ?? 3000,
+    });
+    const compat = await client.checkCompatibility();
+    if (compat.compatible && fts5Ok) {
+      return {
+        id: "engram_fts5",
+        title: "Engram + SQLite FTS5 fallback",
+        status: "pass",
+        fixed: false,
+        message: `Engram HTTP (${trimmedUrl} v${compat.version ?? MIN_ENGRAM_VERSION} >= ${MIN_ENGRAM_VERSION}) and SQLite FTS5 fallback verified`,
+      };
+    }
+    if (!compat.compatible && fts5Ok) {
+      return {
+        id: "engram_fts5",
+        title: "Engram + SQLite FTS5 fallback",
+        status: "warn",
+        fixed: false,
+        message: `Engram HTTP compatibility check failed at ${trimmedUrl} (${compat.reason ?? `requires >= ${MIN_ENGRAM_VERSION}`}); SQLite FTS5 local fallback verified active`,
+      };
+    }
+    return {
+      id: "engram_fts5",
+      title: "Engram + SQLite FTS5 fallback",
+      status: "fail",
+      fixed: false,
+      message: `SQLite FTS5 probe failed (${fts5Error || "unknown"}) and Engram HTTP at ${trimmedUrl} is ${compat.compatible ? `v${compat.version}` : (compat.reason ?? "incompatible")}`,
+    };
   }
 
   if (engramVersion && fts5Ok) {
@@ -584,6 +625,7 @@ export async function runDoctor(
   const noSandbox = options.noSandbox ?? false;
   const pythonBin = options.pythonBin ?? "python3";
   const engramBin = options.engramBin ?? process.env["ENGRAM_BIN"] ?? "engram";
+  const engramUrl = options.engramUrl ?? process.env["ENGRAM_URL"];
 
   const nodeCheck = await checkNodeVersion(options.nodeVersion);
   const harnessCheck = await checkHarnessGitAndManifest(piHome, fix);
@@ -593,7 +635,11 @@ export async function runDoctor(
     noSandbox,
     options.workspaceDir,
   );
-  const engramCheck = await checkEngramAndFts5(engramBin);
+  const engramCheck = await checkEngramAndFts5(
+    engramBin,
+    engramUrl,
+    options.engramTimeoutMs,
+  );
   const credsCheck = await checkCredentialsAndSplit(piHome, fix);
   const tier3Check = await checkTier3Integrity(
     piHome,

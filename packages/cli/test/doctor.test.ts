@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -180,5 +182,64 @@ describe("harsi doctor [--fix]", () => {
     );
     expect(customCredsCheck?.status).toBe("fail");
     expect(customCredsCheck?.message).toContain("custom-providers-auth.json");
+  }, 30_000);
+
+  it("verifies Engram HTTP GET /compatibility >= 3.7.2 via engramUrl and CLI --engram-url", async () => {
+    const piHome = await mkdtemp(path.join(os.tmpdir(), "harsi-doc-engram-"));
+    tempDirs.push(piHome);
+
+    // Bootstrap first so other checks pass cleanly.
+    const fixed = await runDoctor({ piHome, fix: true, noSandbox: true });
+    expect(fixed.exitCode).toBe(0);
+
+    let servedVersion = "3.7.2";
+    const server = createServer((req, res) => {
+      if (req.url === "/compatibility") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ version: servedVersion }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const addr = server.address() as AddressInfo;
+    const engramUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const okReport = await runDoctor({
+        piHome,
+        noSandbox: true,
+        engramUrl,
+      });
+      const okCheck = okReport.checks.find((c) => c.id === "engram_fts5");
+      expect(okCheck?.status).toBe("pass");
+      expect(okCheck?.message).toContain("3.7.2");
+
+      servedVersion = "3.7.1";
+      const cliOld = await runCli([
+        "doctor",
+        "--json",
+        "--no-sandbox",
+        "--pi-home",
+        piHome,
+        "--engram-url",
+        engramUrl,
+      ]);
+      expect(cliOld.exitCode).toBe(0);
+      const parsedOld = JSON.parse(cliOld.stdout) as {
+        checks: Array<{ id: string; status: string; message: string }>;
+      };
+      const oldCheck = parsedOld.checks.find((c) => c.id === "engram_fts5");
+      expect(oldCheck?.status).toBe("warn");
+      expect(oldCheck?.message).toContain("3.7.1");
+      expect(oldCheck?.message).toContain("SQLite FTS5 local fallback");
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve())),
+      );
+    }
   }, 30_000);
 });

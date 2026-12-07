@@ -26,6 +26,7 @@ export async function runCli(argv: readonly string[]): Promise<CliRunResult> {
   let json = false;
   let noSandbox = false;
   let piHome: string | undefined;
+  let engramUrl: string | undefined;
 
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i];
@@ -46,6 +47,17 @@ export async function runCli(argv: readonly string[]): Promise<CliRunResult> {
       }
       piHome = next;
       i += 1;
+    } else if (arg === "--engram-url") {
+      const next = rest[i + 1];
+      if (!next) {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: "Missing value for --engram-url\n",
+        };
+      }
+      engramUrl = next;
+      i += 1;
     } else {
       return {
         exitCode: 1,
@@ -59,6 +71,7 @@ export async function runCli(argv: readonly string[]): Promise<CliRunResult> {
     fix,
     noSandbox,
     ...(piHome ? { piHome } : {}),
+    ...(engramUrl ? { engramUrl } : {}),
   });
 
   const stdout = json
