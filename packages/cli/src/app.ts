@@ -478,10 +478,11 @@ export class HarsiTuiApp {
   private activeDashboard: DashboardComponent | undefined;
   private lastProgramStatusKey: string | undefined;
   private readonly notifiedRefineTaskIds = new Set<string>();
-  private readonly notifiedCheckpointKeys = new Set<string>();
+  private activeWaitingCheckpointKeys = new Set<string>();
+  private nextCheckpointNoticeSeq = 0;
   private lastAccountedOverlayCount = 0;
-  private uncountedRefineCompletions = 0;
-  private uncountedOverlayIncreases = 0;
+  private hasSeenStatusUpdate = false;
+  private pendingOverlayBumpFromRefine = 0;
   private nextOverlayNoticeSeq = 0;
 
   private status: HostStatusSnapshot;
@@ -1363,6 +1364,7 @@ export class HarsiTuiApp {
   }
 
   private seedBaselineTaskGraph(graph: HostTaskGraphSnapshot): void {
+    const waitingKeys = new Set<string>();
     for (const node of graph.nodes) {
       if (
         isRefineTaskNode(node) &&
@@ -1372,29 +1374,35 @@ export class HarsiTuiApp {
       }
     }
     for (const cp of extractPendingCheckpointsFromTaskGraph(graph)) {
-      this.notifiedCheckpointKeys.add(`${cp.runId}\0${cp.stepKey}`);
+      waitingKeys.add(`${cp.runId}\0${cp.stepKey}`);
     }
+    this.activeWaitingCheckpointKeys = waitingKeys;
   }
 
   private processStatusToasts(nextStatus: HostStatusSnapshot): void {
-    const delta = nextStatus.sessionOverlayCount - this.lastAccountedOverlayCount;
-    if (delta < 0) {
+    if (!this.hasSeenStatusUpdate) {
+      this.hasSeenStatusUpdate = true;
       this.lastAccountedOverlayCount = nextStatus.sessionOverlayCount;
+      this.pendingOverlayBumpFromRefine = 0;
+      return;
+    }
+    const delta = nextStatus.sessionOverlayCount - this.lastAccountedOverlayCount;
+    this.lastAccountedOverlayCount = nextStatus.sessionOverlayCount;
+    if (delta < 0) {
+      // Undo/restore decreased overlays; clear any pending refine bump credit.
+      this.pendingOverlayBumpFromRefine = 0;
       return;
     }
     if (delta === 0) {
       return;
     }
-    this.lastAccountedOverlayCount = nextStatus.sessionOverlayCount;
-
-    const consumedByPendingRefine = Math.min(delta, this.uncountedRefineCompletions);
-    this.uncountedRefineCompletions -= consumedByPendingRefine;
-    const remainingDelta = delta - consumedByPendingRefine;
+    const absorbed = Math.min(delta, this.pendingOverlayBumpFromRefine);
+    this.pendingOverlayBumpFromRefine -= absorbed;
+    const remainingDelta = delta - absorbed;
     if (remainingDelta <= 0) {
       return;
     }
 
-    this.uncountedOverlayIncreases += remainingDelta;
     this.nextOverlayNoticeSeq += 1;
     const noteLabel = remainingDelta === 1 ? "session note" : "session notes";
     this.transcript.addNotice(
@@ -1442,12 +1450,7 @@ export class HarsiTuiApp {
         continue;
       }
 
-      if (this.uncountedOverlayIncreases > 0) {
-        this.uncountedOverlayIncreases -= 1;
-        continue;
-      }
-
-      this.uncountedRefineCompletions += 1;
+      this.pendingOverlayBumpFromRefine += 1;
       const overlayKey = extractRefineOverlayKey(node);
       if (overlayKey) {
         this.transcript.addNotice(
@@ -1469,19 +1472,25 @@ export class HarsiTuiApp {
       }
     }
 
+    const currentWaitingKeys = new Set<string>();
     for (const cp of extractPendingCheckpointsFromTaskGraph(nextTaskGraph)) {
       const dedupeKey = `${cp.runId}\0${cp.stepKey}`;
-      if (this.notifiedCheckpointKeys.has(dedupeKey)) {
+      currentWaitingKeys.add(dedupeKey);
+      if (this.activeWaitingCheckpointKeys.has(dedupeKey)) {
         continue;
       }
-      this.notifiedCheckpointKeys.add(dedupeKey);
+      this.nextCheckpointNoticeSeq += 1;
       const name = (cp.label ?? "").trim() || cp.stepKey;
       const text =
         name.length > 0
           ? `Checkpoint waiting: ${name} — press Ctrl+K to review`
           : "Checkpoint waiting — press Ctrl+K to review";
-      this.transcript.addNotice(text, `checkpoint:${cp.runId}:${cp.stepKey}`);
+      this.transcript.addNotice(
+        text,
+        `checkpoint:${cp.runId}:${cp.stepKey}:${this.nextCheckpointNoticeSeq}`,
+      );
     }
+    this.activeWaitingCheckpointKeys = currentWaitingKeys;
   }
 
   private collectConfigDiagnostics(): readonly string[] {
