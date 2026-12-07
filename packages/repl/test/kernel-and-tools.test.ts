@@ -44,6 +44,52 @@ function encodeFrame(msg: unknown): Buffer {
 }
 
 describe("AC 1 & AC 2: harsi_kernel, Unix socket HMAC auth, 11 namespaces, ExtendedCodingTools & repl_exec", () => {
+  it("promotes slow sh.run commands and rejects blocked commands", async () => {
+    const bundle = await createDurableReplBundle({ replOptions: { noSandbox: true, modelProfile: "frontier" } });
+    cleanups.push(bundle.cleanup);
+    const record = path.join(bundle.fixture.workspaceDir, "promotion.json");
+    try {
+      const code = [
+        "import json, time",
+        "fast = sh.run('echo fast', background_after_ms=5000)",
+        "start = time.monotonic()",
+        "slow = sh.run('echo early; sleep 1; echo later; sleep 30', background_after_ms=300)",
+        "elapsed = time.monotonic() - start",
+        `open(${JSON.stringify(record)}, 'w').write(json.dumps({'pid': slow.pid, 'log': slow.log_path}))`,
+        "try:",
+        "    sh.run('rm -rf /', background_after_ms=300)",
+        "    blocked = False",
+        "except Exception:",
+        "    blocked = True",
+        "print(json.dumps({'fast': [fast.exit_code, fast.backgrounded, fast.stdout], 'slow': [slow.backgrounded, slow.pid, slow.log_path, slow.stdout, slow.exit_code], 'elapsed': elapsed, 'blocked': blocked}))",
+      ].join("\n");
+      bundle.faux.setResponses([fauxAssistantMessage([fauxToolCall("repl_exec", { code })], { stopReason: "toolUse" }), fauxAssistantMessage("done")]);
+      const root = await bundle.harness.root(bundle.ctx);
+      const sub = await root.submit({ type: "input", content: "run commands" }, bundle.ctx);
+      expect((await sub.wait(bundle.ctx)).status).toBe("done");
+      const view = await root.context(bundle.ctx);
+      const message = view.messages.find((m) => m.role === "toolResult");
+      const raw = message && "content" in message ? message.content.filter((c): c is { type: "text"; text: string } => c.type === "text").map((c) => c.text).join("") : "";
+      const result = JSON.parse(raw) as { fast: [number, boolean, string]; slow: [boolean, number, string, string, null]; elapsed: number; blocked: boolean };
+      expect(result.fast).toEqual([0, false, "fast\n"]);
+      expect(result.slow[0]).toBe(true);
+      expect(result.slow[3]).toContain("early");
+      expect(result.slow[4]).toBeNull();
+      expect(result.elapsed).toBeLessThan(1);
+      expect(result.blocked).toBe(true);
+      process.kill(result.slow[1], 0);
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      expect(await readFile(result.slow[2], "utf8")).toContain("later");
+    } finally {
+      try {
+        const info = JSON.parse(await readFile(record, "utf8")) as { pid: number; log: string };
+        if (Number.isInteger(info.pid) && info.pid > 0) {
+          try { process.kill(-info.pid, "SIGKILL"); } catch { /* already exited */ }
+        }
+        if (info.log) await rm(path.dirname(info.log), { recursive: true, force: true });
+      } catch { /* no process was recorded */ }
+    }
+  }, 45_000);
   it("installs harsi_kernel into isolated <piHome>/venv, exposes all 11 namespaces, and enforces 0600 socket + HMAC auth", async () => {
     const fixture = await createReplTestFixture({ installOwnVenv: true });
     cleanups.push(fixture.cleanup);

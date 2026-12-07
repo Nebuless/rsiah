@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { constants as fsConstants, realpathSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -193,7 +193,7 @@ async function openSafeBackgroundLog(
   }
 
   const flags =
-    fsConstants.O_WRONLY |
+    fsConstants.O_RDWR |
     fsConstants.O_CREAT |
     fsConstants.O_APPEND |
     (fsConstants.O_NOFOLLOW ?? 0) |
@@ -510,6 +510,7 @@ const bashParams = obj({
   cwd: opt(str()),
   timeout: opt(num({ minimum: 0.1, maximum: 600 })),
   background: opt(bool()),
+  backgroundAfterMs: opt(int({ minimum: 100, maximum: 600_000 })),
   logPath: opt(str()),
 });
 
@@ -655,6 +656,13 @@ export function createExtendedCodingTools(
         throw new Error(cmdDecision.reason ?? `Command denied (${cmdDecision.code ?? "exec"})`);
       }
 
+      const timeoutMs = Math.round((args.timeout ?? 120) * 1000);
+      if (args.backgroundAfterMs !== undefined &&
+          (!Number.isInteger(args.backgroundAfterMs) || args.backgroundAfterMs < 100 ||
+           args.backgroundAfterMs > 600_000 || args.backgroundAfterMs > timeoutMs)) {
+        throw new Error("backgroundAfterMs must be an integer between 100 and 600000 and no greater than timeout");
+      }
+
       if (args.background) {
         const { logPath: resolvedLogPath, logHandle } = await openSafeBackgroundLog(
           options,
@@ -700,7 +708,48 @@ export function createExtendedCodingTools(
         };
       }
 
-      const timeoutMs = Math.round((args.timeout ?? 120) * 1000);
+      if (args.backgroundAfterMs !== undefined) {
+        const { logPath, logHandle } = await openSafeBackgroundLog(options, workspaceDir);
+        let preserveLog = false;
+        let child: ReturnType<typeof spawn> | undefined;
+        try {
+          child = spawn("/bin/bash", ["-lc", args.command], {
+            cwd, detached: true, stdio: ["ignore", logHandle.fd, logHandle.fd],
+          });
+          const spawned = child;
+          const outcome = await new Promise<{ running: boolean; code: number }>((resolve, reject) => {
+            const timer = setTimeout(() => resolve({ running: true, code: 0 }), args.backgroundAfterMs);
+            spawned.once("error", (error) => { clearTimeout(timer); reject(error); });
+            spawned.once("exit", (code) => { clearTimeout(timer); resolve({ running: false, code: code ?? 1 }); });
+          });
+          const logSize = (await logHandle.stat()).size;
+          const size = Math.min(logSize, MAX_BASH_OUTPUT_BYTES);
+          const buffer = Buffer.alloc(size);
+          const { bytesRead } = await logHandle.read(buffer, 0, size, 0);
+          const output = buffer.subarray(0, bytesRead).toString("utf8");
+          if (outcome.running) {
+            if (!child.pid) throw new Error("Background process spawned without a valid PID");
+            child.unref();
+            preserveLog = true;
+            return { output: [{ type: "text", text: output }], details: {
+              status: "running", backgrounded: true, pid: child.pid, logPath, output, truncated: logSize > size,
+            } };
+          }
+          preserveLog = logSize > size;
+          return { output: [{ type: "text", text: output }], details: {
+            output, stderr: "", exitCode: outcome.code, backgrounded: false,
+            truncated: preserveLog, ...(preserveLog ? { fullOutputPath: logPath } : {}),
+          } };
+        } catch (error) {
+          if (child?.pid) {
+            try { process.kill(-child.pid, "SIGKILL"); } catch { /* already exited */ }
+          }
+          throw error;
+        } finally {
+          await logHandle.close();
+          if (!preserveLog) await rm(path.dirname(logPath), { recursive: true, force: true });
+        }
+      }
       let stdout = "";
       let stderr = "";
       let exitCode = 0;
@@ -745,6 +794,7 @@ export function createExtendedCodingTools(
         truncated,
         ...(fullOutputPath ? { fullOutputPath } : {}),
         exitCode,
+        backgrounded: false,
       };
 
       return {
