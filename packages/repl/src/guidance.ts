@@ -66,6 +66,12 @@ export const BUILTIN_TOOL_GUIDANCE: readonly ToolGuidanceFile[] = [
         example: 'sh.run("npm test", timeout=60.0, check=True)',
         notes: "Raises RuntimeError if check=True and exit_code != 0.",
       },
+      "sh.spawn_bg": {
+        signature: "sh.spawn_bg(cmd: str, cwd: str | None = None, log_path: str | None = None) -> dict",
+        description: "Launch a detached background process on the host network namespace without blocking the cell.",
+        example: 'sh.spawn_bg("python3 -m http.server 8000", log_path="/tmp/http.log")',
+        notes: "Returns {'pid': int, 'log_path': str, 'cmd': str}. Output is redirected to log_path.",
+      },
     },
   },
   {

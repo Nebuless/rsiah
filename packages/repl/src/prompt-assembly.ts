@@ -114,6 +114,7 @@ export function buildReplPrimer(
       nsLine,
       "Inspect any tool signature and 1-line example with `tools.describe(\"ns.fn\")` before guessing arguments.",
       "Do not open workspace files directly with Python `open()` when mutating or reading guarded paths; use `fs.*` and `sh.run`.",
+      "Network namespaces: Python `subprocess` runs inside `bwrap`'s loopback-only netns (isolated from host/Tailscale), whereas `sh.run(...)` and `sh.spawn_bg(...)` run on the host network namespace (reachable from localhost/Tailscale); use `sh.spawn_bg(...)` for detached background servers.",
       "",
       "Few-shot idioms:",
       "1. Inspect directory and search code:",
@@ -139,6 +140,7 @@ export function buildReplPrimer(
     "Single-tool Python REPL (`repl_exec`): execute stateful Python across turns; variables persist in globals.",
     nsLine,
     "Use `fs.*` and `sh.run` for guarded workspace I/O, and call `tools.describe(\"ns.fn\")` for compact API cards.",
+    "Network namespaces: Python `subprocess` runs inside `bwrap`'s loopback-only netns, whereas `sh.run(...)` and `sh.spawn_bg(...)` execute on the host network namespace (reachable from localhost/Tailscale); use `sh.spawn_bg(cmd, cwd=None, log_path=None)` for detached background servers.",
     "Async helpers (`refine.*`, `compact.*`) support top-level `await`; truncated stdout is preserved in `_last_out`.",
   ].join("\n");
 }

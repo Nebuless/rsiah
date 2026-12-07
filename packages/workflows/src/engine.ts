@@ -191,6 +191,7 @@ function mapHostToolToRoleCapability(toolName: string): string | undefined {
     case "fs.ls":
       return "ls";
     case "sh.run":
+    case "sh.spawn_bg":
       return "bash";
     default:
       return undefined;

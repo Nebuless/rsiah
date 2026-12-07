@@ -138,7 +138,7 @@ export function deriveReplPermissions(
     }
   }
   if (allowedNamespaces.includes("sh") && hasBash) {
-    allowedReplTools.push("sh.run");
+    allowedReplTools.push("sh.run", "sh.spawn_bg");
   }
   for (const ns of allowedNamespaces) {
     if (ns !== "fs" && ns !== "sh") {
