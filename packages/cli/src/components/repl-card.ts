@@ -30,6 +30,7 @@ export interface ReplCardData {
   readonly toolName: string;
   readonly status: "running" | "ok" | "error";
   readonly code?: string;
+  readonly description?: string;
   readonly stdout?: string;
   readonly stderr?: string;
   readonly resultRepr?: string;
@@ -260,6 +261,15 @@ function formatShellSegment(call: ReplNestedToolEvent): string {
 export function buildReplSemanticSummary(data: ReplCardData): string {
   if (data.summaryOverride && data.summaryOverride.trim().length > 0) {
     return data.summaryOverride.trim();
+  }
+
+  const description = data.description?.replace(/\s+/g, " ").trim().slice(0, 140).trim();
+  if (data.toolName === "repl_exec" && description) {
+    const cellLabel = data.cell !== undefined ? `cell #${data.cell}: ` : "";
+    const nestedSummary = data.nestedCalls?.length
+      ? ` · ${buildReplSemanticSummary({ ...data, description: "" })}`
+      : "";
+    return `REPL ${cellLabel}${description}${nestedSummary}`;
   }
 
   const nested = data.nestedCalls ?? [];
@@ -516,7 +526,10 @@ export class ReplCard implements Component, Focusable {
       ? ` ${this.theme.fg("footerText", "[e:py d:diff o:out]")}`
       : "";
 
-    const content = `${accentBar}${focusGlyph}${statusGlyph} ${styleVar(this.theme, "text", summary)}${durationHint}${spilloverHint}${modeTag}${focusHints}`;
+    const prefix = `${accentBar}${focusGlyph}${statusGlyph} `;
+    const suffix = `${durationHint}${spilloverHint}${modeTag}${focusHints}`;
+    const summaryWidth = Math.max(0, width - visibleWidth(prefix) - visibleWidth(suffix));
+    const content = `${prefix}${styleVar(this.theme, "text", truncateToWidth(summary, summaryWidth))}${suffix}`;
     const truncated = truncateToWidth(content, width);
     const padLen = Math.max(0, width - visibleWidth(truncated));
     return this.theme.bg("replCardBg", `${truncated}${" ".repeat(padLen)}`);

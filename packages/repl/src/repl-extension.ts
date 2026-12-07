@@ -626,6 +626,7 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
       "Execute stateful Python 3 code in the sandboxed IPython REPL with access to workspace and orchestration namespaces.",
     parameters: obj({
       code: str(),
+      description: opt(str()),
       timeoutMs: opt(int({ minimum: 100, maximum: 600_000 })),
     }),
     callers: ["model"],
@@ -707,6 +708,8 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
         resultRepr: result.resultRepr,
         unawaitedHint: result.unawaitedHint ?? false,
       };
+      const description = args.description?.replace(/\s+/g, " ").trim().slice(0, 140).trim();
+      if (description) details.description = description;
       return {
         output: [{ type: "text", text }],
         isError: !result.ok,
