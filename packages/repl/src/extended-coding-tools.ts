@@ -198,13 +198,48 @@ async function openSafeBackgroundLog(
     fsConstants.O_APPEND |
     (fsConstants.O_NOFOLLOW ?? 0) |
     (fsConstants.O_NONBLOCK ?? 0);
-  const logHandle = await open(realCandidate, flags, 0o600);
+
+  let openTarget = realCandidate;
+  let dirHandle: Awaited<ReturnType<typeof open>> | null = null;
+  if (process.platform === "linux") {
+    // Pin the validated parent directory inode (openat-equivalent via /proc/self/fd/<dirfd>/<name>)
+    // so a concurrent parent rename cannot redirect O_CREAT outside allowedRoot.
+    const dirFlags = fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+    dirHandle = await open(realParent, dirFlags);
+    try {
+      const pinnedDir = await readlink(`/proc/self/fd/${dirHandle.fd}`);
+      const pinnedCandidate = path.join(pinnedDir, path.basename(resolvedLogPath));
+      const pinnedDecision = guardToolPath({
+        targetPath: pinnedCandidate,
+        action: "write",
+        workspaceDir: allowedRoot,
+        piHome: options.piHome,
+        ...(options.role !== undefined ? { role: options.role } : {}),
+      });
+      if (!pinnedDecision.allowed) {
+        throw new Error(pinnedDecision.reason ?? "Blocked logPath: pinned parent resolved outside allowed root");
+      }
+      openTarget = `/proc/self/fd/${dirHandle.fd}/${path.basename(resolvedLogPath)}`;
+    } catch (err) {
+      await dirHandle.close();
+      throw err;
+    }
+  }
+
+  let logHandle: Awaited<ReturnType<typeof open>>;
+  try {
+    logHandle = await open(openTarget, flags, 0o600);
+  } finally {
+    if (dirHandle) {
+      await dirHandle.close();
+    }
+  }
   try {
     const info = await logHandle.stat();
     if (!info.isFile()) {
       throw new Error("Blocked logPath: target must be a regular file");
     }
-    // Re-verify the opened file descriptor's resolved path to defeat parent-rename TOCTOU.
+    // Re-verify the opened file descriptor's resolved path.
     let verifiedPath: string | null = null;
     if (process.platform === "linux") {
       try {
