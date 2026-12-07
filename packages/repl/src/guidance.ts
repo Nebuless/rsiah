@@ -73,10 +73,10 @@ export const BUILTIN_TOOL_GUIDANCE: readonly ToolGuidanceFile[] = [
     summary: "Host shell command execution via guarded bash tool.",
     tools: {
       "sh.run": {
-        signature: "sh.run(cmd: str, cwd: str | None = None, timeout: float = 120.0, check: bool = False) -> ShellResult",
+        signature: "sh.run(cmd: str, cwd: str | None = None, timeout: float = 120.0, check: bool = False, background_after_ms: int | None = None) -> ShellResult",
         description: "Run a shell command on the host and return ShellResult(stdout, stderr, exit_code).",
         example: 'sh.run("npm test", timeout=60.0, check=True)',
-        notes: "Raises RuntimeError if check=True and exit_code != 0.",
+        notes: "background_after_ms (100–600000, at most timeout) promotes a running command; inspect backgrounded, pid and log_path. check=True raises on completed failure.",
       },
       "sh.spawn_bg": {
         signature: "sh.spawn_bg(cmd: str, cwd: str | None = None, log_path: str | None = None) -> dict",
