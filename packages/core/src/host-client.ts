@@ -117,6 +117,15 @@ export interface SkillManagementCommand {
  * Typed boundary contract between the Harsi agent backend and `packages/cli` TUI.
  * Matches `harsi-agent-SPEC.md` Section 10.
  */
+export interface ShellEscapeResult {
+  readonly command: string;
+  readonly output: string;
+  readonly exitCode: number;
+  readonly durationMs: number;
+  readonly truncated?: boolean;
+  readonly blockedReason?: string;
+}
+
 export interface HarsiHostClient {
   watchConversation(
     convId: ConversationId,
@@ -130,6 +139,7 @@ export interface HarsiHostClient {
   ): WatchHandle<HostStatusSnapshot>;
 
   submitPrompt(rawInput: string): Promise<void>;
+  runShellEscape?(command: string): Promise<ShellEscapeResult>;
   abortActiveRun?(): Promise<void>;
   switchModel(id: string): Promise<void>;
   switchRole(name: string): Promise<void>;

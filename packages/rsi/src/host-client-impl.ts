@@ -1,4 +1,4 @@
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -25,12 +25,13 @@ import {
   type ModelThinkingLevel,
   RsiSessionHarnessDoc,
   type SimRecordSummary,
+  type ShellEscapeResult,
   type SkillManagementCommand,
   type UsageState,
   Watch,
   type WatchHandle,
 } from "@harsi/core";
-import { detectSandboxBackend } from "@harsi/guardrails";
+import { detectSandboxBackend, guardToolCommand, scanContent } from "@harsi/guardrails";
 import { synthesizeSkill } from "@harsi/memory";
 import {
   type CustomAuthMode,
@@ -1047,6 +1048,55 @@ export function createHarsiHostClient(
     return watch;
   };
 
+  const recentShellEscapes: ShellEscapeResult[] = [];
+  const runShellEscape = async (command: string): Promise<ShellEscapeResult> => {
+    const started = Date.now();
+    const role = options.roles ? await options.roles.getActiveRole(activeConvId) : undefined;
+    const guard = guardToolCommand({ command, workspaceDir, piHome, ...(role ? { role: role.name } : {}) });
+    const scan = scanContent(command);
+    if (!guard.allowed || !scan.clean) {
+      return { command, output: "", exitCode: 126, durationMs: Date.now() - started,
+        blockedReason: guard.reason ?? scan.findings.map((finding) => finding.message).join(", ") };
+    }
+
+    const result = await new Promise<ShellEscapeResult>((resolve) => {
+      const child = spawn("/bin/sh", ["-c", command], { cwd: workspaceDir, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+      const chunks: Buffer[] = [];
+      let size = 0;
+      let truncated = false;
+      let timedOut = false;
+      let spawnError = "";
+      const collect = (chunk: Buffer): void => {
+        const remaining = 32 * 1024 - size;
+        if (chunk.length > remaining) truncated = true;
+        if (remaining > 0) {
+          const part = chunk.subarray(0, remaining);
+          chunks.push(part);
+          size += part.length;
+        }
+      };
+      child.stdout.on("data", collect);
+      child.stderr.on("data", collect);
+      child.on("error", (error) => { spawnError = error.message; });
+      const timer = setTimeout(() => {
+        timedOut = true;
+        if (child.pid) {
+          try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+        }
+      }, 30_000);
+      child.on("close", (code, signal) => {
+        clearTimeout(timer);
+        const output = Buffer.concat(chunks).toString("utf8");
+        resolve({ command, output: [output, spawnError, timedOut ? "Command timed out after 30s" : ""].filter(Boolean).join("\n"),
+          exitCode: timedOut ? 124 : (code ?? (signal ? 128 : 127)), durationMs: Date.now() - started,
+          ...(truncated ? { truncated: true } : {}) });
+      });
+    });
+    recentShellEscapes.push(result);
+    if (recentShellEscapes.length > 3) recentShellEscapes.shift();
+    return result;
+  };
+
   const submitPrompt = async (rawInput: string): Promise<void> => {
     const trimmed = rawInput.trim();
     if (!trimmed) {
@@ -1499,6 +1549,7 @@ export function createHarsiHostClient(
     watchTaskGraph,
     watchStatus,
     submitPrompt,
+    runShellEscape,
     abortActiveRun,
     switchModel,
     switchRole,

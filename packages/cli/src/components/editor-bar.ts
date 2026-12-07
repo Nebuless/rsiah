@@ -475,6 +475,10 @@ export class EditorBar implements Component, Focusable {
     const stageCount = this.getPipelineStageCount();
     const leftPills: string[] = [];
 
+    if (this.getText().trimStart().startsWith("!")) {
+      leftPills.push(stylePill(this.theme, "accent", "! shell · 0 tokens"));
+    }
+
     if (stageCount >= 2) {
       leftPills.push(
         this.theme.fg("badgeFrontier", `Pipeline: ${stageCount} stages`, {
@@ -531,7 +535,7 @@ export class EditorBar implements Component, Focusable {
     // Pick the richest right hint + left pill set that fits without wrapping
     let leftText = fittedLeft.join(" ");
     while (
-      fittedLeft.length > (stageCount >= 2 ? 1 : 0) &&
+      fittedLeft.length > (stageCount >= 2 || this.getText().trimStart().startsWith("!") ? 1 : 0) &&
       visibleWidth(leftText) + visibleWidth(rightText) + 2 > barWidth
     ) {
       fittedLeft.pop();
