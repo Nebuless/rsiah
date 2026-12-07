@@ -1,4 +1,6 @@
 import os from "node:os";
+import { writeFileSync } from "node:fs";
+import { copyToClipboard, extractLatestAssistantText, formatTranscriptMarkdown, resolveExportPath } from "./utils/export-and-copy.js";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type {
@@ -755,6 +757,19 @@ export class HarsiTuiApp {
       piHome: this.piHome,
       getStatus: () => this.status,
       getConversationId: () => this.conversationId ?? this.conversation?.conversationId,
+      runTranscriptCommand: (command, args) => {
+        const entries = this.conversation?.entries ?? [];
+        if (command === "copy") {
+          const text = extractLatestAssistantText(entries);
+          if (text === undefined) return "No assistant reply to copy yet.";
+          copyToClipboard(text, this.terminal);
+          return `Copied last reply (${text.length} chars) to clipboard.`;
+        }
+        if (args.length > 1) throw new Error("Usage: /export [path]");
+        const target = resolveExportPath(args[0], this.workspaceRoot);
+        writeFileSync(target, formatTranscriptMarkdown(entries, { workspace: this.workspaceRoot, model: this.status.model, role: this.status.role }), { encoding: "utf8", flag: "wx" });
+        return `Exported transcript (${entries.length} entries) to ${target}.`;
+      },
       viewHooks,
     });
 
@@ -1062,7 +1077,9 @@ export class HarsiTuiApp {
 
       if (
         result.message &&
-        (cmd.canonicalName === "/reasoning" ||
+        (cmd.canonicalName === "/copy" ||
+          cmd.canonicalName === "/export" ||
+          cmd.canonicalName === "/reasoning" ||
           (cmd.canonicalName === "/model" && cmd.args.length > 0) ||
           (cmd.canonicalName === "/role" && cmd.args.length > 0) ||
           cmd.canonicalName === "/rsi" ||
