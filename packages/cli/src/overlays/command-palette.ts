@@ -53,6 +53,9 @@ const DEFAULT_PALETTE_COMMANDS: readonly {
   readonly label: string;
   readonly description: string;
 }[] = [
+  { label: "/new", description: "Start a new session" },
+  { label: "/clear", description: "Start a new session" },
+  { label: "/sessions", description: "Switch sessions" },
   { label: "/model", description: "Switch active model" },
   {
     label: "/reasoning",
