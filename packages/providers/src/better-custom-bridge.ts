@@ -642,14 +642,19 @@ function insertPreferredCatalogEntry(
     return;
   }
   const existing = index.get(key);
+  const wasExact = exactKeys.has(key);
   if (isExact) {
     exactKeys.add(key);
-    if (!existing || (!existing.cost && Boolean(candidate.cost))) {
+    if (
+      !existing ||
+      (!wasExact && (Boolean(candidate.cost) || !existing.cost)) ||
+      (!existing.cost && Boolean(candidate.cost))
+    ) {
       index.set(key, candidate);
     }
     return;
   }
-  if (exactKeys.has(key) && existing?.cost) {
+  if (wasExact && existing) {
     return;
   }
   if (!existing || (!existing.cost && Boolean(candidate.cost))) {
@@ -757,10 +762,12 @@ function lookupCatalogMetadata(
 function applyCatalogMetadata(
   model: CustomModelConfig,
   meta: CustomModelConfig | undefined,
+  options?: { overwriteCost?: boolean },
 ): CustomModelConfig {
   if (!meta) {
     return model;
   }
+  const shouldApplyCost = Boolean(meta.cost) && (options?.overwriteCost || !model.cost);
   return {
     ...model,
     ...(meta.name && !model.name ? { name: meta.name } : {}),
@@ -773,7 +780,7 @@ function applyCatalogMetadata(
     ...(meta.maxTokens !== undefined && model.maxTokens === undefined
       ? { maxTokens: meta.maxTokens }
       : {}),
-    ...(meta.cost && !model.cost ? { cost: { ...meta.cost } } : {}),
+    ...(shouldApplyCost && meta.cost ? { cost: { ...meta.cost } } : {}),
     ...(meta.input && meta.input.length > 0 && !model.input
       ? { input: [...meta.input] }
       : {}),
@@ -798,6 +805,7 @@ export async function syncModelsDevMetadata(
   const url = options.url ?? "https://models.dev/api.json";
 
   let rawCatalog: unknown;
+  let catalogIndex: Map<string, CustomModelConfig>;
   try {
     const response = await fetchFn(url, {
       method: "GET",
@@ -809,6 +817,10 @@ export async function syncModelsDevMetadata(
       );
     }
     rawCatalog = (await response.json()) as unknown;
+    catalogIndex = indexModelsDevCatalog(rawCatalog);
+    if (catalogIndex.size === 0) {
+      throw new Error("models.dev returned an empty or malformed catalog");
+    }
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     const existingSync = await readCustomProviderSyncFile(piHome);
@@ -819,7 +831,6 @@ export async function syncModelsDevMetadata(
     };
   }
 
-  const catalogIndex = indexModelsDevCatalog(rawCatalog);
   const syncedAt = Date.now();
   const catalogPath = getModelsDevCatalogPath(piHome);
   const catalogFile: ModelsDevCatalogFile = {
@@ -847,6 +858,9 @@ export async function syncModelsDevMetadata(
       for (const entry of config.providers) {
         const providerId = toCustomProviderId(entry.slug);
         const prevSync = existingSync.providers[providerId];
+        const explicitCostIds = new Set(
+          entry.models.filter((m) => m.cost !== undefined).map((m) => m.id),
+        );
         const mergedCandidates = mergeModelLists(
           entry.models,
           prevSync?.discoveredModels ?? [],
@@ -859,7 +873,9 @@ export async function syncModelsDevMetadata(
             return model;
           }
           matchedCount += 1;
-          return applyCatalogMetadata(model, meta);
+          return applyCatalogMetadata(model, meta, {
+            overwriteCost: !explicitCostIds.has(model.id),
+          });
         });
 
         nextProviders[providerId] = {
