@@ -28,6 +28,9 @@ import {
 } from "./commands/handlers.js";
 import { AutocompleteEngine, type SkillScope } from "./components/autocomplete.js";
 import { EditorBar } from "./components/editor-bar.js";
+import { parseCommandInput } from "./commands/parser.js";
+import { launchExternalEditor } from "./utils/external-editor.js";
+import { loadPromptHistory, promptHistoryPath, savePromptHistory } from "./utils/prompt-history.js";
 import {
   HeaderPillBar,
   StatusFooter,
@@ -395,6 +398,8 @@ export interface KeyActionEvent {
 
 export interface HarsiTuiAppOptions {
   readonly piHome?: string;
+  readonly sessionDbPath?: string;
+  readonly launchExternalEditor?: (text: string) => Promise<string | null>;
   readonly workspaceRoot?: string;
   readonly hostClient?: HarsiHostClient;
   readonly conversationId?: ConversationId;
@@ -572,6 +577,7 @@ export class HarsiTuiApp {
   readonly autocomplete: AutocompleteEngine;
 
   private readonly workspaceRoot: string;
+  private readonly launchExternalEditor: (text: string) => Promise<string | null>;
   private readonly hostClient: HarsiHostClient | undefined;
   private conversationId: ConversationId | undefined;
   private readonly watchConfig: boolean;
@@ -634,6 +640,7 @@ export class HarsiTuiApp {
   constructor(options: HarsiTuiAppOptions = {}) {
     this.piHome = options.piHome ?? path.join(os.homedir(), ".pi");
     this.workspaceRoot = options.workspaceRoot ?? process.cwd();
+    this.launchExternalEditor = options.launchExternalEditor ?? launchExternalEditor;
     this.hostClient = options.hostClient;
     this.conversationId = options.conversationId;
     this.terminal = options.terminal ?? new ProcessTerminal();
@@ -820,7 +827,15 @@ export class HarsiTuiApp {
         ? { conversation: this.conversation }
         : {}),
     });
+    const historyPath = promptHistoryPath(this.piHome, this.workspaceRoot, options.sessionDbPath);
+    const history = loadPromptHistory(historyPath);
     this.editorBar = new EditorBar({
+      history,
+      recordHistory: (prompt) => {
+        if (history.at(-1) !== prompt) history.push(prompt);
+        if (history.length > 200) history.splice(0, history.length - 200);
+        try { savePromptHistory(historyPath, history); } catch { this.transcript.addNotice("Prompt history could not be saved."); }
+      },
       tui: this.mainScreen,
       theme: this.themeManager.theme,
       autocomplete: this.autocomplete,
@@ -1035,6 +1050,34 @@ export class HarsiTuiApp {
 
   async submitInput(rawInput: string): Promise<CommandDispatchResult> {
     const input = rawInput.trim();
+    if (input === "/editor") {
+      const current = this.editorBar.getText();
+      const draft = current.trim() === "/editor" ? "" : current;
+      const resume = this.running && this.mode === "main";
+      if (resume) this.mainScreen.stop({ preserveScreen: true });
+      let edited: string | null = null;
+      let failed = false;
+      try {
+        edited = await this.launchExternalEditor(draft);
+      } catch (error) {
+        failed = true;
+        this.transcript.addNotice(`External editor unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        if (resume && this.running) this.mainScreen.start();
+      }
+      if (edited?.trim()) {
+        this.editorBar.setText(edited);
+      } else {
+        this.editorBar.setText(draft);
+        if (!failed) {
+          this.transcript.addNotice("External editor cancelled or returned empty text.");
+        }
+      }
+      const result: CommandDispatchResult = { ok: true, kind: "command", parsed: parseCommandInput(rawInput) };
+      this.onCommandResult?.(result);
+      this.renderNow();
+      return result;
+    }
     if (input.startsWith("!")) {
       const command = input.slice(1).trim();
       let message: string;

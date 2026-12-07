@@ -220,6 +220,8 @@ export class CommandDispatcher {
     }
 
     switch (cmd.canonicalName) {
+      case "/editor":
+        return errorResult("External editor is only available in the TUI", cmd);
       case "/copy":
       case "/export": {
         if (!this.runTranscriptCommand) return errorResult("Transcript commands are unavailable", cmd);

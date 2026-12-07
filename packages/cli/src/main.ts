@@ -398,6 +398,7 @@ async function runInteractiveTui(
   const app = new HarsiTuiApp({
     terminal,
     piHome: runtime.piHome,
+    sessionDbPath: runtime.sessionDbPath,
     workspaceRoot: runtime.workspaceDir,
     hostClient: runtime.hostClient,
     conversationId: runtime.conversationId,
