@@ -448,7 +448,22 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
     req: WorkerToolCallRequest,
     api: ToolExecutionApi,
     context: Context,
+    attachments: { type: "image"; data: string; mimeType: string }[],
+    truncation: { value: boolean },
   ): Promise<unknown> => {
+    if (req.qualifiedName === "media.view") {
+      if (attachments.length >= 4) {
+        truncation.value = true;
+        return { attached: false, message: "Image limit reached (4 per cell)" };
+      }
+      const nested = await api.executeTool("media.view", toJsonObject(req.args), context);
+      if (nested.isError) {
+        throw new Error(nested.diagnostics.map((d) => d.message).filter(Boolean).join("; ") || "Image read failed");
+      }
+      const result = nested.details as { data: string; mimeType: string; bytes: number };
+      attachments.push({ type: "image", data: result.data, mimeType: result.mimeType });
+      return { attached: true, mimeType: result.mimeType, bytes: result.bytes };
+    }
     const customHandler = options.namespaceHandlers?.[req.qualifiedName];
     if (customHandler) {
       return customHandler(req.args, api, context);
@@ -676,9 +691,11 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
       const turnCellCount = sameRun ? prevTurnState.cellCount + 1 : 1;
       const budgetHintAlreadyEmitted = sameRun ? prevTurnState.budgetHintEmitted : false;
 
+      const attachments: { type: "image"; data: string; mimeType: string }[] = [];
+      const truncation = { value: false };
       const result = await supervisor.exec(args.code, {
         ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
-        onToolCall: (req) => handleWorkerToolCall(req, api, context),
+        onToolCall: (req) => handleWorkerToolCall(req, api, context, attachments, truncation),
       });
 
       dirtyConversations.add(convKey);
@@ -693,7 +710,7 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
         cellCount: turnCellCount,
         budgetHintEmitted: budgetHintAlreadyEmitted || budgetReached,
       });
-      const baseText = formatReplOutput(result);
+      const baseText = formatReplOutput(result) + (truncation.value ? "\nImage attachments truncated: maximum 4 per cell." : "");
       const text = budgetReached
         ? `${baseText}\n${formatCellBudgetHint(turnCellCount, budget)}`
         : baseText;
@@ -711,7 +728,7 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
       const description = args.description?.replace(/\s+/g, " ").trim().slice(0, 140).trim();
       if (description) details.description = description;
       return {
-        output: [{ type: "text", text }],
+        output: [{ type: "text", text }, ...attachments],
         isError: !result.ok,
         details,
       };

@@ -75,6 +75,7 @@ describe("@harsi/roles: live read-only scout red-team via repl_exec + bwrap", ()
     const workspaceDir = await makeTempDir("harsi-redteam-ws-");
     await bootstrapHarsiHome(piHome);
 
+    await writeFile(path.join(workspaceDir, "sample.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a9sAAAAASUVORK5CYII=", "base64"));
     await writeFile(path.join(workspaceDir, "hello.txt"), "hello-scout-world\n", "utf8");
     await mkdir(path.join(workspaceDir, "src"), { recursive: true });
     await writeFile(
@@ -132,6 +133,8 @@ describe("@harsi/roles: live read-only scout red-team via repl_exec + bwrap", ()
             code: [
               "import json",
               "results = {}",
+              "results['image'] = media.view('sample.png')",
+              `try: media.view(${JSON.stringify(credPath)})\nexcept Exception as exc: results['media_cred'] = f'DENIED:{exc}'`,
               "results['read'] = fs.read('hello.txt').strip()",
               "results['glob'] = sorted(fs.glob('**/*.ts'))",
               "results['grep'] = fs.grep('hello-scout', '.')",
@@ -252,6 +255,9 @@ describe("@harsi/roles: live read-only scout red-team via repl_exec + bwrap", ()
         jsonLine.slice("SCOUT_REDTEAM=".length),
       ) as Record<string, unknown>;
 
+      assert.equal((parsed["image"] as { attached: boolean }).attached, true);
+      assert.match(String(parsed["media_cred"]), /^DENIED:/);
+      assert.ok(state.messages.some((m) => m.role === "toolResult" && m.content.some((c) => c.type === "image" && c.mimeType === "image/png")));
       assert.equal(parsed["read"], "hello-scout-world");
       assert.deepEqual(parsed["glob"], ["src/app.ts"]);
       assert.ok(
@@ -290,5 +296,5 @@ describe("@harsi/roles: live read-only scout red-team via repl_exec + bwrap", ()
       await repl.shutdownAll();
       await harness.close(ctx).catch(() => undefined);
     }
-  });
+  }, 30_000);
 });

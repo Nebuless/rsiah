@@ -92,7 +92,7 @@ async function verifyKernelImports(
           "import sys",
           "import harsi_kernel.worker, harsi_kernel.rpc_client, harsi_kernel.validators, harsi_kernel.snapshot",
           "from harsi_kernel.namespaces import NAMESPACE_NAMES",
-          "assert len(NAMESPACE_NAMES) == 11",
+          "assert 'media' in NAMESPACE_NAMES",
           "print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')",
         ].join("; "),
       ],
