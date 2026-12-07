@@ -792,14 +792,25 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
           const modelKey = agent.model
             ? `${agent.model.provider}/${agent.model.modelId}`
             : undefined;
+          const convModel = modelKey ? agent.compaction?.modelOverrides?.[modelKey] : undefined;
+          const harnessModel = modelKey
+            ? runtime.settings.compaction.modelOverrides?.[modelKey]
+            : undefined;
           const effectiveEnabled =
-            (modelKey ? agent.compaction?.modelOverrides?.[modelKey]?.enabled : undefined) ??
-            (modelKey
-              ? runtime.settings.compaction.modelOverrides?.[modelKey]?.enabled
-              : undefined) ??
-            agent.compaction?.enabled ??
-            runtime.settings.compaction.enabled;
-          const compactionEnabled = effectiveEnabled !== false;
+            convModel?.enabled ??
+            (agent.compaction?.enabled === false
+              ? false
+              : (harnessModel?.enabled ??
+                  agent.compaction?.enabled ??
+                  runtime.settings.compaction.enabled));
+          const effectiveKeepRecentTokens =
+            convModel?.keepRecentTokens ??
+            harnessModel?.keepRecentTokens ??
+            agent.compaction?.keepRecentTokens ??
+            runtime.settings.compaction.keepRecentTokens ??
+            20_000;
+          const compactionEnabled =
+            effectiveEnabled !== false && estimate.tokens > effectiveKeepRecentTokens;
           if (compactionEnabled) {
             triggered = true;
             lastAutoCompactMessageCount.set(convKey, view.messages.length);
