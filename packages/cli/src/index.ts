@@ -31,3 +31,6 @@ export * from "./slots/registry.js";
 export * from "./theme/defaults.js";
 export * from "./theme/loader.js";
 export * from "./tui-adapter.js";
+
+export * from "./overlays/theme-picker.js";
+export * from "./overlays/help-overlay.js";

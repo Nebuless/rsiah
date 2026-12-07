@@ -250,6 +250,14 @@ export class CommandDispatcher {
       case "/subagents":
         return await this.handleSubagents(cmd);
 
+      case "/themes":
+      case "/theme":
+      case "/help": {
+        if (cmd.args.length > (cmd.canonicalName === "/theme" ? 1 : 0)) return errorResult(`Usage: ${cmd.command}${cmd.canonicalName === "/theme" ? " [name]" : ""}`, cmd);
+        await this.viewHooks.openOverlay?.({ view: cmd.canonicalName === "/help" ? "help" : "theme-picker", title: cmd.canonicalName === "/help" ? "Help" : "Themes", rawInput: cmd.rawInput, ...(cmd.args[0] ? { args: cmd.args[0] } : {}) });
+        return { ok: true, kind: "command", parsed: cmd };
+      }
+
       case "/role": {
         const roleName = cmd.args[0];
         if (!roleName) {

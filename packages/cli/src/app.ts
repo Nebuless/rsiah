@@ -1,3 +1,7 @@
+import { ThemePickerOverlay } from "./overlays/theme-picker.js";
+import { HelpOverlay } from "./overlays/help-overlay.js";
+import { compileTheme, saveThemeSelection } from "./theme/loader.js";
+import { getBuiltinTheme } from "./theme/defaults.js";
 import os from "node:os";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -146,6 +150,8 @@ function extractRefineFailureReason(node: HostTaskGraphNode): string | undefined
 export type TuiScreenMode = "main" | "alt";
 
 export type ActiveOverlayKind =
+  | "theme-picker"
+  | "help"
   | "command-palette"
   | "model-switcher"
   | "role-switcher"
@@ -663,6 +669,17 @@ export class HarsiTuiApp {
       openOverlay: async (req) => {
         if (options.viewHooks?.openOverlay) {
           await options.viewHooks.openOverlay(req);
+          return;
+        }
+        if (req.view === "help") { this.openHelp(); return; }
+        if (req.view === "theme-picker") {
+          if (req.args) {
+            const preset = getBuiltinTheme(req.args);
+            if (!preset) throw new Error(`Unknown theme: ${req.args}`);
+            saveThemeSelection(this.piHome, preset.name);
+            this.themeManager.reload();
+            this.transcript.addNotice(`Theme -> ${preset.name}`);
+          } else this.openThemePicker();
           return;
         }
         if (req.view === "role-picker") {
@@ -1305,6 +1322,22 @@ export class HarsiTuiApp {
 
   getActiveOverlayComponent(): OverlayLifecycleComponent | undefined {
     return this.activeOverlay?.component;
+  }
+
+  openThemePicker(): ThemePickerOverlay {
+    const overlay = new ThemePickerOverlay({
+      theme: this.themeManager.theme,
+      onPreview: (theme) => this.themeManager.preview(theme),
+      onCancel: (theme) => this.themeManager.preview(theme),
+      onSelect: (name) => { saveThemeSelection(this.piHome, name); this.themeManager.preview(compileTheme(getBuiltinTheme(name)!, this.themeManager.theme.colorMode)); this.transcript.addNotice(`Theme -> ${name}`); },
+      onClose: () => this.hideOverlay(), onInvalidate: () => this.renderNow(),
+    });
+    return this.openManagedOverlay("theme-picker", overlay, { width: "80%" });
+  }
+
+  openHelp(): HelpOverlay {
+    const overlay = new HelpOverlay({ theme: this.themeManager.theme, bindings: this.keymapManager.result.bindings, onClose: () => this.hideOverlay(), onInvalidate: () => this.renderNow() });
+    return this.openManagedOverlay("help", overlay, { width: "80%" });
   }
 
   openCommandPalette(initialQuery?: string): CommandPaletteOverlay {
@@ -2038,6 +2071,10 @@ export class HarsiTuiApp {
         return undefined;
       }
 
+      if (scope === "editor" && data === "?" && this.editorBar.getText() === "" && !this.editorBar.isAutocompleteOpen()) {
+        this.openHelp();
+        return { consume: true };
+      }
       if (!this.editorBar.isAutocompleteOpen() && action === "cycleRole") {
         const roles = ["developer", "scout", "reviewer"];
         const role = roles[(roles.indexOf(this.status.role) + 1) % roles.length]!;
