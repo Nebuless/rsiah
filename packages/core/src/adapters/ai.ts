@@ -161,6 +161,15 @@ export {
 export type { ClientIdentity } from "@earendil-works/pi-ai/utils/identity";
 
 export {
+  calculateContextTokens,
+  estimateContextTokens,
+  estimateMessageTokens,
+  estimateTextAndImageContentTokens,
+  estimateTextTokens,
+  type ContextUsageEstimate,
+} from "@earendil-works/pi-ai/utils/estimate";
+
+export {
   createInitialSystemMessage,
   declarationsEqual,
   getCurrentSystemMessage,

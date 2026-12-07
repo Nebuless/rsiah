@@ -1,30 +1,47 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import {
+  AgentDoc,
+  type CompactionResult,
+  type CompactionStatus,
+  CompactionTask,
   type Context,
   type ConversationId,
   defineExtension,
   defineTask,
   defineTool,
+  estimateContextTokens,
   type Extension,
   GenerationTask,
   GoalDoc,
   type HarnessManifest,
   hook,
   hookTask,
+  type HookTask,
   int,
   type JsonObject,
   type JsonValue,
+  LiveDoc,
   obj,
   opt,
   RsiSessionHarnessDoc,
   str,
+  type TaskId,
   type ToolExecutionApi,
   type ToolRegistration,
+  type Tx,
 } from "@harsi/core";
 import { createExtendedCodingTools } from "./extended-coding-tools.js";
 import { seedToolGuidance } from "./guidance.js";
-import { type ModelProfile, resolveModelProfile } from "./model-profile.js";
+import {
+  computeAutoCompactThresholdTokens,
+  formatCellBudgetHint,
+  getModelProfileConfig,
+  type ModelMetadataLike,
+  type ModelProfile,
+  type ModelProfileConfig,
+  resolveModelProfile,
+} from "./model-profile.js";
 import { createPromptSections } from "./prompt-assembly.js";
 import {
   ReplSupervisor,
@@ -44,12 +61,32 @@ const HOST_TOOL_MAP: Readonly<Record<string, string>> = {
   "sh.spawn_bg": "bash",
 };
 
+export interface AutoCompactTriggerEvent {
+  readonly conversationId: ConversationId;
+  readonly estimatedTokens: number;
+  readonly contextWindow: number;
+  readonly thresholdTokens: number;
+  readonly thresholdRatio: number;
+  readonly compactionTaskId: TaskId<CompactionResult> | null;
+  readonly lastEntryId: string;
+}
+
 export interface ReplExtensionOptions {
   readonly piHome: string;
   readonly workspaceDir: string;
   readonly manifest?: HarnessManifest;
   readonly modelProfile?: ModelProfile;
   readonly modelId?: string;
+  /** Override soft per-turn REPL cell budget (`null` disables, `undefined` uses resolved profile default). */
+  readonly maxCellsSoftWarning?: number | null;
+  /** Override auto-compaction context-window ratio (`null` disables, `undefined` uses resolved profile default). */
+  readonly autoCompactThresholdRatio?: number | null;
+  /** Fallback context window (tokens) if the active model metadata omits `contextWindow`. */
+  readonly contextWindow?: number;
+  /** Whether auto-compaction schedules a background Pi Durable `CompactionTask` (default `true`). */
+  readonly autoCompactTriggerCompaction?: boolean;
+  /** Optional callback invoked when auto-compaction threshold is crossed at a turn boundary. */
+  readonly onAutoCompact?: (event: AutoCompactTriggerEvent) => void | Promise<void>;
   readonly role?: string;
   readonly roleBody?: string;
   readonly instructions?: string;
@@ -91,6 +128,8 @@ export interface ReplExtensionController {
     parentConversationId: ConversationId | string,
     atEntryId: string,
   ) => Promise<RestoreResult>;
+  readonly getTurnCellCount: (conversationId: ConversationId | string) => number;
+  readonly getAutoCompactHistory: () => readonly AutoCompactTriggerEvent[];
   readonly shutdownAll: () => Promise<void>;
 }
 
@@ -103,6 +142,59 @@ type SnapshotTaskInput = {
 type SnapshotTaskState = {
   readonly phase: "run";
 };
+
+type AutoCompactCheckTaskInput = {
+  readonly conversationId: number;
+  readonly lastEntryId: string;
+  readonly contextWindow: number;
+  readonly thresholdRatio: number;
+};
+
+type AutoCompactCheckTaskState = {
+  readonly phase: "run";
+};
+
+type AutoCompactCheckTaskResult = {
+  readonly triggered: boolean;
+  readonly estimatedTokens: number;
+  readonly thresholdTokens: number | null;
+  readonly compactionTaskId: TaskId<CompactionResult> | null;
+};
+
+interface TurnCellState {
+  readonly runKey: string;
+  readonly cellCount: number;
+  readonly budgetHintEmitted: boolean;
+}
+
+async function admitCompactionTask(
+  tx: Tx,
+  conversationId: ConversationId,
+  reason: "threshold" | "manual",
+  instructions?: string,
+): Promise<TaskId<CompactionResult> | undefined> {
+  const live = await tx.doc(LiveDoc, conversationId);
+  if (live.compactions !== undefined && live.compactions.length > 0) {
+    return undefined;
+  }
+  const input = {
+    reason,
+    ...(instructions !== undefined ? { instructions } : {}),
+  };
+  const taskId = await tx.createTask(CompactionTask, input, {
+    ownership: { kind: "conversation" },
+    conversationId,
+    background: reason !== "manual",
+  });
+  const status: CompactionStatus = {
+    taskId,
+    trigger: reason,
+    blocking: false,
+    attempt: 1,
+  };
+  live.compactions = live.compactions ? [...live.compactions, status] : [status];
+  return taskId;
+}
 
 function toJsonValue(value: unknown): JsonValue {
   if (
@@ -238,8 +330,31 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
   const supervisors = new Map<string, ReplSupervisor>();
   const initializedFromFork = new Set<string>();
   const dirtyConversations = new Set<string>();
+  const turnCellStates = new Map<string, TurnCellState>();
+  const lastAutoCompactMessageCount = new Map<string, number>();
+  const autoCompactHistory: AutoCompactTriggerEvent[] = [];
   let guidanceSeeded = false;
   let wfRunSeq = 0;
+
+  const resolveEffectiveProfileConfig = (
+    modelMeta?: ModelMetadataLike,
+    fallbackModelId?: string,
+  ): ModelProfileConfig => {
+    const overrides = {
+      maxCellsSoftWarning: options.maxCellsSoftWarning,
+      autoCompactThresholdRatio: options.autoCompactThresholdRatio,
+    };
+    if (options.modelProfile) {
+      return getModelProfileConfig(options.modelProfile, overrides);
+    }
+    if (modelMeta) {
+      return resolveModelProfile(modelMeta, options.manifest, overrides);
+    }
+    if (fallbackModelId) {
+      return resolveModelProfile(fallbackModelId, options.manifest, overrides);
+    }
+    return getModelProfileConfig(resolvedProfile, overrides);
+  };
 
   const ensureGuidance = async () => {
     if (options.autoSeedGuidance === false || guidanceSeeded) {
@@ -461,6 +576,34 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
     if (req.qualifiedName.startsWith("refine.")) {
       return { ok: true, status: "idle", tool: req.qualifiedName };
     }
+    if (req.qualifiedName === "compact.status") {
+      const live = await api.snapshot(LiveDoc, api.conversationId, context);
+      const compactions = live?.compactions ?? [];
+      return {
+        ok: true,
+        status: compactions.length > 0 ? "running" : "idle",
+        compactions: toJsonValue(compactions),
+        ...(live?.compactionFailure
+          ? { failure: toJsonValue(live.compactionFailure) }
+          : {}),
+      };
+    }
+    if (req.qualifiedName === "compact.run") {
+      const instructions =
+        typeof req.args.instructions === "string" && req.args.instructions.trim().length > 0
+          ? req.args.instructions
+          : undefined;
+      const taskId = await api.commit(
+        (tx) => admitCompactionTask(tx, api.conversationId, "manual", instructions),
+        context,
+      );
+      return {
+        ok: true,
+        status: "running",
+        alreadyRunning: taskId === undefined,
+        ...(taskId !== undefined ? { taskId: Number(taskId) } : {}),
+      };
+    }
     if (req.qualifiedName.startsWith("compact.")) {
       return { ok: true, status: "idle", tool: req.qualifiedName };
     }
@@ -494,12 +637,15 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
       const supervisor = getSupervisor(api.conversationId, api.env?.cwd);
 
       // Update profile dynamically if resolved agent specifies a model and caller didn't force one.
-      if (!options.modelProfile) {
-        const agent = await api.agent(context);
-        if (agent.model?.modelId) {
-          const resolved = resolveModelProfile(agent.model.modelId, options.manifest);
-          await supervisor.configure({ modelProfile: resolved.profile });
-        }
+      const agent = await api.agent(context);
+      const modelMeta = agent.model
+        ? (api.models.getModel(agent.model.provider, agent.model.modelId) ?? {
+            id: agent.model.modelId,
+          })
+        : undefined;
+      const effectiveConfig = resolveEffectiveProfileConfig(modelMeta, options.modelId);
+      if (!options.modelProfile && agent.model?.modelId) {
+        await supervisor.configure({ modelProfile: effectiveConfig.profile });
       }
 
       if (isNewSupervisor && !initializedFromFork.has(convKey)) {
@@ -517,16 +663,44 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
         }
       }
 
+      const live = await api.snapshot(LiveDoc, api.conversationId, context);
+      const runKey =
+        live?.run?.first !== undefined
+          ? `first:${String(live.run.first)}`
+          : live?.run?.taskId !== undefined
+            ? `task:${String(live.run.taskId)}`
+            : "default";
+      const prevTurnState = turnCellStates.get(convKey);
+      const sameRun = prevTurnState && prevTurnState.runKey === runKey;
+      const turnCellCount = sameRun ? prevTurnState.cellCount + 1 : 1;
+      const budgetHintAlreadyEmitted = sameRun ? prevTurnState.budgetHintEmitted : false;
+
       const result = await supervisor.exec(args.code, {
         ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
         onToolCall: (req) => handleWorkerToolCall(req, api, context),
       });
 
       dirtyConversations.add(convKey);
-      const text = formatReplOutput(result);
+      const budget = effectiveConfig.maxCellsSoftWarning;
+      const budgetReached =
+        budget !== undefined &&
+        budget > 0 &&
+        turnCellCount >= budget &&
+        !budgetHintAlreadyEmitted;
+      turnCellStates.set(convKey, {
+        runKey,
+        cellCount: turnCellCount,
+        budgetHintEmitted: budgetHintAlreadyEmitted || budgetReached,
+      });
+      const baseText = formatReplOutput(result);
+      const text = budgetReached
+        ? `${baseText}\n${formatCellBudgetHint(turnCellCount, budget)}`
+        : baseText;
       const details: Record<string, JsonValue> = {
         ok: result.ok,
         cell: result.cell,
+        turnCell: turnCellCount,
+        cellBudgetWarning: budgetReached,
         truncated: result.truncated,
         stdout: result.stdout,
         stderr: result.stderr,
@@ -579,6 +753,126 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
     },
   });
 
+  const replAutoCompactCheckTask = defineTask<
+    AutoCompactCheckTaskInput,
+    AutoCompactCheckTaskState,
+    AutoCompactCheckTaskResult
+  >({
+    name: "harsi.repl.auto_compact_check",
+    version: 1,
+    initial: () => ({ phase: "run" }),
+    phases: {
+      run: async (task, runtime, context) => {
+        const view = await runtime.context(runtime.conversationId, context);
+        const estimate = estimateContextTokens(view.messages);
+        const thresholdTokens = computeAutoCompactThresholdTokens(
+          task.input.contextWindow,
+          task.input.thresholdRatio,
+        );
+        let triggered = false;
+        let compactionTaskId: TaskId<CompactionResult> | null = null;
+
+        const convKey = String(runtime.conversationId);
+        if (thresholdTokens !== undefined && estimate.tokens < thresholdTokens) {
+          lastAutoCompactMessageCount.delete(convKey);
+        }
+        const prevCompactMsgCount = lastAutoCompactMessageCount.get(convKey);
+        const hasEligibleCut =
+          view.messages.length >= 3 &&
+          (prevCompactMsgCount === undefined ||
+            view.messages.length < prevCompactMsgCount ||
+            view.messages.length >= prevCompactMsgCount + 2);
+
+        if (
+          thresholdTokens !== undefined &&
+          estimate.tokens >= thresholdTokens &&
+          hasEligibleCut
+        ) {
+          const agent = await runtime.agent(context);
+          const modelKey = agent.model
+            ? `${agent.model.provider}/${agent.model.modelId}`
+            : undefined;
+          const convModel = modelKey ? agent.compaction?.modelOverrides?.[modelKey] : undefined;
+          const harnessModel = modelKey
+            ? runtime.settings.compaction.modelOverrides?.[modelKey]
+            : undefined;
+          const effectiveEnabled =
+            convModel?.enabled ??
+            (agent.compaction?.enabled === false
+              ? false
+              : (harnessModel?.enabled ??
+                  agent.compaction?.enabled ??
+                  runtime.settings.compaction.enabled));
+          const effectiveKeepRecentTokens =
+            convModel?.keepRecentTokens ??
+            harnessModel?.keepRecentTokens ??
+            agent.compaction?.keepRecentTokens ??
+            runtime.settings.compaction.keepRecentTokens ??
+            20_000;
+          const compactionEnabled =
+            effectiveEnabled !== false && estimate.tokens > effectiveKeepRecentTokens;
+          if (compactionEnabled) {
+            triggered = true;
+            lastAutoCompactMessageCount.set(convKey, view.messages.length);
+            let createdTaskId: TaskId<CompactionResult> | undefined;
+            if (options.autoCompactTriggerCompaction !== false) {
+              await runtime.commit(async (tx) => {
+                createdTaskId = await admitCompactionTask(
+                  tx,
+                  runtime.conversationId,
+                  "threshold",
+                );
+                return undefined;
+              }, context);
+            }
+            if (createdTaskId !== undefined) {
+              compactionTaskId = createdTaskId;
+            }
+            const event: AutoCompactTriggerEvent = {
+              conversationId: runtime.conversationId,
+              estimatedTokens: estimate.tokens,
+              contextWindow: task.input.contextWindow,
+              thresholdTokens,
+              thresholdRatio: task.input.thresholdRatio,
+              compactionTaskId,
+              lastEntryId: task.input.lastEntryId,
+            };
+            autoCompactHistory.push(event);
+            if (options.onAutoCompact) {
+              try {
+                await options.onAutoCompact(event);
+              } catch (err) {
+                runtime.report(err, { kind: "extension", extension: "harsi-repl" });
+              }
+            }
+          }
+        }
+
+        await runtime.commit(
+          async () => ({
+            status: "terminal" as const,
+            outcome: {
+              status: "completed" as const,
+              result: {
+                triggered,
+                estimatedTokens: estimate.tokens,
+                thresholdTokens: thresholdTokens ?? null,
+                compactionTaskId,
+              },
+            },
+          }),
+          context,
+        );
+      },
+    },
+    abort: async (_task, runtime, context) => {
+      await runtime.commit(
+        async () => ({ status: "terminal" as const, outcome: { status: "aborted" as const } }),
+        context,
+      );
+    },
+  });
+
   const promptSections = createPromptSections({
     piHome,
     modelProfile: resolvedProfile,
@@ -612,20 +906,50 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
         ],
       };
     },
-    afterRun: async (run, api) => {
+    afterRun: async (run, api, context) => {
       const key = String(api.conversationId);
-      if (!dirtyConversations.has(key) || !supervisors.has(key)) {
-        return { tasks: [] };
-      }
-      return {
-        tasks: [
+      turnCellStates.delete(key);
+
+      const tasks: HookTask[] = [];
+      if (dirtyConversations.has(key) && supervisors.has(key)) {
+        tasks.push(
           hookTask(replSnapshotTask, {
             conversationId: Number(api.conversationId),
             entryId: String(run.last),
             pinned: false,
           }),
-        ],
-      };
+        );
+      }
+
+      const agentState = await api.snapshot(AgentDoc, api.conversationId, context);
+      const modelRef = agentState?.model;
+      const model = modelRef
+        ? api.models.getModel(modelRef.provider, modelRef.modelId)
+        : undefined;
+      const effectiveConfig = resolveEffectiveProfileConfig(
+        model ?? (modelRef ? { id: modelRef.modelId } : undefined),
+        options.modelId,
+      );
+      const contextWindow = model?.contextWindow ?? options.contextWindow;
+      if (
+        effectiveConfig.autoCompactThresholdRatio !== undefined &&
+        contextWindow !== undefined &&
+        contextWindow > 0
+      ) {
+        const live = await api.snapshot(LiveDoc, api.conversationId, context);
+        if (!live?.compactions || live.compactions.length === 0) {
+          tasks.push(
+            hookTask(replAutoCompactCheckTask, {
+              conversationId: Number(api.conversationId),
+              lastEntryId: String(run.last),
+              contextWindow,
+              thresholdRatio: effectiveConfig.autoCompactThresholdRatio,
+            }),
+          );
+        }
+      }
+
+      return { tasks };
     },
   });
 
@@ -634,7 +958,7 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
     tools: [replExecTool, ...codingTools],
     sections: promptSections,
     hooks: [generationHook],
-    tasks: [replSnapshotTask],
+    tasks: [replSnapshotTask, replAutoCompactCheckTask],
   });
 
   return {
@@ -657,9 +981,12 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
       return rec;
     },
     restoreForkSnapshot,
+    getTurnCellCount: (id) => turnCellStates.get(String(id))?.cellCount ?? 0,
+    getAutoCompactHistory: () => [...autoCompactHistory],
     shutdownAll: async () => {
       const all = [...supervisors.values()];
       supervisors.clear();
+      turnCellStates.clear();
       await Promise.all(all.map((sup) => sup.shutdown()));
     },
   };
