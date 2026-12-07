@@ -54,6 +54,11 @@ const DEFAULT_PALETTE_COMMANDS: readonly {
   readonly label: string;
   readonly description: string;
 }[] = [
+  { label: "/copy", description: "Copy latest assistant reply" },
+  { label: "/export", description: "Export transcript to Markdown" },
+  { label: "/new", description: "Start a new session" },
+  { label: "/clear", description: "Start a new session" },
+  { label: "/sessions", description: "Switch sessions" },
   { label: "/model", description: "Switch active model" },
   {
     label: "/reasoning",
@@ -82,6 +87,7 @@ const DEFAULT_PALETTE_COMMANDS: readonly {
 ];
 
 const COMMANDS_ACCEPTING_ARGS = new Set<string>([
+  "/export",
   "/reasoning",
   "/model",
   "/role",

@@ -390,6 +390,13 @@ export class TranscriptView implements Component {
     this.rebuild();
   }
 
+  clearSession(): void {
+    this.conversation = undefined;
+    this.notices.length = 0;
+    this.noticeIds.clear();
+    this.rebuild();
+  }
+
   getItems(): readonly TranscriptItem[] {
     return this.items;
   }

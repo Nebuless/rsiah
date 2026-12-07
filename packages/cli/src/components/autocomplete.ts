@@ -316,7 +316,7 @@ export class AutocompleteEngine implements AutocompleteProvider {
     const slash: IndexedEntry[] = [];
     const seenSlash = new Set<string>();
 
-    for (const rawCmd of [...this.index.commands, "/themes", "/theme", "/help"]) {
+    for (const rawCmd of [...this.index.commands, "/themes", "/theme", "/help", "/copy", "/export"]) {
       const normalized = rawCmd.startsWith("/") ? rawCmd : `/${rawCmd}`;
       if (seenSlash.has(normalized)) {
         continue;

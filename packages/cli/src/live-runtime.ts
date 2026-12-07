@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import {
   BACKGROUND_CONTEXT,
   bootstrapHarsiHome,
@@ -521,6 +522,15 @@ export async function bootLiveHarsiHost(
       simStore,
       canary,
       activeConversationId: activeConv.id,
+      listSessionIds: async () => {
+        const db = new DatabaseSync(sessionDbPath, { readOnly: true });
+        try {
+          return db.prepare("SELECT id FROM conversations WHERE owner_conversation_id IS NULL AND owner_task_id IS NULL ORDER BY id DESC").all().map((row) => Number(row.id) as ConversationId);
+        } finally { db.close(); }
+      },
+      onActiveConversationChanged: async (id) => {
+        await writeSessionMeta(sessionMetaPath, { lastConversationId: Number(id) });
+      },
       initialModel: effectiveModelName,
       initialModelProfile: effectiveModelProfile,
       ...(effectiveThinkingLevel

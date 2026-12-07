@@ -40,6 +40,7 @@ export interface CommandDispatcherOptions {
   readonly getStatus?: () => HostStatusSnapshot;
   readonly getConversationId?: () => ConversationId | undefined;
   readonly viewHooks?: CommandViewHooks;
+  readonly runTranscriptCommand?: (command: "copy" | "export", args: readonly string[]) => string | Promise<string>;
   readonly runDoctorFn?: (options?: DoctorOptions) => Promise<DoctorReport>;
 }
 
@@ -120,6 +121,7 @@ export class CommandDispatcher {
   private readonly getStatus: () => HostStatusSnapshot;
   private readonly getConversationId: () => ConversationId | undefined;
   private readonly viewHooks: CommandViewHooks;
+  private readonly runTranscriptCommand: CommandDispatcherOptions["runTranscriptCommand"];
   private readonly runDoctorFn: (options?: DoctorOptions) => Promise<DoctorReport>;
 
   constructor(options: CommandDispatcherOptions = {}) {
@@ -129,6 +131,7 @@ export class CommandDispatcher {
     this.getStatus = options.getStatus ?? createDefaultHostStatus;
     this.getConversationId = options.getConversationId ?? (() => undefined);
     this.viewHooks = options.viewHooks ?? {};
+    this.runTranscriptCommand = options.runTranscriptCommand;
     this.runDoctorFn = options.runDoctorFn ?? runDoctor;
   }
 
@@ -217,6 +220,25 @@ export class CommandDispatcher {
     }
 
     switch (cmd.canonicalName) {
+      case "/copy":
+      case "/export": {
+        if (!this.runTranscriptCommand) return errorResult("Transcript commands are unavailable", cmd);
+        const message = await this.runTranscriptCommand(cmd.canonicalName === "/copy" ? "copy" : "export", cmd.args);
+        return { ok: true, kind: "command", message, parsed: cmd };
+      }
+      case "/new":
+      case "/clear": {
+        const check = requireHostClient(this.hostClient, cmd.canonicalName, cmd);
+        if (!check.ok) return check.result;
+        if (!check.client.createNewSession) return errorResult("Session creation is unavailable", cmd);
+        const result = await check.client.createNewSession();
+        await this.viewHooks.openOverlay?.({ view: "session-changed", title: "New session", rawInput: cmd.rawInput, data: result.conversationId });
+        return { ok: true, kind: "command", parsed: cmd };
+      }
+      case "/sessions": {
+        await this.viewHooks.openOverlay?.({ view: "sessions", title: "Sessions", rawInput: cmd.rawInput });
+        return { ok: true, kind: "command", parsed: cmd };
+      }
       case "/workflow": {
         await this.viewHooks.openDashboard?.({
           view: "workflow",

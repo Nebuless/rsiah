@@ -3,6 +3,8 @@ import { HelpOverlay } from "./overlays/help-overlay.js";
 import { compileTheme, saveThemeSelection } from "./theme/loader.js";
 import { getBuiltinTheme } from "./theme/defaults.js";
 import os from "node:os";
+import { writeFileSync } from "node:fs";
+import { copyToClipboard, extractLatestAssistantText, formatTranscriptMarkdown, resolveExportPath } from "./utils/export-and-copy.js";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type {
@@ -73,6 +75,7 @@ import {
   isEscapeKey,
   type OverlayLifecycleComponent,
 } from "./overlays/overlay-frame.js";
+import { SessionsOverlay } from "./overlays/sessions-overlay.js";
 import { RoleSwitcherOverlay } from "./overlays/role-switcher.js";
 import { TuiSlotRegistry } from "./slots/registry.js";
 import type { BuiltinThemeName } from "./theme/defaults.js";
@@ -155,6 +158,7 @@ export type ActiveOverlayKind =
   | "command-palette"
   | "model-switcher"
   | "role-switcher"
+  | "sessions"
   | "checkpoint-modal"
   | "custom-provider"
   | "skills"
@@ -569,7 +573,7 @@ export class HarsiTuiApp {
 
   private readonly workspaceRoot: string;
   private readonly hostClient: HarsiHostClient | undefined;
-  private readonly conversationId: ConversationId | undefined;
+  private conversationId: ConversationId | undefined;
   private readonly watchConfig: boolean;
   private readonly themeDebounceMs: number;
   private readonly keymapDebounceMs: number;
@@ -682,6 +686,14 @@ export class HarsiTuiApp {
           } else this.openThemePicker();
           return;
         }
+        if (req.view === "session-changed") {
+          this.switchConversation(req.data as ConversationId);
+          return;
+        }
+        if (req.view === "sessions") {
+          this.openSessionsOverlay();
+          return;
+        }
         if (req.view === "role-picker") {
           this.openRoleSwitcher();
           return;
@@ -772,6 +784,19 @@ export class HarsiTuiApp {
       piHome: this.piHome,
       getStatus: () => this.status,
       getConversationId: () => this.conversationId ?? this.conversation?.conversationId,
+      runTranscriptCommand: (command, args) => {
+        const entries = this.conversation?.entries ?? [];
+        if (command === "copy") {
+          const text = extractLatestAssistantText(entries);
+          if (text === undefined) return "No assistant reply to copy yet.";
+          copyToClipboard(text, this.terminal);
+          return `Copied last reply (${text.length} chars) to clipboard.`;
+        }
+        if (args.length > 1) throw new Error("Usage: /export [path]");
+        const target = resolveExportPath(args[0], this.workspaceRoot);
+        writeFileSync(target, formatTranscriptMarkdown(entries, { workspace: this.workspaceRoot, model: this.status.model, role: this.status.role }), { encoding: "utf8", flag: "wx" });
+        return `Exported transcript (${entries.length} entries) to ${target}.`;
+      },
       viewHooks,
     });
 
@@ -1079,7 +1104,9 @@ export class HarsiTuiApp {
 
       if (
         result.message &&
-        (cmd.canonicalName === "/reasoning" ||
+        (cmd.canonicalName === "/copy" ||
+          cmd.canonicalName === "/export" ||
+          cmd.canonicalName === "/reasoning" ||
           (cmd.canonicalName === "/model" && cmd.args.length > 0) ||
           (cmd.canonicalName === "/role" && cmd.args.length > 0) ||
           cmd.canonicalName === "/rsi" ||
@@ -1412,6 +1439,43 @@ export class HarsiTuiApp {
       void overlay.refreshFromHost();
     }
     return this.openManagedOverlay("model-switcher", overlay, { width: "82%" });
+  }
+
+  private switchConversation(id: ConversationId): void {
+    void this.conversationWatch?.stop();
+    this.conversationId = id;
+    this.conversation = undefined;
+    this.transcript.clearSession();
+    this.transcript.addNotice(`Switched to session ${String(id)}`);
+    if (this.hostClient) {
+      this.conversationWatch = this.hostClient.watchConversation(id, (update) => {
+        if (this.conversationId === id) this.updateConversation(update);
+      });
+      if (this.conversationWatch.value) this.conversation = this.conversationWatch.value;
+    }
+    this.syncComponents();
+    this.renderNow();
+  }
+
+  openSessionsOverlay(): SessionsOverlay {
+    const host = this.hostClient;
+    const overlay = new SessionsOverlay({
+      theme: this.themeManager.theme,
+      list: async () => {
+        if (!host?.listSessions) throw new Error("Session listing is unavailable");
+        return host.listSessions();
+      },
+      onSelect: async (session) => {
+        if (!host?.switchSession) throw new Error("Session switching is unavailable");
+        const result = await host.switchSession(session.id);
+        this.hideOverlay();
+        this.switchConversation(result.conversationId);
+      },
+      onClose: () => this.hideOverlay(),
+      onInvalidate: () => this.renderNow(),
+    });
+    void overlay.refresh();
+    return this.openManagedOverlay("sessions", overlay, { width: "85%" });
   }
 
   openRoleSwitcher(): RoleSwitcherOverlay {
@@ -1977,10 +2041,11 @@ export class HarsiTuiApp {
     }
 
     if (this.conversationId !== undefined) {
+      const watchedId = this.conversationId;
       this.conversationWatch = this.hostClient.watchConversation(
-        this.conversationId,
+        watchedId,
         (update) => {
-          this.updateConversation(update);
+          if (this.conversationId === watchedId) this.updateConversation(update);
         },
       );
       if (this.conversationWatch.value !== undefined) {
