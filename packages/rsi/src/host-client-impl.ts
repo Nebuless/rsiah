@@ -1,0 +1,769 @@
+import { execFile } from "node:child_process";
+import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+import {
+  type AutocompleteIndex,
+  BACKGROUND_CONTEXT,
+  type Context,
+  type ContextPreviewResult,
+  type ConversationId,
+  type CustomProviderCommand,
+  GoalDoc,
+  type Harness,
+  type HarsiHostClient,
+  type HostConversationUpdate,
+  type HostStatusSnapshot,
+  type HostTaskGraphNode,
+  type HostTaskGraphSnapshot,
+  type ModelProfileTier,
+  RsiSessionHarnessDoc,
+  type SimRecordSummary,
+  type SkillManagementCommand,
+  type UsageState,
+  Watch,
+  type WatchHandle,
+} from "@harsi/core";
+import { detectSandboxBackend, parseMarkdownFrontmatter } from "@harsi/guardrails";
+import { synthesizeSkill } from "@harsi/memory";
+import {
+  type CustomProviderConfig,
+  readCustomProvidersConfig,
+  removeCustomProvider,
+  upsertCustomProvider,
+} from "@harsi/providers";
+import { previewContext as computePromptPreview } from "@harsi/repl";
+import { type RolesResolverController } from "@harsi/roles";
+import { type WorkflowsEngine } from "@harsi/workflows";
+import { parseAutonomousSlashCommand } from "./autonomous.js";
+import { type CanaryMonitor } from "./canary.js";
+import { type SimStore } from "./sim-store.js";
+
+const execFileAsync = promisify(execFile);
+
+export interface HarsiHostClientOptions {
+  readonly piHome: string;
+  readonly workspaceDir: string;
+  readonly harness: Harness;
+  readonly simStore: SimStore;
+  readonly canary: CanaryMonitor;
+  readonly roles?: RolesResolverController;
+  readonly workflows?: WorkflowsEngine;
+  readonly activeConversationId?: ConversationId;
+  readonly initialModel?: string;
+  readonly initialModelProfile?: ModelProfileTier;
+  readonly context?: Context;
+  readonly engramTopics?: () => Promise<readonly string[]> | readonly string[];
+  readonly onAutonomousCommand?: (
+    cmd: NonNullable<ReturnType<typeof parseAutonomousSlashCommand>>,
+  ) => Promise<void> | void;
+  readonly onSwitchModel?: (modelId: string) => Promise<void> | void;
+  readonly onOAuthLogin?: (providerId: string) => Promise<void> | void;
+}
+
+function defaultAutocompleteCommands(): readonly string[] {
+  return [
+    "/goal",
+    "/heartbeat",
+    "/autonomous",
+    "/harness diff",
+    "/harness undo",
+    "/rsi pause",
+    "/rsi resume",
+    "/role",
+    "/model",
+    "/context",
+  ];
+}
+
+async function listSkillsFromDisk(
+  piHome: string,
+): Promise<readonly { readonly slug: string; readonly name: string; readonly description: string; readonly filePath: string }[]> {
+  const skillsDir = path.join(piHome, "harness", "skills");
+  let dirs;
+  try {
+    dirs = await readdir(skillsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const out: {
+    readonly slug: string;
+    readonly name: string;
+    readonly description: string;
+    readonly filePath: string;
+  }[] = [];
+
+  for (const entry of dirs) {
+    if (!entry.isDirectory()) {
+      continue;
+    }
+    const skillPath = path.join(skillsDir, entry.name, "SKILL.md");
+    try {
+      const content = await readFile(skillPath, "utf8");
+      const fm = parseMarkdownFrontmatter(content);
+      const name =
+        typeof fm.frontmatter?.name === "string" ? fm.frontmatter.name : entry.name;
+      const description =
+        typeof fm.frontmatter?.description === "string"
+          ? fm.frontmatter.description
+          : "";
+      out.push({ slug: entry.name, name, description, filePath: skillPath });
+    } catch {
+      // Skip unreadable or incomplete skill directories
+    }
+  }
+
+  return out;
+}
+
+async function listRelativeFilesBounded(
+  rootDir: string,
+  limit = 128,
+): Promise<readonly string[]> {
+  const results: string[] = [];
+
+  async function walk(current: string, prefix: string): Promise<void> {
+    if (results.length >= limit) {
+      return;
+    }
+    let entries;
+    try {
+      entries = await readdir(current, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (results.length >= limit) {
+        return;
+      }
+      if (
+        entry.name === ".git" ||
+        entry.name === "node_modules" ||
+        entry.name === "dist"
+      ) {
+        continue;
+      }
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const abs = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        await walk(abs, rel);
+      } else if (entry.isFile()) {
+        results.push(rel);
+      }
+    }
+  }
+
+  await walk(rootDir, "");
+  return results;
+}
+
+async function readHeadSha(harnessDir: string): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: harnessDir,
+    });
+    return stdout.trim() || "uncommitted";
+  } catch {
+    return "uncommitted";
+  }
+}
+
+function sumUsageUsd(usage: UsageState): number {
+  let total = 0;
+  for (const item of Object.values(usage.models)) {
+    total += item.cost.total;
+  }
+  for (const item of Object.values(usage.tools)) {
+    total += item.cost.total;
+  }
+  return total;
+}
+
+function mapTaskGraphStatus(raw: string): HostTaskGraphNode["status"] {
+  if (
+    raw === "pending" ||
+    raw === "running" ||
+    raw === "waiting_checkpoint" ||
+    raw === "completed" ||
+    raw === "failed" ||
+    raw === "stopped"
+  ) {
+    return raw;
+  }
+  if (raw === "waiting" || raw === "paused") {
+    return "waiting_checkpoint";
+  }
+  if (raw === "aborted") {
+    return "stopped";
+  }
+  return "running";
+}
+
+/**
+ * Create a concrete Section 10 `HarsiHostClient` backed by Pi Durable `Harness`,
+ * `WorkflowsEngine`, `RolesResolverController`, `SimStore`, `CanaryMonitor`,
+ * and `@harsi/providers`/`@harsi/memory`.
+ */
+export function createHarsiHostClient(
+  options: HarsiHostClientOptions,
+): HarsiHostClient {
+  const piHome = path.resolve(options.piHome);
+  const workspaceDir = path.resolve(options.workspaceDir);
+  const harnessDir = path.join(piHome, "harness");
+  const ctx = options.context ?? BACKGROUND_CONTEXT;
+
+  let activeConvId: ConversationId =
+    options.activeConversationId ?? (1 as ConversationId);
+  let activeModel = options.initialModel ?? "default";
+  const activeModelProfile: ModelProfileTier =
+    options.initialModelProfile ?? "frontier";
+  const statusSubscribers = new Set<(snap: HostStatusSnapshot) => void>();
+
+  const previewContext = async (
+    convId: ConversationId,
+  ): Promise<ContextPreviewResult> => {
+    const sessionDoc = await options.harness.snapshot(
+      RsiSessionHarnessDoc,
+      convId,
+      ctx,
+    );
+    const goalDoc = await options.harness.snapshot(GoalDoc, convId, ctx);
+    const activeRole = options.roles
+      ? await options.roles.getActiveRole(convId)
+      : undefined;
+
+    const goalStatus: "idle" | "active" | "completed" | "stopped" =
+      goalDoc?.status === "blocked"
+        ? "stopped"
+        : (goalDoc?.status ?? "idle");
+
+    return computePromptPreview({
+      piHome,
+      conversationId: convId,
+      modelProfile: activeModelProfile,
+      ...(activeRole !== undefined ? { roleBody: activeRole.body } : {}),
+      ...(sessionDoc?.tier1OverlayNotes !== undefined
+        ? { tier1OverlayNotes: sessionDoc.tier1OverlayNotes }
+        : {}),
+      ...(goalDoc?.activeGoal !== undefined
+        ? { activeGoal: goalDoc.activeGoal }
+        : {}),
+      goalStatus,
+    });
+  };
+
+  const buildStatusSnapshot = async (): Promise<HostStatusSnapshot> => {
+    const sessionDoc = await options.harness.snapshot(
+      RsiSessionHarnessDoc,
+      activeConvId,
+      ctx,
+    );
+    const activeRole = options.roles
+      ? await options.roles.getActiveRole(activeConvId)
+      : undefined;
+    const usage = await options.harness.usage(ctx);
+    const harnessSha =
+      sessionDoc?.activeCommitSha ?? (await readHeadSha(harnessDir));
+    const backend = await detectSandboxBackend();
+    const preview = await previewContext(activeConvId);
+
+    return {
+      role: activeRole?.name ?? "developer",
+      model: activeModel,
+      modelProfile: activeModelProfile,
+      harnessSha,
+      sessionOverlayCount: sessionDoc?.tier1OverlayNotes.length ?? 0,
+      sandboxMode: backend === "none" ? "disabled" : "enforced",
+      rsiPaused: options.canary.isRsiPaused(),
+      usageUsd: sumUsageUsd(usage),
+      contextTokens: preview.totalTokens,
+      diagnostics: options.canary.isRsiPaused() ? ["RSI paused"] : [],
+    };
+  };
+
+  const emitStatus = async (): Promise<void> => {
+    if (statusSubscribers.size === 0) {
+      return;
+    }
+    const snap = await buildStatusSnapshot();
+    for (const listener of statusSubscribers) {
+      listener(snap);
+    }
+  };
+
+  const watchConversation = (
+    convId: ConversationId,
+    onUpdate: (update: HostConversationUpdate) => void,
+  ): WatchHandle<HostConversationUpdate> => {
+    activeConvId = convId;
+    const initial: HostConversationUpdate = {
+      conversationId: convId,
+      entries: [],
+      nestedTools: [],
+    };
+
+    let stopped = false;
+    let underlying: WatchHandle<unknown> | null = null;
+    const watch = new Watch<HostConversationUpdate>(
+      initial,
+      () => {
+        stopped = true;
+        if (underlying) {
+          void underlying.stop();
+          underlying = null;
+        }
+      },
+      () => undefined,
+    );
+
+    watch.start(async (call) => {
+      if (call.kind === "value") {
+        onUpdate(call.value);
+      }
+    });
+
+    void (async () => {
+      const conv = await options.harness.conversation(convId, ctx);
+      if (!conv || stopped) {
+        return;
+      }
+      const rawWatch = await conv.watch(ctx);
+      underlying = rawWatch as WatchHandle<unknown>;
+      rawWatch.start(async (call, callCtx) => {
+        if (stopped || call.kind !== "value") {
+          return;
+        }
+        const page = await conv.entries({ order: "ascending" }, 100, undefined, callCtx);
+        const update: HostConversationUpdate = {
+          conversationId: convId,
+          entries: page.items.map((entry) => ({
+            id: entry.id,
+            ...(entry.model?.[0] !== undefined ? { message: entry.model[0] } : {}),
+          })),
+          nestedTools: [],
+        };
+        watch.advance(
+          { kind: "value", value: update, ops: [], retired: false },
+          callCtx,
+        );
+      });
+    })();
+
+    return watch;
+  };
+
+  const watchTaskGraph = (
+    onUpdate: (graph: HostTaskGraphSnapshot) => void,
+  ): WatchHandle<HostTaskGraphSnapshot> => {
+    const initial: HostTaskGraphSnapshot = { nodes: [] };
+    let stopped = false;
+    let rawWatch: WatchHandle<unknown> | null = null;
+
+    const watch = new Watch<HostTaskGraphSnapshot>(
+      initial,
+      () => {
+        stopped = true;
+        if (rawWatch) {
+          void rawWatch.stop();
+          rawWatch = null;
+        }
+      },
+      () => undefined,
+    );
+
+    watch.start(async (call) => {
+      if (call.kind === "value") {
+        onUpdate(call.value);
+      }
+    });
+
+    void (async () => {
+      const graphWatch = await options.harness.watchTaskGraph(ctx);
+      if (stopped) {
+        await graphWatch.stop();
+        return;
+      }
+      rawWatch = graphWatch as WatchHandle<unknown>;
+      graphWatch.start(async (call, callCtx) => {
+        if (stopped || call.kind !== "value") {
+          return;
+        }
+        const nodes: HostTaskGraphNode[] = Object.values(call.value.tasks).map(
+          (taskRec) => ({
+            id: String(taskRec.id),
+            kind: "subagent",
+            label: taskRec.kind,
+            status: mapTaskGraphStatus(taskRec.state.status),
+            startedAt: Date.now(),
+          }),
+        );
+        const snap: HostTaskGraphSnapshot = { nodes };
+        watch.advance(
+          { kind: "value", value: snap, ops: [], retired: false },
+          callCtx,
+        );
+      });
+    })();
+
+    return watch;
+  };
+
+  const watchStatus = (
+    onUpdate: (status: HostStatusSnapshot) => void,
+  ): WatchHandle<HostStatusSnapshot> => {
+    const initial: HostStatusSnapshot = {
+      role: "developer",
+      model: activeModel,
+      modelProfile: activeModelProfile,
+      harnessSha: "uncommitted",
+      sessionOverlayCount: 0,
+      sandboxMode: "enforced",
+      rsiPaused: options.canary.isRsiPaused(),
+      usageUsd: 0,
+      contextTokens: 0,
+      diagnostics: [],
+    };
+
+    let stopped = false;
+    const listener = (snap: HostStatusSnapshot): void => {
+      if (stopped) {
+        return;
+      }
+      watch.advance(
+        { kind: "value", value: snap, ops: [], retired: false },
+        ctx,
+      );
+    };
+
+    const watch = new Watch<HostStatusSnapshot>(
+      initial,
+      () => {
+        stopped = true;
+        statusSubscribers.delete(listener);
+      },
+      () => undefined,
+    );
+
+    watch.start(async (call) => {
+      if (call.kind === "value") {
+        onUpdate(call.value);
+      }
+    });
+
+    statusSubscribers.add(listener);
+    void emitStatus();
+    return watch;
+  };
+
+  const submitPrompt = async (rawInput: string): Promise<void> => {
+    const trimmed = rawInput.trim();
+    if (!trimmed) {
+      return;
+    }
+
+    if (trimmed === "/rsi pause") {
+      await setRsiPaused(true);
+      return;
+    }
+    if (trimmed === "/rsi resume") {
+      await setRsiPaused(false);
+      return;
+    }
+    if (trimmed === "/harness undo") {
+      await undoLastHarnessEdit(true);
+      return;
+    }
+    if (trimmed.startsWith("/role ")) {
+      await switchRole(trimmed.slice("/role ".length).trim());
+      return;
+    }
+    if (trimmed.startsWith("/model ")) {
+      await switchModel(trimmed.slice("/model ".length).trim());
+      return;
+    }
+
+    const parsedAuto = parseAutonomousSlashCommand(trimmed);
+    if (parsedAuto) {
+      if (parsedAuto.kind === "goal_set" || parsedAuto.kind === "goal_clear") {
+        const conv = await options.harness.conversation(activeConvId, ctx);
+        if (conv) {
+          await conv.commit(async (tx) => {
+            const doc = await tx.doc(GoalDoc, activeConvId);
+            if (parsedAuto.kind === "goal_set") {
+              doc.activeGoal = parsedAuto.goal;
+              doc.status = "active";
+            } else {
+              doc.activeGoal = null;
+              doc.status = "idle";
+            }
+            doc.updatedAt = Date.now();
+            return undefined;
+          }, ctx);
+        }
+      }
+      if (options.onAutonomousCommand) {
+        await options.onAutonomousCommand(parsedAuto);
+      }
+      await emitStatus();
+      return;
+    }
+
+    const conv = await options.harness.conversation(activeConvId, ctx);
+    if (!conv) {
+      throw new Error(`Active conversation '${String(activeConvId)}' not found`);
+    }
+    await conv.submit(
+      {
+        type: "input",
+        content: [{ type: "text", text: trimmed }],
+      },
+      ctx,
+    );
+    await emitStatus();
+  };
+
+  const switchModel = async (id: string): Promise<void> => {
+    activeModel = id;
+    if (options.onSwitchModel) {
+      await options.onSwitchModel(id);
+    }
+    const conv = await options.harness.conversation(activeConvId, ctx);
+    if (conv) {
+      const slash = id.indexOf("/");
+      if (slash > 0 && slash < id.length - 1) {
+        await conv.configure(
+          {
+            model: {
+              provider: id.slice(0, slash),
+              modelId: id.slice(slash + 1),
+            },
+          },
+          ctx,
+        );
+      }
+    }
+    await emitStatus();
+  };
+
+  const switchRole = async (name: string): Promise<void> => {
+    if (options.roles) {
+      await options.roles.setActiveRole(activeConvId, name);
+    }
+    await emitStatus();
+  };
+
+  const resolveCheckpoint = async (
+    runId: string,
+    stepKey: string,
+    decision: "approve" | "reject" | "edit",
+  ): Promise<void> => {
+    if (!options.workflows) {
+      throw new Error("WorkflowsEngine is not attached to HostClient");
+    }
+    await options.workflows.resolveCheckpoint(runId, stepKey, {
+      decision,
+    });
+    await emitStatus();
+  };
+
+  const steerSubagent = async (id: string, msg: string): Promise<void> => {
+    const conv = await options.harness.conversation(Number(id) as ConversationId, ctx);
+    if (!conv) {
+      throw new Error(`Subagent conversation '${id}' not found`);
+    }
+    await conv.submit(
+      {
+        type: "input",
+        content: [{ type: "text", text: msg }],
+      },
+      ctx,
+    );
+  };
+
+  const stopSubagent = async (id: string): Promise<void> => {
+    const conv = await options.harness.conversation(Number(id) as ConversationId, ctx);
+    if (conv) {
+      await conv.abort(ctx);
+    }
+  };
+
+  const retrySubagent = async (id: string): Promise<void> => {
+    const conv = await options.harness.conversation(Number(id) as ConversationId, ctx);
+    if (!conv) {
+      throw new Error(`Subagent conversation '${id}' not found`);
+    }
+    await conv.submit(
+      {
+        type: "input",
+        content: [{ type: "text", text: "Retry previous step." }],
+      },
+      ctx,
+    );
+  };
+
+  const getHarnessDiff = async (): Promise<string> => {
+    return options.canary.getHarnessDiff();
+  };
+
+  const undoLastHarnessEdit = async (logToSim: boolean): Promise<void> => {
+    await options.canary.undoLastHarnessEdit(logToSim);
+    await emitStatus();
+  };
+
+  const setRsiPaused = async (paused: boolean): Promise<void> => {
+    options.canary.setRsiPaused(paused);
+    await emitStatus();
+  };
+
+  const listSimRecords = async (
+    rootCauseId?: string,
+  ): Promise<readonly SimRecordSummary[]> => {
+    const records = await options.simStore.listRecords(
+      rootCauseId !== undefined ? { rootCauseId } : undefined,
+    );
+    return records.map((rec) => options.simStore.toSummary(rec));
+  };
+
+  const getAutocompleteIndex = async (): Promise<AutocompleteIndex> => {
+    const skills = await listSkillsFromDisk(piHome);
+    const roles = options.roles
+      ? (await options.roles.listRoles()).map((r) => r.name)
+      : ["scout", "researcher", "oracle", "developer", "reviewer"];
+    const workflows = ["rsiOptimize"];
+    const workspaceFiles = await listRelativeFilesBounded(workspaceDir, 128);
+    const engramTopics = options.engramTopics
+      ? await options.engramTopics()
+      : [];
+
+    return {
+      commands: defaultAutocompleteCommands(),
+      workflows,
+      skills: skills.map((s) => s.slug),
+      roles,
+      workspaceFiles,
+      engramTopics,
+    };
+  };
+
+  const manageCustomProviders = async (
+    command: CustomProviderCommand,
+  ): Promise<Readonly<Record<string, unknown>>> => {
+    if (command.action === "list") {
+      const cfg = await readCustomProvidersConfig(piHome);
+      return {
+        providers: cfg.providers.map((p) => p.slug),
+        config: cfg,
+      };
+    }
+    if (command.action === "remove") {
+      if (!command.slug) {
+        throw new Error("manageCustomProviders remove requires slug");
+      }
+      await removeCustomProvider(piHome, command.slug);
+      const cfg = await readCustomProvidersConfig(piHome);
+      return { ok: true, removed: command.slug, providers: cfg.providers.map((p) => p.slug) };
+    }
+    if (command.action === "upsert") {
+      if (!command.slug || !command.payload) {
+        throw new Error("manageCustomProviders upsert requires slug and payload");
+      }
+      const baseUrl = String(command.payload.baseUrl ?? "");
+      const protocol =
+        command.payload.protocol === "anthropic-messages"
+          ? "anthropic-messages"
+          : "openai-completions";
+      const rawModels = Array.isArray(command.payload.models)
+        ? command.payload.models
+        : [];
+      const models = rawModels.map((m) =>
+        typeof m === "string"
+          ? { id: m }
+          : { id: String((m as { id?: unknown }).id ?? "default") },
+      );
+      const providerCfg: CustomProviderConfig = {
+        slug: command.slug,
+        name: String(command.payload.name ?? command.slug),
+        protocol,
+        baseUrl,
+        models,
+        ...(typeof command.payload.envVar === "string"
+          ? { envVar: command.payload.envVar }
+          : {}),
+      };
+      const saved = await upsertCustomProvider(piHome, providerCfg);
+      return { ok: true, slug: saved.slug, provider: saved };
+    }
+    const cfg = await readCustomProvidersConfig(piHome);
+    return { ok: true, synced: cfg.providers.length };
+  };
+
+  const manageSkills = async (
+    command: SkillManagementCommand,
+  ): Promise<Readonly<Record<string, unknown>>> => {
+    const catalog = await listSkillsFromDisk(piHome);
+    if (command.action === "list") {
+      return {
+        skills: catalog.map((s) => ({
+          slug: s.slug,
+          name: s.name,
+          description: s.description,
+          path: s.filePath,
+        })),
+      };
+    }
+    if (command.action === "inspect") {
+      const found = catalog.find((s) => s.slug === command.slug);
+      if (!found) {
+        return { found: false, slug: command.slug ?? null };
+      }
+      const content = await readFile(found.filePath, "utf8");
+      return { found: true, slug: found.slug, content, path: found.filePath };
+    }
+    if (command.action === "install") {
+      if (!command.slug || !command.source) {
+        throw new Error("manageSkills install requires slug and source");
+      }
+      const res = await synthesizeSkill({
+        piHome,
+        slug: command.slug,
+        title: command.slug,
+        content: command.source,
+      });
+      return { ok: res.written, ...res };
+    }
+    return { ok: false, action: command.action };
+  };
+
+  const runOAuthLogin = async (providerId: string): Promise<void> => {
+    if (options.onOAuthLogin) {
+      await options.onOAuthLogin(providerId);
+      return;
+    }
+    throw new Error(
+      `OAuth login for '${providerId}' requires interactive host callback`,
+    );
+  };
+
+  return {
+    watchConversation,
+    watchTaskGraph,
+    watchStatus,
+    submitPrompt,
+    switchModel,
+    switchRole,
+    resolveCheckpoint,
+    steerSubagent,
+    stopSubagent,
+    retrySubagent,
+    getHarnessDiff,
+    undoLastHarnessEdit,
+    setRsiPaused,
+    previewContext,
+    listSimRecords,
+    getAutocompleteIndex,
+    manageCustomProviders,
+    manageSkills,
+    runOAuthLogin,
+  };
+}

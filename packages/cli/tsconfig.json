@@ -10,6 +10,9 @@
     { "path": "../guardrails" },
     { "path": "../memory" },
     { "path": "../providers" },
-    { "path": "../repl" }
+    { "path": "../repl" },
+    { "path": "../roles" },
+    { "path": "../rsi" },
+    { "path": "../workflows" }
   ]
 }

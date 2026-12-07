@@ -12,6 +12,12 @@
     }
   },
   "dependencies": {
-    "@harsi/core": "0.1.0"
+    "@harsi/core": "0.1.0",
+    "@harsi/guardrails": "0.1.0",
+    "@harsi/memory": "0.1.0",
+    "@harsi/providers": "0.1.0",
+    "@harsi/repl": "0.1.0",
+    "@harsi/roles": "0.1.0",
+    "@harsi/workflows": "0.1.0"
   }
 }
