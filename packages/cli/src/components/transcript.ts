@@ -1,0 +1,681 @@
+import type {
+  AssistantMessage,
+  HostConversationUpdate,
+  HostStatusSnapshot,
+  Message,
+  NestedToolCallRecord,
+  ToolCall,
+  ToolResultMessage,
+} from "@harsi/core";
+import type { TuiSlotRegistry } from "../slots/registry.js";
+import type { ResolvedTheme } from "../theme/loader.js";
+import {
+  truncateToWidth,
+  wrapTextWithAnsi,
+  type Component,
+} from "../tui-adapter.js";
+import {
+  ReplCard,
+  type ReplCardData,
+  type ReplCardMode,
+  type ReplNestedToolEvent,
+} from "./repl-card.js";
+
+export interface TranscriptItemUser {
+  readonly kind: "user";
+  readonly id: string;
+  readonly text: string;
+}
+
+export interface TranscriptItemAssistantText {
+  readonly kind: "assistantText";
+  readonly id: string;
+  readonly text: string;
+  readonly streaming?: boolean;
+}
+
+export interface TranscriptItemThinking {
+  readonly kind: "thinking";
+  readonly id: string;
+  readonly text: string;
+}
+
+export interface TranscriptItemSystem {
+  readonly kind: "system";
+  readonly id: string;
+  readonly text: string;
+}
+
+export interface TranscriptItemCard {
+  readonly kind: "card";
+  readonly id: string;
+  readonly card: ReplCard;
+}
+
+export type TranscriptItem =
+  | TranscriptItemUser
+  | TranscriptItemAssistantText
+  | TranscriptItemThinking
+  | TranscriptItemSystem
+  | TranscriptItemCard;
+
+function asRecord(value: unknown): Readonly<Record<string, unknown>> | undefined {
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    return value as Readonly<Record<string, unknown>>;
+  }
+  return undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function asBoolean(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function extractMessageText(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  const parts: string[] = [];
+  for (const part of content) {
+    if (typeof part === "object" && part !== null) {
+      const rec = part as Readonly<Record<string, unknown>>;
+      if (rec.type === "text" && typeof rec.text === "string") {
+        parts.push(rec.text);
+      } else if (rec.type === "image") {
+        parts.push("[image]");
+      }
+    }
+  }
+  return parts.join("\n");
+}
+
+function mapNestedRecord(record: NestedToolCallRecord): ReplNestedToolEvent {
+  return {
+    id: record.id,
+    name: record.name,
+    status: record.status,
+    ...(record.arguments !== undefined ? { arguments: record.arguments } : {}),
+    ...(record.durationMs !== undefined ? { durationMs: record.durationMs } : {}),
+    ...(record.error !== undefined ? { error: record.error } : {}),
+  };
+}
+
+function mapLiveNestedTool(tool: {
+  readonly callId: string;
+  readonly name: string;
+  readonly status: string;
+}): ReplNestedToolEvent {
+  const status: ReplNestedToolEvent["status"] =
+    tool.status === "ok" || tool.status === "completed"
+      ? "ok"
+      : tool.status === "error" || tool.status === "failed"
+        ? "error"
+        : tool.status === "unfinished"
+          ? "unfinished"
+          : "running";
+  return {
+    id: tool.callId,
+    name: tool.name,
+    status,
+  };
+}
+
+function buildCardDataFromToolCall(
+  id: string,
+  toolCall: ToolCall | undefined,
+  toolResult: ToolResultMessage | undefined,
+  liveNested: readonly ReplNestedToolEvent[],
+): ReplCardData {
+  const toolName = toolCall?.name ?? toolResult?.toolName ?? "tool";
+  const argsObj = toolCall?.arguments;
+  const detailsRec = asRecord(toolResult?.details);
+  const resultText = toolResult ? extractMessageText(toolResult.content) : undefined;
+
+  const status: ReplCardData["status"] =
+    toolResult === undefined
+      ? "running"
+      : toolResult.isError
+        ? "error"
+        : "ok";
+
+  const code =
+    asString(argsObj?.code) ??
+    (toolName === "repl_exec" && argsObj ? JSON.stringify(argsObj, null, 2) : undefined);
+
+  const stdout =
+    asString(detailsRec?.stdout) ??
+    (toolName !== "repl_exec" ? resultText : undefined);
+  const stderr = asString(detailsRec?.stderr);
+  const resultRepr = asString(detailsRec?.resultRepr);
+  const cell = asNumber(detailsRec?.cell);
+  const truncated = asBoolean(detailsRec?.truncated);
+  const durationMs =
+    toolResult?.durationMs ?? asNumber(detailsRec?.durationMs);
+  const diffText =
+    asString(detailsRec?.diff) ?? asString(argsObj?.diff);
+  const spilloverPreview =
+    asString(detailsRec?.spilloverPreview) ??
+    asString(detailsRec?.lastOutPreview) ??
+    asString(detailsRec?._last_out);
+
+  const recordedNested = (toolResult?.nestedCalls?.calls ?? []).map(mapNestedRecord);
+  const nestedCalls =
+    recordedNested.length > 0
+      ? recordedNested
+      : toolResult === undefined
+        ? liveNested
+        : [];
+
+  return {
+    id,
+    ...(toolCall?.id ?? toolResult?.toolCallId
+      ? { toolCallId: toolCall?.id ?? toolResult?.toolCallId }
+      : {}),
+    toolName,
+    status,
+    ...(code !== undefined ? { code } : {}),
+    ...(stdout !== undefined ? { stdout } : {}),
+    ...(stderr !== undefined ? { stderr } : {}),
+    ...(resultRepr !== undefined ? { resultRepr } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(cell !== undefined ? { cell } : {}),
+    ...(truncated !== undefined ? { truncated } : {}),
+    ...(spilloverPreview !== undefined ? { spilloverPreview } : {}),
+    ...(diffText !== undefined ? { diffText } : {}),
+    ...(argsObj !== undefined ? { args: argsObj } : {}),
+    ...(toolResult !== undefined
+      ? { result: toolResult.details ?? resultText }
+      : {}),
+    ...(toolResult !== undefined ? { isError: toolResult.isError } : {}),
+    ...(nestedCalls.length > 0 ? { nestedCalls } : {}),
+  };
+}
+
+/**
+ * Lightweight ANSI Markdown formatter for assistant transcript text.
+ */
+export function formatMarkdownLines(
+  text: string,
+  width: number,
+  theme: ResolvedTheme,
+): string[] {
+  if (width <= 0) {
+    return [];
+  }
+  const out: string[] = [];
+  const rawLines = text.split(/\r?\n/);
+  let inCodeFence = false;
+
+  for (const raw of rawLines) {
+    const trimmed = raw.trimStart();
+    if (trimmed.startsWith("```")) {
+      inCodeFence = !inCodeFence;
+      out.push(truncateToWidth(theme.fg("replCardAccent", raw), width));
+      continue;
+    }
+
+    if (inCodeFence) {
+      for (const wrapped of wrapTextWithAnsi(
+        theme.fg("replCardAccent", `  ${raw}`),
+        width,
+      )) {
+        out.push(truncateToWidth(wrapped, width));
+      }
+      continue;
+    }
+
+    let styled = raw;
+    if (/^#{1,6}\s+/.test(trimmed)) {
+      styled = theme.fg("replCardAccent", raw, { bold: true });
+    } else if (/^[-*]\s+/.test(trimmed)) {
+      const idx = raw.indexOf(trimmed[0] ?? "-");
+      const indent = raw.slice(0, idx);
+      const rest = raw.slice(idx + 2);
+      styled = `${indent}${theme.fg("replCardAccent", "•")} ${rest}`;
+    } else {
+      // Highlight inline `code` spans cleanly without touching ANSI escapes.
+      styled = raw.replace(/`([^`]+)`/g, (_m, code: string) =>
+        theme.fg("replCardAccent", code),
+      );
+    }
+
+    const wrapped = wrapTextWithAnsi(styled, width);
+    if (wrapped.length === 0) {
+      out.push("");
+    } else {
+      for (const line of wrapped) {
+        out.push(truncateToWidth(line, width));
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Scrollable-friendly Main Chat transcript renderer that turns `HostConversationUpdate`
+ * into user prompts, Markdown assistant blocks, and focusable `ReplCard` actions.
+ */
+export class TranscriptView implements Component {
+  private conversation: HostConversationUpdate | undefined;
+  private status: HostStatusSnapshot | undefined;
+  private theme: ResolvedTheme;
+  private readonly slots: TuiSlotRegistry;
+
+  private items: TranscriptItem[] = [];
+  private cards: ReplCard[] = [];
+  private readonly cardModes = new Map<string, ReplCardMode>();
+  private focusedCardId: string | undefined;
+  private focusedCardIndex = -1;
+
+  constructor(options: {
+    readonly theme: ResolvedTheme;
+    readonly slots: TuiSlotRegistry;
+    readonly status?: HostStatusSnapshot;
+    readonly conversation?: HostConversationUpdate;
+  }) {
+    this.theme = options.theme;
+    this.slots = options.slots;
+    this.status = options.status;
+    this.conversation = options.conversation;
+    this.rebuild();
+  }
+
+  update(next: {
+    readonly conversation?: HostConversationUpdate;
+    readonly status?: HostStatusSnapshot;
+    readonly theme?: ResolvedTheme;
+  }): void {
+    if (next.conversation !== undefined) {
+      this.conversation = next.conversation;
+    }
+    if (next.status !== undefined) {
+      this.status = next.status;
+    }
+    if (next.theme !== undefined) {
+      this.theme = next.theme;
+    }
+    this.rebuild();
+  }
+
+  getItems(): readonly TranscriptItem[] {
+    return this.items;
+  }
+
+  getCards(): readonly ReplCard[] {
+    return this.cards;
+  }
+
+  getFocusedCardIndex(): number {
+    return this.focusedCardIndex;
+  }
+
+  getFocusedCard(): ReplCard | undefined {
+    if (this.focusedCardIndex < 0 || this.focusedCardIndex >= this.cards.length) {
+      return undefined;
+    }
+    return this.cards[this.focusedCardIndex];
+  }
+
+  focusCard(index: number): boolean {
+    if (index < 0 || index >= this.cards.length) {
+      return false;
+    }
+    for (let i = 0; i < this.cards.length; i += 1) {
+      const card = this.cards[i];
+      if (card) {
+        card.focused = i === index;
+      }
+    }
+    this.focusedCardIndex = index;
+    this.focusedCardId = this.cards[index]?.id;
+    return true;
+  }
+
+  focusLastCard(): boolean {
+    if (this.cards.length === 0) {
+      return false;
+    }
+    return this.focusCard(this.cards.length - 1);
+  }
+
+  focusNextCard(): boolean {
+    if (this.cards.length === 0) {
+      return false;
+    }
+    if (this.focusedCardIndex < 0) {
+      return this.focusCard(0);
+    }
+    const next = (this.focusedCardIndex + 1) % this.cards.length;
+    return this.focusCard(next);
+  }
+
+  focusPreviousCard(): boolean {
+    if (this.cards.length === 0) {
+      return false;
+    }
+    if (this.focusedCardIndex < 0) {
+      return this.focusCard(this.cards.length - 1);
+    }
+    const prev = (this.focusedCardIndex - 1 + this.cards.length) % this.cards.length;
+    return this.focusCard(prev);
+  }
+
+  clearCardFocus(): void {
+    for (const card of this.cards) {
+      card.focused = false;
+    }
+    this.focusedCardIndex = -1;
+    this.focusedCardId = undefined;
+  }
+
+  toggleFocusedCardMode(target: Exclude<ReplCardMode, "collapsed">): boolean {
+    const card = this.getFocusedCard();
+    if (!card) {
+      return false;
+    }
+    const nextMode = card.toggleMode(target);
+    this.cardModes.set(card.id, nextMode);
+    return true;
+  }
+
+  setCardMode(index: number, mode: ReplCardMode): boolean {
+    const card = this.cards[index];
+    if (!card) {
+      return false;
+    }
+    card.setMode(mode);
+    this.cardModes.set(card.id, mode);
+    return true;
+  }
+
+  tickSpinners(): boolean {
+    let changed = false;
+    for (const card of this.cards) {
+      if (card.tickSpinner()) {
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  invalidate(): void {
+    for (const card of this.cards) {
+      card.invalidate();
+    }
+  }
+
+  render(width: number): string[] {
+    if (width <= 0) {
+      return [];
+    }
+
+    const lines: string[] = [];
+    const conv = this.conversation;
+
+    if (
+      this.items.length === 0 &&
+      (!conv?.streamingText || conv.streamingText.length === 0)
+    ) {
+      const role = this.status?.role ?? "default";
+      lines.push(
+        truncateToWidth(
+          this.theme.fg("replCardAccent", `harsi (${role})`, { bold: true }),
+          width,
+        ),
+      );
+      lines.push(
+        truncateToWidth(
+          this.theme.fg(
+            "footerText",
+            "Ctrl+K command palette  |  Ctrl+A checkpoints  |  Type / for commands, @ for files",
+          ),
+          width,
+        ),
+      );
+      return lines;
+    }
+
+    for (const item of this.items) {
+      if (item.kind === "user") {
+        const prefix = this.theme.fg("footerText", "you>", { bold: true });
+        const wrapped = wrapTextWithAnsi(`${prefix} ${item.text}`, width);
+        for (const line of wrapped) {
+          lines.push(truncateToWidth(line, width));
+        }
+      } else if (item.kind === "system") {
+        lines.push(
+          truncateToWidth(
+            this.theme.fg("footerText", `[system] ${item.text}`),
+            width,
+          ),
+        );
+      } else if (item.kind === "thinking") {
+        lines.push(
+          truncateToWidth(
+            this.theme.fg("footerText", `thinking: ${item.text}`),
+            width,
+          ),
+        );
+      } else if (item.kind === "assistantText") {
+        const prefix = this.theme.fg("replCardAccent", "assistant>", {
+          bold: true,
+        });
+        const mdLines = formatMarkdownLines(item.text, Math.max(1, width - 2), this.theme);
+        if (mdLines.length > 0) {
+          lines.push(truncateToWidth(`${prefix} ${mdLines[0] ?? ""}`, width));
+          for (let i = 1; i < mdLines.length; i += 1) {
+            lines.push(truncateToWidth(`  ${mdLines[i] ?? ""}`, width));
+          }
+        }
+      } else if (item.kind === "card") {
+        lines.push(...item.card.render(width));
+      }
+    }
+
+    if (conv?.streamingText && conv.streamingText.length > 0) {
+      const prefix = this.theme.fg("replCardAccent", "assistant>", {
+        bold: true,
+      });
+      const mdLines = formatMarkdownLines(
+        conv.streamingText,
+        Math.max(1, width - 2),
+        this.theme,
+      );
+      if (mdLines.length > 0) {
+        lines.push(truncateToWidth(`${prefix} ${mdLines[0] ?? ""}`, width));
+        for (let i = 1; i < mdLines.length; i += 1) {
+          lines.push(truncateToWidth(`  ${mdLines[i] ?? ""}`, width));
+        }
+      }
+    }
+
+    return lines;
+  }
+
+  private rebuild(): void {
+    const conv = this.conversation;
+    const prevCardsById = new Map<string, ReplCard>();
+    for (const card of this.cards) {
+      prevCardsById.set(card.id, card);
+      this.cardModes.set(card.id, card.getMode());
+    }
+
+    const nextItems: TranscriptItem[] = [];
+    const nextCards: ReplCard[] = [];
+
+    if (!conv) {
+      this.items = nextItems;
+      this.cards = nextCards;
+      this.focusedCardIndex = -1;
+      return;
+    }
+
+    // Index tool results by toolCallId so assistant toolCalls can pair with them.
+    const toolResultsByCallId = new Map<string, ToolResultMessage>();
+    const consumedToolResultIds = new Set<string>();
+    for (const entry of conv.entries) {
+      const msg = entry.message;
+      if (msg && msg.role === "toolResult") {
+        toolResultsByCallId.set(msg.toolCallId, msg);
+      }
+    }
+
+    const liveNested = conv.nestedTools.map(mapLiveNestedTool);
+    let attachedLiveNested = false;
+
+    const createOrUpdateCard = (data: ReplCardData): ReplCard => {
+      const existing = prevCardsById.get(data.id);
+      const savedMode = this.cardModes.get(data.id) ?? "collapsed";
+      if (existing) {
+        existing.update({
+          data,
+          theme: this.theme,
+          mode: savedMode,
+        });
+        return existing;
+      }
+      const created = new ReplCard(data, this.theme, this.slots, savedMode);
+      return created;
+    };
+
+    for (const entry of conv.entries) {
+      const msg: Message | undefined = entry.message;
+      const entryId = String(entry.id);
+      if (!msg) {
+        continue;
+      }
+
+      if (msg.role === "user") {
+        nextItems.push({
+          kind: "user",
+          id: `user:${entryId}`,
+          text: extractMessageText(msg.content),
+        });
+        continue;
+      }
+
+      if (msg.role === "system") {
+        const text = extractMessageText(msg.content);
+        if (text.trim().length > 0) {
+          nextItems.push({
+            kind: "system",
+            id: `sys:${entryId}`,
+            text,
+          });
+        }
+        continue;
+      }
+
+      if (msg.role === "assistant") {
+        const assistant = msg as AssistantMessage;
+        let partIndex = 0;
+        for (const part of assistant.content) {
+          partIndex += 1;
+          if (part.type === "text" && part.text.length > 0) {
+            nextItems.push({
+              kind: "assistantText",
+              id: `asst:${entryId}:${partIndex}`,
+              text: part.text,
+            });
+          } else if (part.type === "thinking" && part.thinking.length > 0 && !part.redacted) {
+            nextItems.push({
+              kind: "thinking",
+              id: `think:${entryId}:${partIndex}`,
+              text: part.thinking,
+            });
+          } else if (part.type === "toolCall") {
+            const pairedResult = toolResultsByCallId.get(part.id);
+            if (pairedResult) {
+              consumedToolResultIds.add(pairedResult.toolCallId);
+            }
+            const shouldAttachLive =
+              pairedResult === undefined &&
+              !attachedLiveNested &&
+              liveNested.length > 0;
+            if (shouldAttachLive) {
+              attachedLiveNested = true;
+            }
+            const cardData = buildCardDataFromToolCall(
+              `call:${part.id}`,
+              part,
+              pairedResult,
+              shouldAttachLive ? liveNested : [],
+            );
+            const card = createOrUpdateCard(cardData);
+            nextCards.push(card);
+            nextItems.push({
+              kind: "card",
+              id: card.id,
+              card,
+            });
+          }
+        }
+        continue;
+      }
+
+      if (msg.role === "toolResult") {
+        if (consumedToolResultIds.has(msg.toolCallId)) {
+          continue;
+        }
+        const cardData = buildCardDataFromToolCall(
+          `result:${msg.toolCallId || entryId}`,
+          undefined,
+          msg,
+          [],
+        );
+        const card = createOrUpdateCard(cardData);
+        nextCards.push(card);
+        nextItems.push({
+          kind: "card",
+          id: card.id,
+          card,
+        });
+      }
+    }
+
+    if (liveNested.length > 0 && !attachedLiveNested) {
+      const liveCard = createOrUpdateCard({
+        id: "live:nested",
+        toolName: "repl_exec",
+        status: liveNested.some((n) => n.status === "error")
+          ? "error"
+          : liveNested.every((n) => n.status === "ok")
+            ? "ok"
+            : "running",
+        nestedCalls: liveNested,
+      });
+      nextCards.push(liveCard);
+      nextItems.push({
+        kind: "card",
+        id: liveCard.id,
+        card: liveCard,
+      });
+    }
+
+    this.items = nextItems;
+    this.cards = nextCards;
+
+    if (this.focusedCardId !== undefined) {
+      const idx = this.cards.findIndex((c) => c.id === this.focusedCardId);
+      if (idx >= 0) {
+        this.focusCard(idx);
+      } else {
+        this.focusedCardIndex = -1;
+        this.focusedCardId = undefined;
+      }
+    } else {
+      this.focusedCardIndex = -1;
+    }
+  }
+}

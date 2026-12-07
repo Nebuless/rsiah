@@ -183,6 +183,10 @@ export class TuiSlotRegistry {
     return this.getToolRenderers(toolName)[0];
   }
 
+  findToolRenderer(toolName: string): ToolRendererSpec | undefined {
+    return this.getToolRenderer(toolName);
+  }
+
   getSlashCommands(): readonly SlashCommandSpec[] {
     return [...this.slashCommands.values()]
       .sort(compareEntries)
@@ -191,7 +195,10 @@ export class TuiSlotRegistry {
 
   getSlashCommand(name: string): SlashCommandSpec | undefined {
     const normalized = name.startsWith("/") ? name.slice(1) : name;
-    return this.getSlashCommands().find((cmd) => cmd.name === normalized);
+    return this.getSlashCommands().find((cmd) => {
+      const cmdNormalized = cmd.name.startsWith("/") ? cmd.name.slice(1) : cmd.name;
+      return cmdNormalized === normalized;
+    });
   }
 
   clear(): void {

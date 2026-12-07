@@ -1,6 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import type {
+  AutocompleteIndex,
   ConversationId,
   HarsiHostClient,
   HostConversationUpdate,
@@ -9,11 +10,20 @@ import type {
   WatchHandle,
 } from "@harsi/core";
 import {
+  CommandDispatcher,
+  type CommandDispatchResult,
+  type CommandViewHooks,
+  type CommandViewOpenRequest,
+} from "./commands/handlers.js";
+import { AutocompleteEngine } from "./components/autocomplete.js";
+import { EditorBar } from "./components/editor-bar.js";
+import {
   HeaderPillBar,
   StatusFooter,
   createDefaultHostStatus,
   createEmptyTaskGraph,
 } from "./components/status-footer.js";
+import { TranscriptView } from "./components/transcript.js";
 import type { HarsiKeyAction, KeyScope } from "./keymap/defaults.js";
 import {
   DEFAULT_KEYMAP_DEBOUNCE_MS,
@@ -71,151 +81,56 @@ export interface HarsiTuiAppOptions {
   readonly initialStatus?: HostStatusSnapshot;
   readonly initialTaskGraph?: HostTaskGraphSnapshot;
   readonly initialConversation?: HostConversationUpdate;
+  readonly initialAutocompleteIndex?: AutocompleteIndex;
+  readonly viewHooks?: CommandViewHooks;
+  readonly onCommandResult?: (result: CommandDispatchResult) => void;
   readonly onAction?: (event: KeyActionEvent) => boolean | void;
   readonly onThemeReload?: (result: ThemeLoadResult) => void;
   readonly onKeymapReload?: (result: KeymapLoadResult) => void;
 }
 
-/**
- * Main chat viewport rendered between the header pills and status footer.
- */
-class ConversationViewport implements Component {
-  private conversation: HostConversationUpdate | undefined;
-  private status: HostStatusSnapshot;
-  private theme: ResolvedTheme;
-
-  constructor(
-    initialStatus: HostStatusSnapshot,
-    initialTheme: ResolvedTheme,
-    private readonly slots: TuiSlotRegistry,
-    initialConversation?: HostConversationUpdate,
-  ) {
-    this.status = initialStatus;
-    this.theme = initialTheme;
-    this.conversation = initialConversation;
+function formatViewDataLines(request: CommandViewOpenRequest): string[] {
+  const lines: string[] = [];
+  if (request.args && request.args.length > 0) {
+    lines.push(`args: ${request.args}`);
   }
-
-  update(next: {
-    readonly conversation?: HostConversationUpdate;
-    readonly status?: HostStatusSnapshot;
-    readonly theme?: ResolvedTheme;
-  }): void {
-    if (next.conversation !== undefined) {
-      this.conversation = next.conversation;
+  if (typeof request.data === "string") {
+    for (const line of request.data.split(/\r?\n/)) {
+      lines.push(line);
     }
-    if (next.status !== undefined) {
-      this.status = next.status;
-    }
-    if (next.theme !== undefined) {
-      this.theme = next.theme;
-    }
+  } else if (request.data !== undefined) {
+    lines.push(JSON.stringify(request.data, null, 2));
   }
+  return lines;
+}
 
-  invalidate(): void {
-    // Re-computed from latest snapshot
-  }
-
-  render(width: number): string[] {
-    if (width <= 0) {
-      return [];
-    }
-
-    const lines: string[] = [];
-    const theme = this.theme;
-    const conv = this.conversation;
-
-    if (!conv || (conv.entries.length === 0 && !conv.streamingText)) {
-      lines.push(
-        truncateToWidth(
-          theme.fg("replCardAccent", `harsi (${this.status.role})`, {
-            bold: true,
-          }),
-          width,
-        ),
-      );
-      lines.push(
-        truncateToWidth(
-          theme.fg("footerText", "Ctrl+K command palette  |  Ctrl+A checkpoints"),
-          width,
-        ),
-      );
-      return lines;
-    }
-
-    for (const entry of conv.entries) {
-      const msg = entry.message;
-      const roleLabel = msg?.role ?? "entry";
-      const prefix =
-        roleLabel === "assistant"
-          ? theme.fg("replCardAccent", "assistant>", { bold: true })
-          : theme.fg("footerText", `${roleLabel}>`, { bold: true });
-      const summary =
-        typeof msg?.content === "string"
-          ? msg.content
-          : Array.isArray(msg?.content)
-            ? msg.content
-                .map((part) => {
-                  if (
-                    typeof part === "object" &&
-                    part !== null &&
-                    "text" in part &&
-                    typeof part.text === "string"
-                  ) {
-                    return part.text;
-                  }
-                  if (
-                    typeof part === "object" &&
-                    part !== null &&
-                    "type" in part &&
-                    typeof part.type === "string"
-                  ) {
-                    return `[${part.type}]`;
-                  }
-                  return "";
-                })
-                .filter((s) => s.length > 0)
-                .join(" ")
-            : String(entry.id);
-      lines.push(truncateToWidth(`${prefix} ${summary}`, width));
-    }
-
-    for (const tool of conv.nestedTools) {
-      const customRenderer = this.slots.getToolRenderer(tool.name);
-      if (customRenderer) {
-        const rendered = customRenderer.render({
-          toolName: tool.name,
-          args: undefined,
-          result: tool.status,
-          theme,
-          width,
-        });
-        if (Array.isArray(rendered)) {
-          for (const line of rendered) {
-            lines.push(truncateToWidth(line, width));
-          }
-        } else {
-          for (const line of rendered.render(width)) {
-            lines.push(truncateToWidth(line, width));
-          }
-        }
+function createTextOverlayComponent(
+  request: CommandViewOpenRequest,
+  theme: ResolvedTheme,
+): Component {
+  const bodyLines = formatViewDataLines(request);
+  return {
+    invalidate() {},
+    render(width: number): string[] {
+      if (width <= 0) {
+        return [];
+      }
+      const border = theme.fg("overlayBorder", "─".repeat(Math.max(1, width)));
+      const header = theme.fg("overlayBorder", ` ${request.title}  [Esc] Close`, {
+        bold: true,
+      });
+      const out = [border, truncateToWidth(header, width)];
+      if (bodyLines.length === 0) {
+        out.push(truncateToWidth(theme.fg("footerText", ` (${request.view})`), width));
       } else {
-        lines.push(
-          truncateToWidth(
-            theme.fg("footerText", `  [${tool.name}: ${tool.status}]`),
-            width,
-          ),
-        );
+        for (const line of bodyLines) {
+          out.push(truncateToWidth(` ${line}`, width));
+        }
       }
-    }
-
-    if (conv.streamingText && conv.streamingText.length > 0) {
-      for (const rawLine of conv.streamingText.split(/\r?\n/)) {
-        lines.push(truncateToWidth(theme.fg("replCardAccent", rawLine), width));
-      }
-    }
-
-    return lines;
-  }
+      out.push(border);
+      return out;
+    },
+  };
 }
 
 /**
@@ -325,12 +240,16 @@ export class HarsiTuiApp {
   readonly keymapManager: KeymapManager;
   readonly mainScreen: TuiMainScreen;
   readonly altScreen: TuiAltScreen;
+  readonly autocomplete: AutocompleteEngine;
 
   private readonly hostClient: HarsiHostClient | undefined;
   private readonly conversationId: ConversationId | undefined;
   private readonly watchConfig: boolean;
   private readonly themeDebounceMs: number;
   private readonly keymapDebounceMs: number;
+  private readonly onCommandResult:
+    | ((result: CommandDispatchResult) => void)
+    | undefined;
   private readonly onAction: ((event: KeyActionEvent) => boolean | void) | undefined;
   private readonly onThemeReloadCallback:
     | ((result: ThemeLoadResult) => void)
@@ -340,7 +259,9 @@ export class HarsiTuiApp {
     | undefined;
 
   private readonly headerBar: HeaderPillBar;
-  private readonly viewport: ConversationViewport;
+  private readonly transcript: TranscriptView;
+  private readonly editorBar: EditorBar;
+  private readonly commandDispatcher: CommandDispatcher;
   private readonly statusFooter: StatusFooter;
   private readonly altDashboard: AltScreenDashboard;
   private readonly mainRoot: Container;
@@ -373,6 +294,7 @@ export class HarsiTuiApp {
     this.themeDebounceMs = options.themeDebounceMs ?? DEFAULT_THEME_DEBOUNCE_MS;
     this.keymapDebounceMs =
       options.keymapDebounceMs ?? DEFAULT_KEYMAP_DEBOUNCE_MS;
+    this.onCommandResult = options.onCommandResult;
     this.onAction = options.onAction;
     this.onThemeReloadCallback = options.onThemeReload;
     this.onKeymapReloadCallback = options.onKeymapReload;
@@ -390,6 +312,55 @@ export class HarsiTuiApp {
     this.mainScreen = new TuiMainScreen(this.terminal);
     this.altScreen = new TuiAltScreen(this.terminal);
 
+    this.autocomplete = new AutocompleteEngine({
+      slots: this.slots,
+      ...(options.initialAutocompleteIndex
+        ? { index: options.initialAutocompleteIndex }
+        : {}),
+    });
+
+    const viewHooks: CommandViewHooks = {
+      openOverlay: async (req) => {
+        if (options.viewHooks?.openOverlay) {
+          await options.viewHooks.openOverlay(req);
+          return;
+        }
+        this.showOverlay(
+          createTextOverlayComponent(req, this.themeManager.theme),
+          { width: "80%" },
+        );
+      },
+      openDrawer: async (req) => {
+        if (options.viewHooks?.openDrawer) {
+          await options.viewHooks.openDrawer(req);
+          return;
+        }
+        this.showOverlay(
+          createTextOverlayComponent(req, this.themeManager.theme),
+          { width: "90%" },
+        );
+      },
+      openDashboard: async (req) => {
+        if (options.viewHooks?.openDashboard) {
+          await options.viewHooks.openDashboard(req);
+          return;
+        }
+        this.enterAltScreen({
+          title: req.title,
+          lines: formatViewDataLines(req),
+        });
+      },
+    };
+
+    this.commandDispatcher = new CommandDispatcher({
+      ...(this.hostClient ? { hostClient: this.hostClient } : {}),
+      slots: this.slots,
+      piHome: this.piHome,
+      getStatus: () => this.status,
+      getConversationId: () => this.conversationId ?? this.conversation?.conversationId,
+      viewHooks,
+    });
+
     const chromeState = {
       status: this.status,
       taskGraph: this.taskGraph,
@@ -398,12 +369,22 @@ export class HarsiTuiApp {
     };
 
     this.headerBar = new HeaderPillBar(chromeState, this.slots);
-    this.viewport = new ConversationViewport(
-      this.status,
-      this.themeManager.theme,
-      this.slots,
-      this.conversation,
-    );
+    this.transcript = new TranscriptView({
+      status: this.status,
+      theme: this.themeManager.theme,
+      slots: this.slots,
+      ...(this.conversation !== undefined
+        ? { conversation: this.conversation }
+        : {}),
+    });
+    this.editorBar = new EditorBar({
+      tui: this.mainScreen,
+      theme: this.themeManager.theme,
+      autocomplete: this.autocomplete,
+      onSubmit: async (rawInput) => {
+        await this.submitInput(rawInput);
+      },
+    });
     this.statusFooter = new StatusFooter(chromeState, this.slots);
     this.altDashboard = new AltScreenDashboard(
       this.status,
@@ -413,9 +394,11 @@ export class HarsiTuiApp {
 
     this.mainRoot = new Container();
     this.mainRoot.addChild(this.headerBar);
-    this.mainRoot.addChild(this.viewport);
+    this.mainRoot.addChild(this.transcript);
+    this.mainRoot.addChild(this.editorBar);
     this.mainRoot.addChild(this.statusFooter);
     this.mainScreen.addChild(this.mainRoot);
+    this.mainScreen.setFocus(this.editorBar);
     this.altScreen.setLayoutRoot(this.altDashboard);
   }
 
@@ -451,8 +434,93 @@ export class HarsiTuiApp {
     return [...this.status.diagnostics, ...this.collectConfigDiagnostics()];
   }
 
+  getTranscript(): TranscriptView {
+    return this.transcript;
+  }
+
+  getEditorBar(): EditorBar {
+    return this.editorBar;
+  }
+
+  getAutocomplete(): AutocompleteEngine {
+    return this.autocomplete;
+  }
+
+  getCommandDispatcher(): CommandDispatcher {
+    return this.commandDispatcher;
+  }
+
   setMainScope(scope: KeyScope): void {
     this.mainScope = scope;
+    if (scope === "editor") {
+      this.transcript.clearCardFocus();
+      this.mainScreen.setFocus(this.editorBar);
+    } else if (scope === "replCard") {
+      this.mainScreen.setFocus(null);
+      if (this.transcript.getFocusedCardIndex() < 0) {
+        this.transcript.focusLastCard();
+      }
+    }
+  }
+
+  focusEditor(): void {
+    this.setMainScope("editor");
+    this.renderNow();
+  }
+
+  focusReplCard(index: number): boolean {
+    const focused = this.transcript.focusCard(index);
+    if (!focused) {
+      return false;
+    }
+    this.mainScope = "replCard";
+    this.mainScreen.setFocus(null);
+    this.renderNow();
+    return true;
+  }
+
+  focusLastReplCard(): boolean {
+    const focused = this.transcript.focusLastCard();
+    if (!focused) {
+      return false;
+    }
+    this.mainScope = "replCard";
+    this.mainScreen.setFocus(null);
+    this.renderNow();
+    return true;
+  }
+
+  async refreshAutocompleteIndex(): Promise<void> {
+    if (!this.hostClient) {
+      return;
+    }
+    try {
+      const index = await this.hostClient.getAutocompleteIndex();
+      this.autocomplete.setIndex(index);
+    } catch {
+      // Non-fatal: keep existing index when host refresh fails.
+    }
+  }
+
+  async submitInput(rawInput: string): Promise<CommandDispatchResult> {
+    const result = await this.commandDispatcher.dispatch(rawInput);
+    this.onCommandResult?.(result);
+    if (!result.ok && result.message) {
+      this.showOverlay(
+        createTextOverlayComponent(
+          {
+            view: "error",
+            title: "Command Error",
+            data: result.message,
+            rawInput,
+          },
+          this.themeManager.theme,
+        ),
+        { width: "80%" },
+      );
+    }
+    this.renderNow();
+    return result;
   }
 
   start(): void {
@@ -639,13 +707,14 @@ export class HarsiTuiApp {
       theme,
       extraDiagnostics,
     });
-    this.viewport.update({
+    this.transcript.update({
       status: this.status,
       theme,
       ...(this.conversation !== undefined
         ? { conversation: this.conversation }
         : {}),
     });
+    this.editorBar.setTheme(theme);
     this.altDashboard.update({
       status: this.status,
       taskGraph: this.taskGraph,
@@ -684,10 +753,13 @@ export class HarsiTuiApp {
         this.conversation = this.conversationWatch.value;
       }
     }
+
+    void this.refreshAutocompleteIndex();
   }
 
   private attachConfigListeners(): void {
     this.unsubSlots = this.slots.onChange(() => {
+      this.autocomplete.rebuildIndex();
       this.syncComponents();
       this.renderNow();
     });
@@ -711,20 +783,83 @@ export class HarsiTuiApp {
         ? "overlay"
         : this.mainScope;
       const action = this.keymapManager.resolveAction(data, scope);
-      if (!action) {
+
+      if (scope === "overlay") {
+        if (action === "overlay.dismiss") {
+          this.hideOverlay();
+          return { consume: true };
+        }
+        if (action) {
+          const handled = this.onAction?.({
+            action,
+            mode: "main",
+            scope,
+            rawInput: data,
+          });
+          return handled ? { consume: true } : undefined;
+        }
         return undefined;
       }
-      if (action === "overlay.dismiss" && this.mainScreen.hasOverlay()) {
-        this.hideOverlay();
-        return { consume: true };
+
+      if (scope === "replCard") {
+        if (action) {
+          const handled = this.onAction?.({
+            action,
+            mode: "main",
+            scope,
+            rawInput: data,
+          });
+          if (handled) {
+            return { consume: true };
+          }
+        }
+        if (action === "repl.togglePython" || data === "\r" || data === "\n") {
+          if (this.transcript.toggleFocusedCardMode("python")) {
+            this.renderNow();
+          }
+          return { consume: true };
+        }
+        if (action === "repl.toggleDiff") {
+          if (this.transcript.toggleFocusedCardMode("diff")) {
+            this.renderNow();
+          }
+          return { consume: true };
+        }
+        if (action === "repl.toggleSpillover") {
+          if (this.transcript.toggleFocusedCardMode("spillover")) {
+            this.renderNow();
+          }
+          return { consume: true };
+        }
+        if (data === "\x1b" || action === "overlay.dismiss") {
+          this.focusEditor();
+          return { consume: true };
+        }
+        if (data === "\x1b[A" || data === "k") {
+          this.transcript.focusPreviousCard();
+          this.renderNow();
+          return { consume: true };
+        }
+        if (data === "\x1b[B" || data === "j") {
+          this.transcript.focusNextCard();
+          this.renderNow();
+          return { consume: true };
+        }
+        return undefined;
       }
-      const handled = this.onAction?.({
-        action,
-        mode: "main",
-        scope,
-        rawInput: data,
-      });
-      return handled ? { consume: true } : undefined;
+
+      if (action) {
+        const handled = this.onAction?.({
+          action,
+          mode: "main",
+          scope,
+          rawInput: data,
+        });
+        if (handled) {
+          return { consume: true };
+        }
+      }
+      return undefined;
     });
 
     this.unsubAltInput = this.altScreen.addInputListener((data) => {
