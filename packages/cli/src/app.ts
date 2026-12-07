@@ -2011,6 +2011,33 @@ export class HarsiTuiApp {
         return undefined;
       }
 
+      if (!this.editorBar.isAutocompleteOpen() && action === "cycleRole") {
+        const roles = ["developer", "scout", "reviewer"];
+        const role = roles[(roles.indexOf(this.status.role) + 1) % roles.length]!;
+        this.status = { ...this.status, role };
+        this.transcript.addNotice(`Role -> ${role}`);
+        this.syncComponents();
+        this.renderNow();
+        void this.hostClient?.switchRole(role).catch((error: unknown) => {
+          this.transcript.addNotice(`Failed to switch role: ${String(error)}`);
+          this.renderNow();
+        });
+        return { consume: true };
+      }
+      if (!this.editorBar.isAutocompleteOpen() && action === "cycleReasoning") {
+        const levels = ["off", "low", "medium", "high", "xhigh"] as const;
+        const level = levels[(levels.findIndex((item) => item === (this.status.thinkingLevel ?? "off")) + 1) % levels.length]!;
+        this.status = { ...this.status, thinkingLevel: level };
+        this.transcript.addNotice(`Reasoning -> ${level}`);
+        this.syncComponents();
+        this.renderNow();
+        void this.hostClient?.setThinkingLevel?.(level).catch((error: unknown) => {
+          this.transcript.addNotice(`Failed to set reasoning: ${String(error)}`);
+          this.renderNow();
+        });
+        return { consume: true };
+      }
+
       if (scope === "replCard") {
         if (action) {
           const handled = this.onAction?.({
