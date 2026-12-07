@@ -7,7 +7,7 @@ import {
 
 export type ModelProfile = ModelProfileTier;
 
-export const DEFAULT_SMALL_MAX_CELLS_SOFT_WARNING = 12;
+export const DEFAULT_SMALL_MAX_CELLS_SOFT_WARNING = 30;
 export const DEFAULT_SMALL_AUTO_COMPACT_THRESHOLD_RATIO = 0.75;
 
 export interface ModelProfileConfig {

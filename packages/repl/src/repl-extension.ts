@@ -164,6 +164,7 @@ type AutoCompactCheckTaskResult = {
 interface TurnCellState {
   readonly runKey: string;
   readonly cellCount: number;
+  readonly budgetHintEmitted: boolean;
 }
 
 async function admitCompactionTask(
@@ -330,6 +331,7 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
   const initializedFromFork = new Set<string>();
   const dirtyConversations = new Set<string>();
   const turnCellStates = new Map<string, TurnCellState>();
+  const lastAutoCompactMessageCount = new Map<string, number>();
   const autoCompactHistory: AutoCompactTriggerEvent[] = [];
   let guidanceSeeded = false;
   let wfRunSeq = 0;
@@ -669,11 +671,9 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
             ? `task:${String(live.run.taskId)}`
             : "default";
       const prevTurnState = turnCellStates.get(convKey);
-      const turnCellCount =
-        prevTurnState && prevTurnState.runKey === runKey
-          ? prevTurnState.cellCount + 1
-          : 1;
-      turnCellStates.set(convKey, { runKey, cellCount: turnCellCount });
+      const sameRun = prevTurnState && prevTurnState.runKey === runKey;
+      const turnCellCount = sameRun ? prevTurnState.cellCount + 1 : 1;
+      const budgetHintAlreadyEmitted = sameRun ? prevTurnState.budgetHintEmitted : false;
 
       const result = await supervisor.exec(args.code, {
         ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
@@ -682,7 +682,16 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
 
       dirtyConversations.add(convKey);
       const budget = effectiveConfig.maxCellsSoftWarning;
-      const budgetReached = budget !== undefined && budget > 0 && turnCellCount >= budget;
+      const budgetReached =
+        budget !== undefined &&
+        budget > 0 &&
+        turnCellCount >= budget &&
+        !budgetHintAlreadyEmitted;
+      turnCellStates.set(convKey, {
+        runKey,
+        cellCount: turnCellCount,
+        budgetHintEmitted: budgetHintAlreadyEmitted || budgetReached,
+      });
       const baseText = formatReplOutput(result);
       const text = budgetReached
         ? `${baseText}\n${formatCellBudgetHint(turnCellCount, budget)}`
@@ -763,12 +772,32 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
         let triggered = false;
         let compactionTaskId: TaskId<CompactionResult> | null = null;
 
-        if (thresholdTokens !== undefined && estimate.tokens >= thresholdTokens) {
+        const convKey = String(runtime.conversationId);
+        const prevCompactMsgCount = lastAutoCompactMessageCount.get(convKey);
+        const hasEligibleCut =
+          view.messages.length >= 3 &&
+          (prevCompactMsgCount === undefined || view.messages.length > prevCompactMsgCount + 1);
+
+        if (
+          thresholdTokens !== undefined &&
+          estimate.tokens >= thresholdTokens &&
+          hasEligibleCut
+        ) {
           const agent = await runtime.agent(context);
-          const compactionEnabled =
-            agent.compaction?.enabled !== false && runtime.settings.compaction.enabled !== false;
+          const modelKey = agent.model
+            ? `${agent.model.provider}/${agent.model.modelId}`
+            : undefined;
+          const effectiveEnabled =
+            (modelKey ? agent.compaction?.modelOverrides?.[modelKey]?.enabled : undefined) ??
+            agent.compaction?.enabled ??
+            (modelKey
+              ? runtime.settings.compaction.modelOverrides?.[modelKey]?.enabled
+              : undefined) ??
+            runtime.settings.compaction.enabled;
+          const compactionEnabled = effectiveEnabled !== false;
           if (compactionEnabled) {
             triggered = true;
+            lastAutoCompactMessageCount.set(convKey, view.messages.length);
             let createdTaskId: TaskId<CompactionResult> | undefined;
             if (options.autoCompactTriggerCompaction !== false) {
               await runtime.commit(async (tx) => {

@@ -74,7 +74,7 @@ describe("HARS-4: Small-model auto-compaction and per-turn cell-budget guardrail
     const small = resolveModelProfile("qwen3.5:27b", DEFAULT_HARNESS_MANIFEST);
     expect(small.profile).toBe("small");
     expect(small.maxCellsSoftWarning).toBe(DEFAULT_SMALL_MAX_CELLS_SOFT_WARNING);
-    expect(small.maxCellsSoftWarning).toBe(12);
+    expect(small.maxCellsSoftWarning).toBe(30);
     expect(small.autoCompactThresholdRatio).toBe(DEFAULT_SMALL_AUTO_COMPACT_THRESHOLD_RATIO);
     expect(small.autoCompactThresholdRatio).toBe(0.75);
 
@@ -95,14 +95,14 @@ describe("HARS-4: Small-model auto-compaction and per-turn cell-budget guardrail
     expect(shouldAutoCompact(49_152, 65_536, small)).toBe(true);
     expect(shouldAutoCompact(49_152, 65_536, frontier)).toBe(false);
 
-    const hint = formatCellBudgetHint(12, 12);
+    const hint = formatCellBudgetHint(30, 30);
     expect(hint).not.toContain("\n");
-    expect(hint).toContain("12/12");
+    expect(hint).toContain("30/30");
     expect(hint).toMatch(/wrap up|summarize/i);
   });
 
-  it("injects soft cell-budget hint starting at cell 12 for [small], resets on next turn, keeps system prompt deterministic, and leaves [frontier] unlimited", async () => {
-    // 1. [small] profile with default budget (12)
+  it("injects soft cell-budget hint once per turn at cell 30 (default) or configured threshold for [small], resets on next turn, keeps system prompt deterministic, and leaves [frontier] unlimited", async () => {
+    // 1. [small] profile with configured budget (12) for fast test execution (default is 30)
     const smallBundle = await createDurableReplBundle({
       models: [
         {
@@ -114,6 +114,7 @@ describe("HARS-4: Small-model auto-compaction and per-turn cell-budget guardrail
       ],
       replOptions: {
         noSandbox: true,
+        maxCellsSoftWarning: 12,
       },
     });
     cleanups.push(smallBundle.cleanup);
@@ -155,9 +156,12 @@ describe("HARS-4: Small-model auto-compaction and per-turn cell-budget guardrail
       expect(turn1ToolResults[i]).toBe(`cell_${i + 1}`);
       expect(turn1ToolResults[i]).not.toContain("[repl-budget]");
     }
-    for (let i = 11; i < 14; i++) {
-      expect(turn1ToolResults[i]).toContain(`cell_${i + 1}`);
-      expect(turn1ToolResults[i]).toContain(`[repl-budget] Soft cell budget reached (${i + 1}/12`);
+    // Cell 12 emits the soft budget hint once; subsequent cells in the same turn do not repeat it.
+    expect(turn1ToolResults[11]).toContain("cell_12");
+    expect(turn1ToolResults[11]).toContain("[repl-budget] Soft cell budget reached (12/12");
+    for (let i = 12; i < 14; i++) {
+      expect(turn1ToolResults[i]).toBe(`cell_${i + 1}`);
+      expect(turn1ToolResults[i]).not.toContain("[repl-budget]");
     }
 
     // Turn 2: per-turn counter must reset so cell 1 has no budget warning.
