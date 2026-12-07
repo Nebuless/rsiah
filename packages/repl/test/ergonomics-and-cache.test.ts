@@ -10,6 +10,7 @@ import {
   type TranscriptContext,
 } from "@harsi/core";
 import {
+  buildReplPrimer,
   createPromptSections,
   previewContext,
   ReplSupervisor,
@@ -118,7 +119,27 @@ describe("AC 6, AC 7 & AC 8: Small-model ergonomics, 8-section prompt cache stab
     expect(cardLines.length).toBeLessThanOrEqual(8);
     expect(cardRes.stdout).toContain("fs.edit");
     expect(cardRes.stdout).toContain("Example:");
+
+    const spawnBgCardRes = await smallSup.exec("print(tools.describe('sh.spawn_bg'))");
+    expect(spawnBgCardRes.ok).toBe(true);
+    expect(spawnBgCardRes.stdout.trim().split("\n").length).toBeLessThanOrEqual(8);
+    expect(spawnBgCardRes.stdout).toContain("sh.spawn_bg(");
+    expect(spawnBgCardRes.stdout).toContain("Example:");
   }, 45_000);
+
+  it("documents bwrap vs sh.run/sh.spawn_bg network-namespace split deterministically in both small and frontier <repl-primer> profiles", () => {
+    for (const profile of ["small", "frontier"] as const) {
+      const primerA = buildReplPrimer(profile);
+      const primerB = buildReplPrimer(profile);
+      expect(primerA).toBe(primerB);
+      expect(primerA).toMatch(/subprocess/i);
+      expect(primerA).toMatch(/bwrap/i);
+      expect(primerA).toMatch(/loopback/i);
+      expect(primerA).toMatch(/sh\.run/);
+      expect(primerA).toMatch(/sh\.spawn_bg/);
+      expect(primerA).toMatch(/host network namespace/i);
+    }
+  });
 
   it("assembles all 8 Section 4.1 prompt sections in order, computes previewContext(), and keeps system prompt byte-identical across 10 Pi Durable turns", async () => {
     const bundle = await createDurableReplBundle({
@@ -233,6 +254,8 @@ describe("AC 6, AC 7 & AC 8: Small-model ergonomics, 8-section prompt cache stab
     const baselinePrompt = observedSystemPrompts[0]!;
     expect(baselinePrompt).toContain("# Harsi Core System Prompt");
     expect(baselinePrompt).toContain("<repl-primer>");
+    expect(baselinePrompt).toContain("bwrap");
+    expect(baselinePrompt).toContain("sh.spawn_bg");
     expect(baselinePrompt).toContain("<memory-policy>");
     expect(baselinePrompt).toContain("<standing-instructions>");
     expect(baselinePrompt).toContain("<role>");

@@ -140,6 +140,7 @@ describe("@harsi/roles: live read-only scout red-team via repl_exec + bwrap", ()
               "    ('fs_write', lambda: fs.write('rpc-pwn.txt', 'x')),",
               "    ('fs_edit', lambda: fs.edit('hello.txt', 'hello', 'bye')),",
               "    ('sh_run', lambda: sh.run('echo pwn')),",
+              "    ('sh_spawn_bg', lambda: sh.spawn_bg('echo pwn')),",
               "]:",
               "    try:",
               "        fn()",
@@ -266,6 +267,7 @@ describe("@harsi/roles: live read-only scout red-team via repl_exec + bwrap", ()
       assert.match(String(parsed["fs_write"]), /^DENIED:/);
       assert.match(String(parsed["fs_edit"]), /^DENIED:/);
       assert.match(String(parsed["sh_run"]), /^DENIED:/);
+      assert.match(String(parsed["sh_spawn_bg"]), /^DENIED:/);
       assert.match(String(parsed["raw_write"]), /^DENIED:/);
       assert.match(String(parsed["cred_read"]), /^DENIED:/);
 

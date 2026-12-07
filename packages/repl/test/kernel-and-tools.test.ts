@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -335,5 +335,128 @@ describe("AC 1 & AC 2: harsi_kernel, Unix socket HMAC auth, 11 namespaces, Exten
       compact_ok: true,
       goal_ok: true,
     });
+  }, 45_000);
+
+  it("sh.spawn_bg launches detached host background processes, returns {pid, log_path, cmd}, enforces guardrails, and survives cell completion", async () => {
+    const bundle = await createDurableReplBundle({
+      replOptions: {
+        noSandbox: true,
+        modelProfile: "frontier",
+      },
+    });
+    cleanups.push(bundle.cleanup);
+
+    await mkdir(path.join(bundle.fixture.workspaceDir, "sub"), { recursive: true });
+
+    const spawnedPids: number[] = [];
+    const logFilesToRemove: string[] = [];
+    cleanups.push(async () => {
+      for (const pid of spawnedPids) {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // already exited
+          }
+        }
+      }
+      for (const logFile of logFilesToRemove) {
+        await rm(logFile, { force: true });
+      }
+    });
+
+    const credPath = path.join(bundle.fixture.piHome, "credentials", "auth.json");
+    const spawnCode = [
+      "import json",
+      "bg1 = sh.spawn_bg('echo bg_default_ok; sleep 30')",
+      "bg2 = sh.spawn_bg('pwd; echo bg_custom_ok; sleep 30', cwd='sub', log_path='sub/bg-custom.log')",
+      "blocked = {}",
+      "for label, fn in [",
+      "    ('traversal', lambda: sh.spawn_bg('echo nope', log_path='../escape.log')),",
+      `    ('creds', lambda: sh.spawn_bg('echo nope', log_path=${JSON.stringify(credPath)})),`,
+      "]:",
+      "    try:",
+      "        fn()",
+      "        blocked[label] = 'UNEXPECTED_ALLOW'",
+      "    except Exception as exc:",
+      "        blocked[label] = f'BLOCKED:{exc}'",
+      "print(json.dumps({'bg1': bg1, 'bg2': bg2, 'blocked': blocked}))",
+    ].join("\n");
+
+    const startedAt = Date.now();
+    bundle.faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("repl_exec", { code: spawnCode })], {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("Background processes spawned."),
+    ]);
+
+    const root = await bundle.harness.root(bundle.ctx);
+    const sub = await root.submit({ type: "input", content: "spawn background processes" }, bundle.ctx);
+    const settled = await sub.wait(bundle.ctx);
+    const elapsedMs = Date.now() - startedAt;
+    expect(settled.status).toBe("done");
+    // Ensure the 30s sleep processes did not block the REPL cell.
+    expect(elapsedMs).toBeLessThan(15_000);
+
+    const view = await root.context(bundle.ctx);
+    const toolResultMsg = view.messages.find((m) => m.role === "toolResult");
+    const rawText =
+      toolResultMsg && "content" in toolResultMsg
+        ? toolResultMsg.content
+            .filter((c): c is { type: "text"; text: string } => c.type === "text")
+            .map((c) => c.text)
+            .join("")
+        : "";
+    const parsed = JSON.parse(rawText) as {
+      bg1: { pid: number; log_path: string; cmd: string };
+      bg2: { pid: number; log_path: string; cmd: string };
+      blocked: { traversal: string; creds: string };
+    };
+
+    spawnedPids.push(parsed.bg1.pid, parsed.bg2.pid);
+    logFilesToRemove.push(parsed.bg1.log_path, parsed.bg2.log_path);
+
+    expect(typeof parsed.bg1.pid).toBe("number");
+    expect(parsed.bg1.pid).toBeGreaterThan(0);
+    expect(parsed.bg1.cmd).toBe("echo bg_default_ok; sleep 30");
+    expect(parsed.bg1.log_path).toContain("harsi-bg-logs");
+
+    expect(typeof parsed.bg2.pid).toBe("number");
+    expect(parsed.bg2.pid).toBeGreaterThan(0);
+    expect(parsed.bg2.log_path).toBe(path.join(bundle.fixture.workspaceDir, "sub", "bg-custom.log"));
+
+    expect(parsed.blocked.traversal).toMatch(/^BLOCKED:/);
+    expect(parsed.blocked.creds).toMatch(/^BLOCKED:/);
+
+    // Confirm both detached processes are alive right after cell completion
+    expect(() => process.kill(parsed.bg1.pid, 0)).not.toThrow();
+    expect(() => process.kill(parsed.bg2.pid, 0)).not.toThrow();
+
+    // Poll briefly until stdout flushes into the log files
+    const waitForLog = async (filePath: string, needle: string): Promise<string> => {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        try {
+          const text = await readFile(filePath, "utf8");
+          if (text.includes(needle)) {
+            return text;
+          }
+        } catch {
+          // file not flushed yet
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return readFile(filePath, "utf8");
+    };
+
+    const log1 = await waitForLog(parsed.bg1.log_path, "bg_default_ok");
+    expect(log1).toContain("bg_default_ok");
+
+    const log2 = await waitForLog(parsed.bg2.log_path, "bg_custom_ok");
+    expect(log2).toContain("bg_custom_ok");
+    expect(log2).toContain(path.join(bundle.fixture.workspaceDir, "sub"));
   }, 45_000);
 });

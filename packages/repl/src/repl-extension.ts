@@ -41,6 +41,7 @@ const HOST_TOOL_MAP: Readonly<Record<string, string>> = {
   "fs.grep": "grep",
   "fs.ls": "ls",
   "sh.run": "bash",
+  "sh.spawn_bg": "bash",
 };
 
 export interface ReplExtensionOptions {

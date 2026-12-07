@@ -31,6 +31,12 @@ class _ShRunArgs(StrictArgsModel):
     check: bool = False
 
 
+class _ShSpawnBgArgs(StrictArgsModel):
+    cmd: str = Field(min_length=1)
+    cwd: str | None = None
+    log_path: str | None = None
+
+
 class ShNamespace(BaseNamespace):
     def __init__(self, rpc: HostRpcClient) -> None:
         super().__init__(rpc, "sh")
@@ -76,3 +82,30 @@ class ShNamespace(BaseNamespace):
             detail = result.stderr.strip() or result.stdout.strip() or f"exit code {result.exit_code}"
             raise RuntimeError(f"sh.run failed ({result.exit_code}): {detail}")
         return result
+
+    @validate_tool_args(
+        _ShSpawnBgArgs,
+        "sh.spawn_bg(cmd: str, cwd: str | None = None, log_path: str | None = None) -> dict",
+        'sh.spawn_bg("python3 -m http.server 8000", log_path="/tmp/http.log")',
+    )
+    def spawn_bg(
+        self,
+        cmd: str,
+        cwd: str | None = None,
+        log_path: str | None = None,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {"command": cmd, "background": True}
+        if cwd is not None:
+            args["cwd"] = cwd
+        if log_path is not None:
+            args["logPath"] = log_path
+        res = self._rpc.execute_tool("sh.spawn_bg", "bash", args)
+        payload = extract_payload(res)
+        if not isinstance(payload, dict) or "pid" not in payload:
+            raise RuntimeError(f"sh.spawn_bg returned unexpected payload: {payload!r}")
+        resolved_log = payload.get("log_path") or payload.get("logPath") or ""
+        return {
+            "pid": int(payload["pid"]),
+            "log_path": str(resolved_log),
+            "cmd": str(payload.get("cmd") or cmd),
+        }

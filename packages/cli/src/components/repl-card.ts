@@ -284,7 +284,7 @@ export function buildReplSemanticSummary(data: ReplCardData): string {
           firstReadPath = undefined;
         }
         segments.push(formatEditSegment(call, data.diffText));
-      } else if (call.name === "sh.run" || call.name === "bash") {
+      } else if (call.name === "sh.run" || call.name === "sh.spawn_bg" || call.name === "bash") {
         if (readCount > 0) {
           segments.push(
             readCount === 1 && firstReadPath
