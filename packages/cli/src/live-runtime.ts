@@ -316,12 +316,52 @@ export async function bootLiveHarsiHost(
         : undefined;
     const rootConv = requestedConv ?? (await harness.root(BACKGROUND_CONTEXT));
 
+    // Preserve persisted model & thinkingLevel from the workspace session unless
+    // explicitly overridden via CLI flags (prevents clobbering a user's chosen
+    // custom model back to the manifest default on restart).
+    const persistedAgent = await rootConv
+      .agent(BACKGROUND_CONTEXT)
+      .catch(() => undefined);
+
+    let effectiveModelRef: ModelRef = modelRef;
+    if (
+      !options.model &&
+      persistedAgent?.model?.provider &&
+      persistedAgent.model.modelId
+    ) {
+      const persistedTarget = `${persistedAgent.model.provider}/${persistedAgent.model.modelId}`;
+      const existing = models.getModel(
+        persistedAgent.model.provider,
+        persistedAgent.model.modelId,
+      );
+      if (!existing) {
+        await resolveOrRegisterModel({
+          perCallModel: persistedTarget,
+          manifest,
+          models,
+          piHome,
+        });
+      }
+      effectiveModelRef = {
+        provider: persistedAgent.model.provider,
+        modelId: persistedAgent.model.modelId,
+      };
+    }
+
+    const effectiveModelName = `${effectiveModelRef.provider}/${effectiveModelRef.modelId}`;
+    const effectiveModelProfile = resolveModelProfile(
+      effectiveModelRef.modelId,
+      manifest,
+    ).profile;
+    const effectiveThinkingLevel =
+      options.thinkingLevel ?? persistedAgent?.thinkingLevel;
+
     await rootConv.configure(
       {
-        model: modelRef,
+        model: effectiveModelRef,
         cwd: workspaceDir,
         modelTools: [repl.replExecTool],
-        ...(options.thinkingLevel ? { thinkingLevel: options.thinkingLevel } : {}),
+        ...(effectiveThinkingLevel ? { thinkingLevel: effectiveThinkingLevel } : {}),
       },
       BACKGROUND_CONTEXT,
     );
@@ -337,10 +377,10 @@ export async function bootLiveHarsiHost(
       simStore,
       canary,
       activeConversationId: rootConv.id,
-      initialModel: initialModelName,
-      initialModelProfile: modelProfile,
-      ...(options.thinkingLevel
-        ? { initialThinkingLevel: options.thinkingLevel }
+      initialModel: effectiveModelName,
+      initialModelProfile: effectiveModelProfile,
+      ...(effectiveThinkingLevel
+        ? { initialThinkingLevel: effectiveThinkingLevel }
         : {}),
       initialHarnessSha: bootstrap.seedCommitSha,
       noSandbox: options.noSandbox ?? false,
@@ -367,7 +407,7 @@ export async function bootLiveHarsiHost(
       conversationId: rootConv.id,
       harness,
       models,
-      modelRef,
+      modelRef: effectiveModelRef,
       role: requestedRole,
       dispose,
     };

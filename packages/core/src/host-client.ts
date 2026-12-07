@@ -43,6 +43,7 @@ export interface HostConversationUpdate {
     readonly message?: Message;
   }[];
   readonly streamingText?: string;
+  readonly thinkingSummary?: string;
   readonly turnError?: string;
   readonly isWorking?: boolean;
   readonly nestedTools: readonly {
@@ -121,6 +122,7 @@ export interface HarsiHostClient {
   ): WatchHandle<HostStatusSnapshot>;
 
   submitPrompt(rawInput: string): Promise<void>;
+  abortActiveRun?(): Promise<void>;
   switchModel(id: string): Promise<void>;
   switchRole(name: string): Promise<void>;
   setThinkingLevel?(level: ModelThinkingLevel): Promise<void>;

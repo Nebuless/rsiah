@@ -319,6 +319,47 @@ function sumUsageTokens(usage: UsageState): number {
   return total;
 }
 
+function summarizeThinkingText(raw: string, maxChars = 96): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  // Prefer the most recent markdown bold topic/heading if the model structures its thinking
+  const boldMatches = Array.from(trimmed.matchAll(/\*\*([^*\n]{4,120})\*\*/g));
+  const lastBold = boldMatches[boldMatches.length - 1]?.[1]?.trim();
+
+  let candidate = lastBold;
+  if (!candidate) {
+    const lines = trimmed
+      .split(/\r?\n+/)
+      .map((line) =>
+        line
+          .replace(/^[\s>#*\-\d.)]+/, "")
+          .replace(/`+/g, "")
+          .replace(/\s+/g, " ")
+          .trim(),
+      )
+      .filter((line) => line.length >= 6);
+    const lastLine = lines[lines.length - 1] ?? trimmed.replace(/\s+/g, " ");
+    // Take the latest sentence/clause if the line is long
+    const sentences = lastLine
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 6);
+    candidate = sentences[sentences.length - 1] ?? lastLine;
+  }
+
+  const cleaned = candidate.replace(/\s+/g, " ").trim();
+  if (!cleaned) {
+    return undefined;
+  }
+  if (cleaned.length <= maxChars) {
+    return cleaned;
+  }
+  return `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
 function extractMessageTokens(msg: unknown): number {
   if (!msg || typeof msg !== "object") {
     return 0;
@@ -567,19 +608,25 @@ export function createHarsiHostClient(
         const orderedEntries = [...page.items].reverse();
 
         let streamingText = "";
+        let rawThinking = "";
         const genMsg = live?.generation?.message;
         if (genMsg && Array.isArray(genMsg.content)) {
           for (const part of genMsg.content) {
-            if (
-              part &&
-              typeof part === "object" &&
-              part.type === "text" &&
-              typeof part.text === "string"
-            ) {
+            if (!part || typeof part !== "object") {
+              continue;
+            }
+            if (part.type === "text" && typeof part.text === "string") {
               streamingText += part.text;
+            } else if (
+              part.type === "thinking" &&
+              typeof (part as { thinking?: unknown }).thinking === "string" &&
+              !(part as { redacted?: unknown }).redacted
+            ) {
+              rawThinking += `${(part as { thinking: string }).thinking}\n`;
             }
           }
         }
+        const thinkingSummary = summarizeThinkingText(rawThinking);
 
         const nestedTools: HostConversationUpdate["nestedTools"] = (
           live?.nestedTools ?? []
@@ -626,6 +673,7 @@ export function createHarsiHostClient(
             ...(entry.model?.[0] !== undefined ? { message: entry.model[0] } : {}),
           })),
           ...(streamingText.length > 0 ? { streamingText } : {}),
+          ...(isWorking && thinkingSummary !== undefined ? { thinkingSummary } : {}),
           ...(turnError !== undefined ? { turnError } : {}),
           isWorking,
           nestedTools,
@@ -1030,6 +1078,14 @@ export function createHarsiHostClient(
     await emitStatus();
   };
 
+  const abortActiveRun = async (): Promise<void> => {
+    const conv = await options.harness.conversation(activeConvId, ctx);
+    if (conv) {
+      await conv.abort(ctx);
+    }
+    await emitStatus();
+  };
+
   const switchModel = async (id: string): Promise<void> => {
     activeModel = id;
     if (options.onSwitchModel) {
@@ -1399,6 +1455,7 @@ export function createHarsiHostClient(
     watchTaskGraph,
     watchStatus,
     submitPrompt,
+    abortActiveRun,
     switchModel,
     switchRole,
     setThinkingLevel,

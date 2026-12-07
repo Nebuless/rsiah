@@ -216,6 +216,72 @@ function buildCardDataFromToolCall(
 }
 
 /**
+ * Distills a raw model thinking / chain-of-thought block into a concise 1-line
+ * topic summary so users see what the agent is thinking about without raw CoT clutter.
+ */
+export function summarizeThinking(raw: string, maxChars = 96): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return "reasoning…";
+  }
+
+  const boldMatches = Array.from(trimmed.matchAll(/\*\*([^*\n]{4,120})\*\*/g));
+  const lastBold = boldMatches[boldMatches.length - 1]?.[1]?.trim();
+
+  let candidate = lastBold;
+  if (!candidate) {
+    const lines = trimmed
+      .split(/\r?\n+/)
+      .map((line) =>
+        line
+          .replace(/^[\s>#*\-\d.)]+/, "")
+          .replace(/`+/g, "")
+          .replace(/\s+/g, " ")
+          .trim(),
+      )
+      .filter((line) => line.length >= 4);
+    const lastLine = lines[lines.length - 1] ?? trimmed.replace(/\s+/g, " ");
+    const sentences = lastLine
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 4);
+    candidate = sentences[sentences.length - 1] ?? lastLine;
+  }
+
+  const cleaned = candidate.replace(/\s+/g, " ").trim();
+  if (cleaned.length <= maxChars) {
+    return cleaned;
+  }
+  return `${cleaned.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+function isCollapsibleCompletedReplCard(
+  item: TranscriptItem,
+): item is Extract<TranscriptItem, { kind: "card" }> {
+  if (item.kind !== "card") {
+    return false;
+  }
+  const data = item.card.getData();
+  return (
+    data.toolName === "repl_exec" &&
+    data.status === "ok" &&
+    !data.isError &&
+    item.card.getMode() === "collapsed" &&
+    !item.card.focused
+  );
+}
+
+function formatDurationCompact(totalMs: number): string {
+  if (totalMs <= 0) {
+    return "";
+  }
+  if (totalMs < 1000) {
+    return `${Math.round(totalMs)}ms`;
+  }
+  return `${(totalMs / 1000).toFixed(1)}s`;
+}
+
+/**
  * Lightweight ANSI Markdown formatter for assistant transcript text.
  */
 export function formatMarkdownLines(
@@ -577,12 +643,14 @@ export class TranscriptView implements Component {
 
     if (
       this.items.length === 0 &&
-      (!conv?.streamingText || conv.streamingText.length === 0)
+      (!conv?.streamingText || conv.streamingText.length === 0) &&
+      !conv?.isWorking
     ) {
       return this.renderWelcomeCard(width);
     }
 
-    for (const item of this.items) {
+    for (let idx = 0; idx < this.items.length; idx += 1) {
+      const item = this.items[idx]!;
       if (item.kind === "user") {
         const wrapped = wrapTextWithAnsi(
           styleVar(this.theme, "text", item.text),
@@ -597,15 +665,54 @@ export class TranscriptView implements Component {
         );
         lines.push(...this.renderTimelineTurn("◈", "ok", sysBody, width));
       } else if (item.kind === "thinking") {
-        const thinkingBody = wrapTextWithAnsi(
-          styleVar(this.theme, "dim", `thinking: ${item.text}`),
+        const summary = summarizeThinking(item.text, Math.max(24, bodyWidth - 12));
+        const thinkingLine = truncateToWidth(
+          `${styleVar(this.theme, "dim", "thought:")} ${styleVar(this.theme, "muted", summary)}`,
           bodyWidth,
+          "…",
         );
-        lines.push(...this.renderTimelineTurn("○", "dim", thinkingBody, width));
+        lines.push(...this.renderTimelineTurn("○", "dim", [thinkingLine], width));
       } else if (item.kind === "assistantText") {
         const mdLines = formatMarkdownLines(item.text, bodyWidth, this.theme);
         lines.push(...this.renderTimelineTurn("○", "muted", mdLines, width));
       } else if (item.kind === "card") {
+        // Collapse walls of >= 3 consecutive completed, unfocused, collapsed REPL cells
+        // into a single compact activity summary + the most recent cell.
+        if (isCollapsibleCompletedReplCard(item)) {
+          let runEnd = idx;
+          while (
+            runEnd + 1 < this.items.length &&
+            isCollapsibleCompletedReplCard(this.items[runEnd + 1]!)
+          ) {
+            runEnd += 1;
+          }
+          const runLength = runEnd - idx + 1;
+          if (runLength >= 3) {
+            const groupedCount = runLength - 1;
+            let totalDurationMs = 0;
+            for (let j = idx; j < runEnd; j += 1) {
+              const cardItem = this.items[j] as Extract<TranscriptItem, { kind: "card" }>;
+              totalDurationMs += cardItem.card.getData().durationMs ?? 0;
+            }
+            const durationStr = formatDurationCompact(totalDurationMs);
+            const durationPart = durationStr ? ` (${durationStr})` : "";
+            const summaryLine = truncateToWidth(
+              `${styleVar(this.theme, "ok", "✓")} ${styleVar(
+                this.theme,
+                "muted",
+                `Completed ${groupedCount} earlier REPL steps${durationPart}`,
+              )} ${styleVar(this.theme, "dim", "· [e to inspect]")}`,
+              bodyWidth,
+              "…",
+            );
+            lines.push(...this.renderTimelineTurn("◆", "dim", [summaryLine], width));
+            const lastCardItem = this.items[runEnd] as Extract<TranscriptItem, { kind: "card" }>;
+            const lastCardLines = lastCardItem.card.render(bodyWidth);
+            lines.push(...this.renderTimelineTurn("◆", "accent2", lastCardLines, width));
+            idx = runEnd;
+            continue;
+          }
+        }
         const cardLines = item.card.render(bodyWidth);
         lines.push(...this.renderTimelineTurn("◆", "accent2", cardLines, width));
       }
@@ -618,6 +725,44 @@ export class TranscriptView implements Component {
         this.theme,
       );
       lines.push(...this.renderTimelineTurn("○", "muted", mdLines, width));
+    }
+
+    if (conv?.isWorking) {
+      const activeCard = [...this.cards]
+        .reverse()
+        .find((c) => c.getData().status === "running");
+      const activeNested = conv.nestedTools.find((n) => n.status === "running");
+
+      let statusLabel: string;
+      let statusDetail = "";
+      if (conv.thinkingSummary) {
+        statusLabel = "Thinking";
+        statusDetail = ` · ${conv.thinkingSummary}`;
+      } else if (activeCard) {
+        const d = activeCard.getData();
+        statusLabel = activeNested ? `Running ${activeNested.name}` : "Running REPL";
+        const desc = d.description ?? (d.cell !== undefined ? `cell #${d.cell}` : "");
+        if (desc) {
+          statusDetail = ` · ${desc}`;
+        }
+      } else if (conv.streamingText && conv.streamingText.length > 0) {
+        statusLabel = "Responding…";
+      } else {
+        statusLabel = "Working…";
+      }
+
+      const escHint = styleVar(this.theme, "dim", " (Esc to stop)");
+      const statusText = `${styleVar(this.theme, "accent", statusLabel, {
+        bold: true,
+      })}${styleVar(this.theme, "muted", statusDetail)}${escHint}`;
+      lines.push(
+        ...this.renderTimelineTurn(
+          "◌",
+          "accent",
+          [truncateToWidth(statusText, bodyWidth, "…")],
+          width,
+        ),
+      );
     }
 
     return lines;

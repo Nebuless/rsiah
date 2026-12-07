@@ -1,3 +1,4 @@
+import type { ModelThinkingLevel } from "@harsi/core";
 import { countPipelineStages } from "../commands/parser.js";
 import type { ResolvedTheme } from "../theme/loader.js";
 import {
@@ -41,6 +42,7 @@ export interface EditorBarDockState {
   readonly workflowCount: number;
   readonly checkpointCount: number;
   readonly railExpanded: boolean;
+  readonly thinkingLevel?: ModelThinkingLevel;
 }
 
 const DEFAULT_MAX_VISIBLE_SUGGESTIONS = 6;
@@ -443,7 +445,15 @@ export class EditorBar implements Component, Focusable {
       }
 
       if (isEnter) {
-        this.closeAutocomplete();
+        if (this.autocompleteResult?.kind === "argument") {
+          this.acceptSelectedCompletion();
+          if (this.autocompleteList) {
+            this.tui.requestRender();
+            return;
+          }
+        } else {
+          this.closeAutocomplete();
+        }
         this.editor.handleInput(data);
         this.tui.requestRender();
         return;
@@ -472,8 +482,13 @@ export class EditorBar implements Component, Focusable {
     }
 
     if (!this.dockState.railExpanded) {
-      const { contextTokens, overlayCount, workflowCount, checkpointCount } =
-        this.dockState;
+      const {
+        contextTokens,
+        overlayCount,
+        workflowCount,
+        checkpointCount,
+        thinkingLevel,
+      } = this.dockState;
       leftPills.push(
         stylePill(this.theme, "accent", `[ctx ${formatTokenShort(contextTokens)}]`),
       );
@@ -488,6 +503,14 @@ export class EditorBar implements Component, Focusable {
           this.theme,
           checkpointCount > 0 ? "err" : "muted",
           `[ckpt ${checkpointCount}]`,
+        ),
+      );
+      const level = thinkingLevel ?? "off";
+      leftPills.push(
+        stylePill(
+          this.theme,
+          level !== "off" ? "accent2" : "muted",
+          `[reasoning:${level}]`,
         ),
       );
     }

@@ -410,6 +410,17 @@ async function runInteractiveTui(
     process.off("SIGINT", onSigInt);
     process.off("SIGTERM", onSigTerm);
     app.stop();
+    if (runtime.harness) {
+      const conv = await runtime.harness
+        .conversation(runtime.conversationId, BACKGROUND_CONTEXT)
+        .catch(() => undefined);
+      if (conv) {
+        await Promise.race([
+          conv.abort(BACKGROUND_CONTEXT).catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 2000)),
+        ]);
+      }
+    }
     await runtime.dispose();
   }
 

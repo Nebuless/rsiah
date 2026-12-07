@@ -276,11 +276,23 @@ class MainWorkspaceLayout implements Component {
       railWidth,
     );
     const totalRows = Math.max(mainLines.length, railLines.length);
+    // Anchor the telemetry rail to the visible bottom viewport so it follows
+    // the conversation as the transcript scrolls beyond terminalRows.
+    const viewportStart =
+      terminalRows > 0 && totalRows > terminalRows
+        ? totalRows - terminalRows
+        : 0;
     const composed: string[] = [];
 
     for (let i = 0; i < totalRows; i += 1) {
       const left = fitWidthExact(mainLines[i] ?? "", mainWidth);
-      const right = fitWidthExact(railLines[i] ?? blankRailRow, railWidth);
+      const railIdx = i - viewportStart;
+      const right = fitWidthExact(
+        railIdx >= 0 && railIdx < railLines.length
+          ? (railLines[railIdx] ?? blankRailRow)
+          : blankRailRow,
+        railWidth,
+      );
       composed.push(truncateToWidth(`${left}${right}`, width, ""));
     }
 
@@ -994,6 +1006,44 @@ export class HarsiTuiApp {
         ),
         { width: "80%" },
       );
+    } else if (
+      result.ok &&
+      result.kind === "command" &&
+      result.parsed.kind === "command"
+    ) {
+      const cmd = result.parsed;
+      if (cmd.canonicalName === "/reasoning" && cmd.args[0]) {
+        const rawLevel = cmd.args[0].trim().toLowerCase();
+        const normalized = rawLevel === "none" ? "off" : rawLevel;
+        this.status = {
+          ...this.status,
+          thinkingLevel: normalized as NonNullable<HostStatusSnapshot["thinkingLevel"]>,
+        };
+        this.syncComponents();
+      } else if (cmd.canonicalName === "/model" && cmd.args[0]) {
+        this.status = {
+          ...this.status,
+          model: cmd.args[0],
+        };
+        this.syncComponents();
+      } else if (cmd.canonicalName === "/role" && cmd.args[0]) {
+        this.status = {
+          ...this.status,
+          role: cmd.args[0],
+        };
+        this.syncComponents();
+      }
+
+      if (
+        result.message &&
+        (cmd.canonicalName === "/reasoning" ||
+          (cmd.canonicalName === "/model" && cmd.args.length > 0) ||
+          (cmd.canonicalName === "/role" && cmd.args.length > 0) ||
+          cmd.canonicalName === "/rsi" ||
+          (cmd.canonicalName === "/harness" && cmd.args[0]?.toLowerCase() === "undo"))
+      ) {
+        this.transcript.addNotice(result.message);
+      }
     }
     this.renderNow();
     return result;
@@ -1287,6 +1337,7 @@ export class HarsiTuiApp {
           model: entry.id,
           modelProfile: entry.profile,
         };
+        this.transcript.addNotice(`Switched model to ${entry.id}`);
         this.hideOverlay();
         this.syncComponents();
         this.renderNow();
@@ -1316,6 +1367,7 @@ export class HarsiTuiApp {
           ...this.status,
           role: role.name,
         };
+        this.transcript.addNotice(`Switched role to ${role.name}`);
         this.hideOverlay();
         this.syncComponents();
         this.renderNow();
@@ -1729,6 +1781,9 @@ export class HarsiTuiApp {
       workflowCount: this.countActiveWorkflows(),
       checkpointCount: countPendingCheckpoints(this.taskGraph),
       railExpanded,
+      ...(this.status.thinkingLevel !== undefined
+        ? { thinkingLevel: this.status.thinkingLevel }
+        : {}),
     });
   }
 
@@ -2029,6 +2084,19 @@ export class HarsiTuiApp {
           return { consume: true };
         }
         return undefined;
+      }
+
+      if (
+        isEscapeKey(data) &&
+        !this.editorBar.isAutocompleteOpen() &&
+        this.conversation?.isWorking
+      ) {
+        this.transcript.addNotice("Stopping agent…");
+        this.renderNow();
+        if (this.hostClient?.abortActiveRun) {
+          void this.hostClient.abortActiveRun().catch(() => undefined);
+        }
+        return { consume: true };
       }
 
       if (action) {
