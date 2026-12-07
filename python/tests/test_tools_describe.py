@@ -221,6 +221,17 @@ class ToolsDescribeTests(unittest.TestCase):
         self.assertNotIn('tools.describe("fs.read")', msg)
         self.assertIn('tools.describe("sh")', msg)
 
+        describe_only = _make_tools(allowed={"tools.describe"})
+        with self.assertRaises(ToolArgumentError) as empty_ctx:
+            describe_only.describe("   ")
+        self.assertNotIn("fs.read", str(empty_ctx.exception))
+        self.assertIn('tools.describe("tools.describe")', str(empty_ctx.exception))
+
+        with self.assertRaises(ToolArgumentError) as none_ctx:
+            describe_only.describe("zzzzzz_no_match")
+        self.assertNotIn("fs.read", str(none_ctx.exception))
+        self.assertNotIn("tools.list()", str(none_ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

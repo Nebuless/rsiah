@@ -645,10 +645,21 @@ class ToolsNamespace(BaseNamespace):
         self._rpc.check_permission("tools.describe")
         target = qualified_name.strip()
         if not target:
+            all_catalog, _ = self._load_guidance_data()
+            permitted_tools = [q for q in sorted(all_catalog) if self._is_tool_permitted(q)]
+            permitted_ns = sorted({q.split(".", 1)[0] for q in permitted_tools if "." in q})
+            if self._is_tool_permitted("fs.read"):
+                example = _TOOLS_DESCRIBE_EXAMPLE
+            elif permitted_tools:
+                example = f'tools.describe("{permitted_tools[0]}")'
+            elif permitted_ns:
+                example = f'tools.describe("{permitted_ns[0]}")'
+            else:
+                example = 'tools.describe("tools.describe")'
             raise ToolArgumentError(
                 signature=_TOOLS_DESCRIBE_SIGNATURE,
-                issue="qualified_name must be a non-empty namespace (e.g. 'fs') or qualified tool name (e.g. 'fs.read').",
-                example=_TOOLS_DESCRIBE_EXAMPLE,
+                issue="qualified_name must be a non-empty namespace or qualified tool name.",
+                example=example,
             )
 
         if "." in target:
@@ -716,8 +727,10 @@ class ToolsNamespace(BaseNamespace):
             example = f'tools.describe("{available_ns[0]}")'
         elif self._is_tool_permitted("fs.read"):
             example = _TOOLS_DESCRIBE_EXAMPLE
-        else:
+        elif self._is_tool_permitted("tools.list"):
             example = "tools.list()"
+        else:
+            example = 'tools.describe("tools.describe")'
         raise ToolArgumentError(
             signature=_TOOLS_DESCRIBE_SIGNATURE,
             issue=issue,
