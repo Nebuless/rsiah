@@ -323,7 +323,7 @@ export class CheckpointModal implements OverlayLifecycleComponent {
         : "";
     bodyLines.push(
       truncateToWidth(
-        `${this.theme.fg("headerPillBg", headerCounter, { bold: true })}${tierBadge} · run=${current.runId} · step=${current.stepKey}`,
+        `${this.theme.fg("replCardAccent", headerCounter, { bold: true })}${tierBadge} · run=${current.runId} · step=${current.stepKey}`,
         innerWidth,
       ),
     );

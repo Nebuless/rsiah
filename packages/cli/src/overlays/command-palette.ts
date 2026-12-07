@@ -332,7 +332,7 @@ export class CommandPaletteOverlay implements OverlayLifecycleComponent {
             ? this.theme.fg("badgeSmall", badge)
             : this.theme.fg("footerText", badge);
         const label = selected
-          ? this.theme.fg("headerPillBg", item.label, { bold: true })
+          ? this.theme.fg("replCardAccent", item.label, { bold: true })
           : item.label;
         const desc = item.description
           ? ` ${this.theme.fg("footerText", `— ${item.description}`)}`

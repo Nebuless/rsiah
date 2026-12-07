@@ -274,7 +274,7 @@ export class RoleSwitcherOverlay implements OverlayLifecycleComponent {
           ? ` ${this.theme.fg("diffAdd", "● active")}`
           : "";
         const nameText = selected
-          ? this.theme.fg("headerPillBg", role.name, { bold: true })
+          ? this.theme.fg("replCardAccent", role.name, { bold: true })
           : role.name;
         const modelText = role.model
           ? this.theme.fg("footerText", ` (${role.model})`)
@@ -294,7 +294,7 @@ export class RoleSwitcherOverlay implements OverlayLifecycleComponent {
         );
         bodyLines.push(
           truncateToWidth(
-            `${this.theme.fg("headerPillBg", "Ceiling preview:", { bold: true })} ${preview.description}`,
+            `${this.theme.fg("replCardAccent", "Ceiling preview:", { bold: true })} ${preview.description}`,
             innerWidth,
           ),
         );

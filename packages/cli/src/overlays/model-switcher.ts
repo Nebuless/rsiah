@@ -411,7 +411,7 @@ export class ModelSwitcherOverlay implements OverlayLifecycleComponent {
           ` ${formatContextWindow(item.contextWindow)} · ${formatModelCost(item.costInput, item.costOutput)}`,
         );
         const idText = selected
-          ? this.theme.fg("headerPillBg", item.id, { bold: true })
+          ? this.theme.fg("replCardAccent", item.id, { bold: true })
           : item.id;
         bodyLines.push(
           truncateToWidth(

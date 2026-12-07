@@ -305,7 +305,7 @@ export class SkillsDrawer implements OverlayLifecycleComponent {
           ? this.theme.fg("diffAdd", "[enabled]")
           : this.theme.fg("diffDel", "[disabled]");
         const slugText = selected
-          ? this.theme.fg("headerPillBg", `/skill:${skill.slug}`, { bold: true })
+          ? this.theme.fg("replCardAccent", `/skill:${skill.slug}`, { bold: true })
           : `/skill:${skill.slug}`;
         const desc = skill.description
           ? ` ${this.theme.fg("footerText", `— ${skill.description}`)}`
@@ -405,7 +405,7 @@ export class SkillsDrawer implements OverlayLifecycleComponent {
       const focused = activeField === field;
       const prefix = focused ? this.theme.fg("replCardAccent", "❯ ") : "  ";
       const styledLabel = focused
-        ? this.theme.fg("headerPillBg", `${label}:`, { bold: true })
+        ? this.theme.fg("replCardAccent", `${label}:`, { bold: true })
         : this.theme.fg("footerText", `${label}:`);
       const cursor = focused ? this.theme.fg("replCardAccent", "▌") : "";
       lines.push(

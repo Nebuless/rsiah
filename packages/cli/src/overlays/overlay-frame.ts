@@ -45,7 +45,7 @@ export function renderBoxedFrame(options: BoxedFrameOptions): string[] {
   const dashAfter = Math.max(0, outerWidth - 3 - titleW);
 
   const lines: string[] = [
-    `${border("╭─")}${options.theme.fg("headerPillBg", titleClamped, { bold: true })}${border(`${"─".repeat(dashAfter)}╮`)}`,
+    `${border("╭─")}${options.theme.fg("replCardAccent", titleClamped, { bold: true })}${border(`${"─".repeat(dashAfter)}╮`)}`,
   ];
 
   if (options.subtitle !== undefined && options.subtitle.length > 0) {

@@ -382,7 +382,7 @@ export class CustomProviderDrawer implements OverlayLifecycleComponent {
             : this.theme.fg("footerText", "[no-key]");
         const protoBadge = this.theme.fg("badgeFrontier", `[${p.protocol}]`);
         const title = selected
-          ? this.theme.fg("headerPillBg", `custom.${p.slug}`, { bold: true })
+          ? this.theme.fg("replCardAccent", `custom.${p.slug}`, { bold: true })
           : `custom.${p.slug}`;
         const modelCount = this.theme.fg(
           "footerText",
@@ -463,7 +463,7 @@ export class CustomProviderDrawer implements OverlayLifecycleComponent {
       const focused = activeField === field;
       const prefix = focused ? this.theme.fg("replCardAccent", "❯ ") : "  ";
       const styledLabel = focused
-        ? this.theme.fg("headerPillBg", `${label}:`, { bold: true })
+        ? this.theme.fg("replCardAccent", `${label}:`, { bold: true })
         : this.theme.fg("footerText", `${label}:`);
       const cursor = focused ? this.theme.fg("replCardAccent", "▌") : "";
       lines.push(
