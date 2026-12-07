@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { constants as fsConstants, realpathSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, open, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -203,6 +203,33 @@ async function openSafeBackgroundLog(
     const info = await logHandle.stat();
     if (!info.isFile()) {
       throw new Error("Blocked logPath: target must be a regular file");
+    }
+    // Re-verify the opened file descriptor's resolved path to defeat parent-rename TOCTOU.
+    let verifiedPath: string | null = null;
+    if (process.platform === "linux") {
+      try {
+        verifiedPath = await readlink(`/proc/self/fd/${logHandle.fd}`);
+      } catch {
+        verifiedPath = null;
+      }
+    }
+    if (!verifiedPath) {
+      const postReal = await realpath(realCandidate);
+      const postStat = await stat(postReal);
+      if (postStat.dev !== info.dev || postStat.ino !== info.ino) {
+        throw new Error("Blocked logPath: file changed during open");
+      }
+      verifiedPath = postReal;
+    }
+    const fdDecision = guardToolPath({
+      targetPath: verifiedPath,
+      action: "write",
+      workspaceDir: allowedRoot,
+      piHome: options.piHome,
+      ...(options.role !== undefined ? { role: options.role } : {}),
+    });
+    if (!fdDecision.allowed) {
+      throw new Error(fdDecision.reason ?? "Blocked logPath: opened file resolved outside allowed root");
     }
   } catch (err) {
     await logHandle.close();

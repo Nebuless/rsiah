@@ -350,18 +350,27 @@ describe("AC 1 & AC 2: harsi_kernel, Unix socket HMAC auth, 11 namespaces, Exten
 
     const spawnedPids: number[] = [];
     const logFilesToRemove: string[] = [];
-    const pidFile = path.join(bundle.fixture.workspaceDir, "spawned-pids.txt");
+    const trackingFile = path.join(bundle.fixture.workspaceDir, "spawned-records.jsonl");
     cleanups.push(async () => {
       try {
-        const rawPids = await readFile(pidFile, "utf8");
-        for (const line of rawPids.split(/\r?\n/)) {
-          const parsedPid = Number.parseInt(line.trim(), 10);
-          if (Number.isInteger(parsedPid) && parsedPid > 0 && !spawnedPids.includes(parsedPid)) {
-            spawnedPids.push(parsedPid);
+        const rawRecords = await readFile(trackingFile, "utf8");
+        for (const line of rawRecords.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const rec = JSON.parse(trimmed) as { pid?: number; log_path?: string };
+            if (typeof rec.pid === "number" && Number.isInteger(rec.pid) && rec.pid > 0 && !spawnedPids.includes(rec.pid)) {
+              spawnedPids.push(rec.pid);
+            }
+            if (typeof rec.log_path === "string" && rec.log_path && !logFilesToRemove.includes(rec.log_path)) {
+              logFilesToRemove.push(rec.log_path);
+            }
+          } catch {
+            // ignore partial line
           }
         }
       } catch {
-        // pidFile may not exist if spawn never ran
+        // trackingFile may not exist if spawn never ran
       }
       for (const pid of spawnedPids) {
         try {
@@ -387,14 +396,14 @@ describe("AC 1 & AC 2: harsi_kernel, Unix socket HMAC auth, 11 namespaces, Exten
     const credPath = path.join(bundle.fixture.piHome, "credentials", "auth.json");
     const spawnCode = [
       "import json",
-      `pid_file = ${JSON.stringify(pidFile)}`,
-      "def _record_pid(p):",
-      "    with open(pid_file, 'a', encoding='utf-8') as fh:",
-      "        fh.write(f'{p}\\n')",
+      `tracking_file = ${JSON.stringify(trackingFile)}`,
+      "def _record_bg(rec):",
+      "    with open(tracking_file, 'a', encoding='utf-8') as fh:",
+      "        fh.write(json.dumps({'pid': rec['pid'], 'log_path': rec['log_path']}) + '\\n')",
       "bg1 = sh.spawn_bg('echo bg_default_ok; sleep 30')",
-      "_record_pid(bg1['pid'])",
+      "_record_bg(bg1)",
       "bg2 = sh.spawn_bg('pwd; echo bg_custom_ok; sleep 30', cwd='sub', log_path='sub/bg-custom.log')",
-      "_record_pid(bg2['pid'])",
+      "_record_bg(bg2)",
       "blocked = {}",
       "for label, fn in [",
       "    ('traversal', lambda: sh.spawn_bg('echo nope', log_path='../escape.log')),",
