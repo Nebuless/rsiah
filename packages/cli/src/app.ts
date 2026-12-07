@@ -217,6 +217,7 @@ class MainWorkspaceLayout implements Component {
       readonly statusFooter: StatusFooter;
       readonly telemetryRail: TelemetryRailComponent;
       readonly getTheme: () => ResolvedTheme;
+      readonly getTerminalRows: () => number;
       readonly isRailOpen: () => boolean;
       readonly syncRailVisibility: (expanded: boolean) => void;
     },
@@ -242,11 +243,26 @@ class MainWorkspaceLayout implements Component {
     const railWidth = showRail ? TELEMETRY_RAIL_WIDTH : 0;
     const mainWidth = Math.max(12, width - railWidth);
 
+    const headerLines = this.deps.headerBar.render(mainWidth);
+    const transcriptLines = this.deps.transcript.render(mainWidth);
+    const editorLines = this.deps.editorBar.render(mainWidth);
+    const footerLines = this.deps.statusFooter.render(mainWidth);
+
+    const terminalRows = Math.max(0, Math.floor(this.deps.getTerminalRows()));
+    const naturalRows =
+      headerLines.length +
+      transcriptLines.length +
+      editorLines.length +
+      footerLines.length;
+    const spacerRows =
+      terminalRows > naturalRows ? terminalRows - naturalRows : 0;
+
     const mainLines: string[] = [
-      ...this.deps.headerBar.render(mainWidth),
-      ...this.deps.transcript.render(mainWidth),
-      ...this.deps.editorBar.render(mainWidth),
-      ...this.deps.statusFooter.render(mainWidth),
+      ...headerLines,
+      ...transcriptLines,
+      ...Array<string>(spacerRows).fill(""),
+      ...editorLines,
+      ...footerLines,
     ];
 
     if (!showRail) {
@@ -777,6 +793,7 @@ export class HarsiTuiApp {
       statusFooter: this.statusFooter,
       telemetryRail: this.telemetryRail,
       getTheme: () => this.themeManager.theme,
+      getTerminalRows: () => this.terminal.rows,
       isRailOpen: () => this.railOpen,
       syncRailVisibility: (expanded) => {
         this.syncDockState(expanded);

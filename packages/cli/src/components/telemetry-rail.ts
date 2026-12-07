@@ -225,10 +225,12 @@ export class TelemetryRailComponent implements Component {
     } else {
       for (const skill of topSkills) {
         const badge = skill.scope ? `[${skill.scope}]` : "[S]";
+        const maxSlugWidth = Math.max(4, innerWidth - 2 - badge.length - 1);
+        const slugText = truncateToWidth(skill.slug, maxSlugWidth, "…");
         const line = `${styleVar(this.theme, "accent2", "◈")} ${styleVar(
           this.theme,
           "text",
-          skill.slug,
+          slugText,
         )} ${styleVar(this.theme, "dim", badge)}`;
         lines.push(frame(line));
       }

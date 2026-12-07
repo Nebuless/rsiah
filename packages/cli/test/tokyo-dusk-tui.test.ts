@@ -15,7 +15,11 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   HARSI_MIDNIGHT_THEME,
   HarsiTuiApp,
+  TELEMETRY_RAIL_WIDTH,
+  TelemetryRailComponent,
+  ThemeManager,
   VirtualTerminal,
+  stripTerminalSequences,
   visibleWidth,
 } from "../src/index.js";
 
@@ -366,5 +370,46 @@ describe("Tokyo Dusk Pill-Composer & Telemetry Rail (HARS-9)", () => {
     } finally {
       app.stop();
     }
+  });
+
+  it("pins composer and footer to the bottom of a tall terminal viewport and preserves skill scope badges", () => {
+    const piHome = makeTempPiHome();
+    const terminal = new VirtualTerminal({ columns: 120, rows: 40 });
+    const app = new HarsiTuiApp({
+      piHome,
+      terminal,
+      watchConfig: false,
+      initialStatus: makeStatus(),
+    });
+
+    app.start();
+    try {
+      const lines = terminal
+        .getVisibleText()
+        .split(/\r?\n/)
+        .map((line: string) => line.trimEnd());
+      expect(lines.length).toBe(40);
+      expect(lines[0]).toContain("harsi");
+      // Footer sits on the last row and composer bottom border sits directly above it
+      expect(lines[39]).toContain("harness@abc1234");
+      expect(lines[38]).toContain("╰");
+      expect(lines[37]).toContain("Enter");
+    } finally {
+      app.stop();
+    }
+
+    const theme = new ThemeManager(piHome).theme;
+    const emptyGraph: HostTaskGraphSnapshot = { nodes: [] };
+    const rail = new TelemetryRailComponent({
+      status: makeStatus(),
+      taskGraph: emptyGraph,
+      theme,
+      skills: [{ slug: "design-taste-frontend", scope: "P" }],
+    });
+    const renderedRail = stripTerminalSequences(
+      rail.render(TELEMETRY_RAIL_WIDTH).join("\n"),
+    );
+    expect(renderedRail).toContain("[P]");
+    expect(renderedRail).not.toContain("design-taste-frontend [");
   });
 });
