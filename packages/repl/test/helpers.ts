@@ -137,7 +137,8 @@ export async function createDurableReplBundle(
     {
       models,
       registry,
-      env: async () => new NodeExecutionEnv({ cwd: fixture.workspaceDir }),
+      env: async (target) =>
+        new NodeExecutionEnv({ cwd: target.cwd ?? fixture.workspaceDir }),
       settings: {
         extensions: [controller.extension],
       },

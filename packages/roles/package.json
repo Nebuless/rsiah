@@ -12,6 +12,7 @@
     }
   },
   "dependencies": {
-    "@harsi/core": "0.1.0"
+    "@harsi/core": "0.1.0",
+    "@harsi/guardrails": "0.1.0"
   }
 }

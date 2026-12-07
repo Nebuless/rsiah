@@ -75,7 +75,10 @@ export interface ReplExtensionController {
   readonly extension: Extension;
   readonly replExecTool: ToolRegistration;
   readonly codingTools: readonly ToolRegistration[];
-  readonly getSupervisor: (conversationId: ConversationId | string) => ReplSupervisor;
+  readonly getSupervisor: (
+    conversationId: ConversationId | string,
+    overrideWorkspaceDir?: string,
+  ) => ReplSupervisor;
   readonly hasSupervisor: (conversationId: ConversationId | string) => boolean;
   readonly snapshotTurnBoundary: (
     conversationId: ConversationId | string,
@@ -245,7 +248,10 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
     await seedToolGuidance(path.join(piHome, "harness"));
   };
 
-  const getSupervisor = (conversationId: ConversationId | string): ReplSupervisor => {
+  const getSupervisor = (
+    conversationId: ConversationId | string,
+    overrideWorkspaceDir?: string,
+  ): ReplSupervisor => {
     const key = String(conversationId);
     const existing = supervisors.get(key);
     if (existing) {
@@ -253,7 +259,7 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
     }
     const sup = new ReplSupervisor({
       piHome,
-      workspaceDir,
+      workspaceDir: overrideWorkspaceDir ?? workspaceDir,
       convId: key,
       modelProfile: resolvedProfile,
       guidanceDir,
@@ -484,7 +490,7 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
       await ensureGuidance();
       const convKey = String(api.conversationId);
       const isNewSupervisor = !supervisors.has(convKey);
-      const supervisor = getSupervisor(api.conversationId);
+      const supervisor = getSupervisor(api.conversationId, api.env?.cwd);
 
       // Update profile dynamically if resolved agent specifies a model and caller didn't force one.
       if (!options.modelProfile) {

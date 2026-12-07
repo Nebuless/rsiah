@@ -122,9 +122,9 @@ _BUILTIN_CARDS: dict[str, dict[str, str]] = {
         "example": 'wf.with_worktree("feat/check", "npm test")',
     },
     "wf.checkpoint": {
-        "signature": "wf.checkpoint(run_id: str, label: str | None = None) -> dict",
+        "signature": "wf.checkpoint(run_id: str, name: str | None = None, *, label: str | None = None, payload: dict | None = None) -> dict",
         "description": "Record a named checkpoint for an active workflow run.",
-        "example": 'wf.checkpoint("wf_01", label="verified")',
+        "example": 'wf.checkpoint("wf_01", name="verified")',
     },
     "roles.list": {
         "signature": "roles.list() -> list[dict]",

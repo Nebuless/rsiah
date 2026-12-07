@@ -75,6 +75,7 @@ export interface WorkerConfigureParams {
   readonly guidanceDir?: string;
   readonly spillDir?: string;
   readonly wfResults?: Record<string, unknown>;
+  readonly readOnly?: boolean;
 }
 
 export interface ReplSupervisorOptions {
@@ -203,6 +204,7 @@ export class ReplSupervisor {
   private activeToolCallHandler: ((req: WorkerToolCallRequest) => Promise<unknown>) | undefined;
   private latestSnapshotId: string | null = null;
   private currentConfig: WorkerConfigureParams;
+  private currentReadOnly: boolean;
 
   constructor(options: ReplSupervisorOptions) {
     this.options = options;
@@ -226,6 +228,7 @@ export class ReplSupervisor {
     );
     this.pythonKernelRoot = options.pythonKernelRoot ?? defaultPythonKernelRoot();
     this.activeToolCallHandler = options.onToolCall;
+    this.currentReadOnly = options.readOnly ?? true;
     this.currentConfig = {
       modelProfile: options.modelProfile ?? "frontier",
       allowedNamespaces: options.allowedNamespaces ?? null,
@@ -415,7 +418,7 @@ export class ReplSupervisor {
     }
 
     const pythonCmd = [pythonBin, ...workerArgs];
-    const readOnly = this.options.readOnly ?? true;
+    const readOnly = this.currentReadOnly;
     const networkAccess = this.options.networkAccess ?? false;
     const extraRoPaths = this.collectReadOnlyPaths(pythonBin);
     const extraRwPaths = [this.spillDir];
@@ -528,6 +531,9 @@ export class ReplSupervisor {
     if (isRespawn) {
       this.respawnCountValue += 1;
       await this.restoreLatestOnRespawn();
+      if (this.currentConfig.wfResults) {
+        await this.callRpc("configure", { wfResults: this.currentConfig.wfResults });
+      }
     } else if (this.currentConfig.wfResults) {
       await this.callRpc("configure", { wfResults: this.currentConfig.wfResults });
     }
@@ -792,12 +798,35 @@ export class ReplSupervisor {
   }
 
   async configure(patch: WorkerConfigureParams): Promise<void> {
+    const mergedWfResults =
+      patch.wfResults || this.currentConfig.wfResults
+        ? {
+            ...(this.currentConfig.wfResults ?? {}),
+            ...(patch.wfResults ?? {}),
+          }
+        : undefined;
+    const { readOnly: nextReadOnly, ...rpcPatch } = patch;
     this.currentConfig = {
       ...this.currentConfig,
-      ...patch,
+      ...rpcPatch,
+      ...(mergedWfResults !== undefined ? { wfResults: mergedWfResults } : {}),
     };
+    const readOnlyChanged =
+      nextReadOnly !== undefined && nextReadOnly !== this.currentReadOnly;
+    if (readOnlyChanged) {
+      this.currentReadOnly = nextReadOnly;
+    }
+
     if (this.activeSocket && !this.activeSocket.destroyed && this.isChildAlive()) {
-      await this.callRpc("configure", { ...patch });
+      if (readOnlyChanged) {
+        await this.snapshot({ entryId: "role-sandbox-reconfigure" }).catch(() => undefined);
+        await this.stopWorkerOnly();
+        await this.start();
+        return;
+      }
+      if (Object.keys(rpcPatch).length > 0) {
+        await this.callRpc("configure", { ...rpcPatch });
+      }
     }
   }
 

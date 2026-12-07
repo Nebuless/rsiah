@@ -58,7 +58,9 @@ class _WfWorktreeArgs(StrictArgsModel):
 
 class _WfCheckpointArgs(StrictArgsModel):
     run_id: str = Field(min_length=1)
+    name: str | None = None
     label: str | None = None
+    payload: dict[str, Any] | None = None
 
 
 class WfNamespace(BaseNamespace):
@@ -197,12 +199,23 @@ class WfNamespace(BaseNamespace):
 
     @validate_tool_args(
         _WfCheckpointArgs,
-        "wf.checkpoint(run_id: str, label: str | None = None) -> dict",
-        'wf.checkpoint("wf_01abc", label="after-build")',
+        "wf.checkpoint(run_id: str, name: str | None = None, *, label: str | None = None, payload: dict | None = None) -> dict",
+        'wf.checkpoint("wf_01abc", name="after-build")',
     )
-    def checkpoint(self, run_id: str, label: str | None = None) -> dict[str, Any]:
+    def checkpoint(
+        self,
+        run_id: str,
+        name: str | None = None,
+        *,
+        label: str | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        checkpoint_name = name if name is not None else label
         args: dict[str, Any] = {"runId": run_id}
-        if label is not None:
-            args["label"] = label
-        payload = extract_payload(self._rpc.execute_tool("wf.checkpoint", "wf_checkpoint", args))
-        return payload if isinstance(payload, dict) else {"run_id": run_id, "checkpoint": payload}
+        if checkpoint_name is not None:
+            args["name"] = checkpoint_name
+            args["label"] = checkpoint_name
+        if payload is not None:
+            args["payload"] = payload
+        result = extract_payload(self._rpc.execute_tool("wf.checkpoint", "wf_checkpoint", args))
+        return result if isinstance(result, dict) else {"run_id": run_id, "checkpoint": result}

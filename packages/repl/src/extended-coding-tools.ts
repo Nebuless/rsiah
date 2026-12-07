@@ -144,7 +144,7 @@ function effectiveWorkspaceDir(
   options: ExtendedCodingToolsOptions,
   api: ToolExecutionApi,
 ): string {
-  return path.resolve(options.workspaceDir || api.env?.cwd || process.cwd());
+  return path.resolve(api.env?.cwd || options.workspaceDir || process.cwd());
 }
 
 function effectiveEnvId(options: ExtendedCodingToolsOptions): string {

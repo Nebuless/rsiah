@@ -144,9 +144,10 @@ export const BUILTIN_TOOL_GUIDANCE: readonly ToolGuidanceFile[] = [
         example: 'wf.with_worktree("feat/test", "npm test")',
       },
       "wf.checkpoint": {
-        signature: "wf.checkpoint(run_id: str, label: str | None = None) -> dict",
+        signature:
+          "wf.checkpoint(run_id: str, name: str | None = None, *, label: str | None = None, payload: dict | None = None) -> dict",
         description: "Create a checkpoint on a workflow run.",
-        example: 'wf.checkpoint("wf_01", label="verified")',
+        example: 'wf.checkpoint("wf_01", name="verified")',
       },
     },
   },

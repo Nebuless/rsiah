@@ -133,6 +133,7 @@ class ReplWorker:
         self._preserved_objects: dict[str, Any] = dict(self._namespaces)
         for name, obj in self._namespaces.items():
             self._shell.user_ns[name] = obj
+        self._shell.user_ns.setdefault("_wf_results", {})
 
         self._cell_counter = 0
         self._last_used_cell: dict[str, int] = {}
@@ -357,6 +358,12 @@ class ReplWorker:
         if "allowedTools" in params:
             raw_tools = params["allowedTools"]
             self._allowed_tools = set(str(x) for x in raw_tools) if isinstance(raw_tools, list) else None
+        if "wfResults" in params and isinstance(params["wfResults"], dict):
+            wf_results = self._shell.user_ns.setdefault("_wf_results", {})
+            if not isinstance(wf_results, dict):
+                wf_results = {}
+                self._shell.user_ns["_wf_results"] = wf_results
+            wf_results.update(params["wfResults"])
         return {"ok": True, "modelProfile": self._model_profile}
 
     def _send_response(self, req_id: Any, result: Any = None, error: dict[str, Any] | None = None) -> None:
