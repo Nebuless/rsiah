@@ -370,8 +370,20 @@ describe("Deep-loop rsiOptimize & Composite ΔS", () => {
                   action: "add",
                   content: "Verify file paths before editing.",
                 },
-          evaluator: ({ proposal }) =>
-            proposal.id === "cand-low"
+          evaluator: ({
+            proposal,
+            sandboxBackend,
+            sandboxArgs,
+            sandboxProfile,
+          }) => {
+            if (sandboxBackend === "bwrap") {
+              expect(Array.isArray(sandboxArgs)).toBe(true);
+              expect(sandboxArgs!.length).toBeGreaterThan(0);
+            } else if (sandboxBackend === "sandbox-exec") {
+              expect(typeof sandboxProfile).toBe("string");
+              expect(sandboxProfile!.length).toBeGreaterThan(0);
+            }
+            return proposal.id === "cand-low"
               ? {
                   candidate: {
                     gatePass: 1.0,
@@ -393,7 +405,8 @@ describe("Deep-loop rsiOptimize & Composite ΔS", () => {
                   regressionPassed: 1,
                   regressionTotal: 1,
                   observedOutcome: "High gain",
-                },
+                };
+          },
         }).execute,
       });
 
@@ -485,6 +498,55 @@ describe("Deep-loop rsiOptimize & Composite ΔS", () => {
       expect(t2Out.tier).toBe(2);
       expect(t2Out.checkpointDecision).toBe("approve");
       expect(t2Out.commitSha).toBeTruthy();
+
+      // Default probe runner passes sandbox config into RegressionCase.verify
+      let verifySawSandbox = false;
+      workflows.defineWorkflowFunction({
+        name: "rsi_default_probe_sandbox",
+        execute: createRsiOptimizeWorkflow({
+          piHome,
+          workspaceDir: repoDir,
+          tier3ExpectedPin: pin,
+          simStore,
+          mode: "sequential",
+          candidateCount: 1,
+          baseline: { gatePass: 0.5, replErrorRate: 0.4, turns: 10, cost: 1.0 },
+          regressionSuite: [
+            {
+              id: "reg-sandbox",
+              verify: ({ sandboxBackend, sandboxArgs, sandboxProfile }) => {
+                verifySawSandbox = true;
+                expect(sandboxBackend).toBeDefined();
+                if (sandboxBackend === "bwrap") {
+                  expect(Array.isArray(sandboxArgs)).toBe(true);
+                  expect(sandboxArgs!.length).toBeGreaterThan(0);
+                } else if (sandboxBackend === "sandbox-exec") {
+                  expect(typeof sandboxProfile).toBe("string");
+                  expect(sandboxProfile!.length).toBeGreaterThan(0);
+                }
+                return true;
+              },
+            },
+          ],
+          proposer: (diag): RsiProposal => ({
+            id: "cand-sandbox",
+            rootCauseId: diag.rootCauseId,
+            summary: "Default probe sandbox note",
+            rationale: "Verify sandbox config reaches RegressionCase.verify",
+            predictedOutcome: "Pass",
+            targetPath: "prompt/notes.md",
+            action: "add",
+            content: "Run inside sandbox.",
+          }),
+        }).execute,
+      });
+      const sandboxOut = await workflows.executeDirect<RsiOptimizeResult>({
+        runId: "run-default-probe-sandbox",
+        workflowName: "rsi_default_probe_sandbox",
+        input: { piHome, workspaceDir: repoDir, rootCauseId: "rc-sandbox" },
+      });
+      expect(sandboxOut.status).toBe("promoted");
+      expect(verifySawSandbox).toBe(true);
     } finally {
       await harness.close(BACKGROUND_CONTEXT);
       await workflows.close();

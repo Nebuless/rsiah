@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, mkdir, readdir, readFile, rm } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -135,11 +135,9 @@ export async function computeWorkspaceTreeHash(workspaceDir: string): Promise<st
     os.tmpdir(),
     `harsi-tree-idx-${process.pid}-${randomUUID().slice(0, 8)}`,
   );
-  const gitDirIndex = path.join(resolved, ".git", "index");
 
   try {
     await mkdir(path.dirname(tmpIndex), { recursive: true });
-    await copyFile(gitDirIndex, tmpIndex).catch(() => undefined);
     const env = { ...process.env, GIT_INDEX_FILE: tmpIndex };
     await execFileAsync("git", ["add", "-A"], { cwd: resolved, env });
     const { stdout } = await execFileAsync("git", ["write-tree"], {

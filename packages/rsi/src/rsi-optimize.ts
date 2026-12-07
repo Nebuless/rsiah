@@ -52,6 +52,9 @@ export interface RegressionCase {
     readonly harnessProbeDir: string;
     readonly workspaceProbeDir: string;
     readonly proposal: RsiProposal;
+    readonly sandboxBackend?: SandboxBackend;
+    readonly sandboxArgs?: readonly string[];
+    readonly sandboxProfile?: string;
   }) => Promise<boolean> | boolean;
 }
 
@@ -84,6 +87,8 @@ export interface ProbeContext {
   readonly workspaceProbeDir: string;
   readonly forkedConvId?: string;
   readonly sandboxBackend: SandboxBackend;
+  readonly sandboxArgs?: readonly string[];
+  readonly sandboxProfile?: string;
 }
 
 export interface ProbeEvalResult {
@@ -489,8 +494,10 @@ export async function executeRsiOptimize(
         }
 
         const sandboxBackend = await detectSandboxBackend();
+        let sandboxArgs: readonly string[] | undefined;
+        let sandboxProfile: string | undefined;
         if (sandboxBackend === "bwrap") {
-          buildBwrapArgs({
+          sandboxArgs = buildBwrapArgs({
             workspaceDir: workspaceProbeDir,
             piHome,
             readOnly: true,
@@ -498,7 +505,7 @@ export async function executeRsiOptimize(
             command: ["echo", "sandbox-ready"],
           });
         } else if (sandboxBackend === "sandbox-exec") {
-          buildSeatbeltProfile({
+          sandboxProfile = buildSeatbeltProfile({
             workspaceDir: workspaceProbeDir,
             piHome,
             readOnly: true,
@@ -514,6 +521,8 @@ export async function executeRsiOptimize(
             workspaceProbeDir,
             ...(forkedConvId !== undefined ? { forkedConvId } : {}),
             sandboxBackend,
+            ...(sandboxArgs !== undefined ? { sandboxArgs } : {}),
+            ...(sandboxProfile !== undefined ? { sandboxProfile } : {}),
           });
         }
 
@@ -525,6 +534,9 @@ export async function executeRsiOptimize(
               harnessProbeDir: probeHarnessDir,
               workspaceProbeDir,
               proposal,
+              sandboxBackend,
+              ...(sandboxArgs !== undefined ? { sandboxArgs } : {}),
+              ...(sandboxProfile !== undefined ? { sandboxProfile } : {}),
             });
           } else if (testCase.expectedSubstring) {
             ok = proposal.content.includes(testCase.expectedSubstring);

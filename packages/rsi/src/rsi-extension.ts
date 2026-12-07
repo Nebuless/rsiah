@@ -147,12 +147,14 @@ export function createContinualRsiExtension(
         const evalRes = await canary.recordTurn(task.input.canaryTurn);
         canaryStatus = evalRes.status;
 
-        const totalEvents = await runtime.commit(async (tx) => {
+        let countValue = 0;
+        await runtime.commit(async (tx) => {
           const doc = await tx.doc(RsiFrictionDoc, convId);
           if (task.input.events.length > 0) {
             doc.events = [...doc.events, ...task.input.events];
           }
           const count = doc.events.length;
+          countValue = count;
           return {
             status: "terminal" as const,
             outcome: {
@@ -166,7 +168,6 @@ export function createContinualRsiExtension(
           };
         }, context);
 
-        const countValue = typeof totalEvents === "number" ? totalEvents : 0;
         if (
           options.onFrictionThreshold &&
           task.input.events.length > 0 &&

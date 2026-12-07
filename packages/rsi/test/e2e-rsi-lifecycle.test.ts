@@ -109,12 +109,20 @@ describe("E2E RSI Lifecycle (Section 11 with scripted fauxProvider)", () => {
       onEvent: (evt) => events.push(evt),
     });
 
+    const thresholdTriggers: Array<{
+      readonly conversationId: number;
+      readonly eventCount: number;
+    }> = [];
     const rsiExt = createContinualRsiExtension({
       piHome,
       workspaceDir: repoDir,
       simStore,
       canary,
       role: "developer",
+      frictionThreshold: 3,
+      onFrictionThreshold: ({ conversationId, events: batch }) => {
+        thresholdTriggers.push({ conversationId, eventCount: batch.length });
+      },
     });
 
     const repl = createReplExtension({
@@ -210,6 +218,11 @@ describe("E2E RSI Lifecycle (Section 11 with scripted fauxProvider)", () => {
         BACKGROUND_CONTEXT,
       );
       expect(friction?.events.length).toBeGreaterThanOrEqual(3);
+      expect(thresholdTriggers).toHaveLength(1);
+      expect(thresholdTriggers[0]).toEqual({
+        conversationId: Number(conv.id),
+        eventCount: 1,
+      });
 
       const sessionHarness = await harness.snapshot(
         RsiSessionHarnessDoc,

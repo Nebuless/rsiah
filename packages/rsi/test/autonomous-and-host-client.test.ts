@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -194,6 +195,27 @@ describe("Bounded Autonomous Mode (/goal, /heartbeat, /autonomous --gate)", () =
     expect(await scheduler.triggerOnce()).toBe(false);
     expect(ticks).toBe(2);
     expect(scheduler.getTickCount()).toBe(2);
+  });
+
+  it("computeWorkspaceTreeHash avoids racy-clean .git/index stat-cache bugs on same-length immediate edits", async () => {
+    const repoDir = await makeTempDir("harsi-tree-hash-race-");
+    await initGitRepo(repoDir);
+
+    const h1 = await computeWorkspaceTreeHash(repoDir);
+    // Same-length replacement immediately after git commit (within same second)
+    await writeFile(path.join(repoDir, "index.ts"), "export const v = 2;\n", "utf8");
+    const h2 = await computeWorkspaceTreeHash(repoDir);
+    expect(h2).not.toBe(h1);
+
+    // Repeated calls on unchanged modified tree remain deterministic
+    const h2Again = await computeWorkspaceTreeHash(repoDir);
+    expect(h2Again).toBe(h2);
+
+    // Another immediate same-length edit changes hash again
+    await writeFile(path.join(repoDir, "index.ts"), "export const v = 3;\n", "utf8");
+    const h3 = await computeWorkspaceTreeHash(repoDir);
+    expect(h3).not.toBe(h2);
+    expect(h3).not.toBe(h1);
   });
 });
 
@@ -391,6 +413,59 @@ describe("createHarsiHostClient() Section 10 Contract", () => {
       // 14: runOAuthLogin
       await client.runOAuthLogin("anthropic");
       expect(oauthInvoked).toBe("anthropic");
+
+      // 15: undoLastHarnessEdit(false) reverts without logging to SIM; undoLastHarnessEdit(true) reverts and logs to SIM
+      const harnessDir = path.join(piHome, "harness");
+      const notePath = path.join(harnessDir, "prompt", "notes.md");
+      await writeFile(notePath, "First harness edit\n", "utf8");
+      await execFileAsync("git", ["add", "prompt/notes.md"], { cwd: harnessDir });
+      await execFileAsync("git", ["commit", "-m", "feat: first harness edit"], {
+        cwd: harnessDir,
+      });
+
+      const simCountBeforeFalse = (await simStore.listRecords()).length;
+      await client.undoLastHarnessEdit(false);
+      expect(existsSync(notePath)).toBe(false);
+      const { stdout: revertSubject1 } = await execFileAsync(
+        "git",
+        ["log", "-1", "--pretty=%s"],
+        { cwd: harnessDir },
+      );
+      expect(revertSubject1.trim()).toContain("Revert");
+      expect((await simStore.listRecords()).length).toBe(simCountBeforeFalse);
+
+      await writeFile(notePath, "Second harness edit\n", "utf8");
+      await execFileAsync("git", ["add", "prompt/notes.md"], { cwd: harnessDir });
+      await execFileAsync("git", ["commit", "-m", "feat: second harness edit"], {
+        cwd: harnessDir,
+      });
+      const { stdout: secondShaOut } = await execFileAsync(
+        "git",
+        ["rev-parse", "HEAD"],
+        { cwd: harnessDir },
+      );
+      const secondSha = secondShaOut.trim();
+
+      await client.undoLastHarnessEdit(true);
+      expect(existsSync(notePath)).toBe(false);
+
+      const simLogRaw = await readFile(
+        path.join(harnessDir, "sim", "sim-log.jsonl"),
+        "utf8",
+      );
+      const simLines = simLogRaw
+        .trim()
+        .split("\n")
+        .filter((l) => l.length > 0)
+        .map((l) => JSON.parse(l) as { outcome: string; reason?: string; revertedCommitSha?: string });
+      expect(
+        simLines.some(
+          (rec) =>
+            rec.outcome === "reverted" &&
+            rec.reason === "MANUAL_UNDO" &&
+            rec.revertedCommitSha === secondSha,
+        ),
+      ).toBe(true);
     } finally {
       await harness.close(BACKGROUND_CONTEXT);
       await workflows.close();
