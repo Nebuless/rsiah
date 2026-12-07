@@ -184,5 +184,20 @@ describe("TuiSlotRegistry, HeaderPillBar, and StatusFooter", () => {
         expect(visibleWidth(line)).toBeLessThanOrEqual(width);
       }
     }
+
+    // Non-hex harnessSha labels (e.g. "uncommitted") must NOT be mid-word truncated
+    const uncommittedFooter = new StatusFooter(
+      {
+        status: { ...status, harnessSha: "uncommitted", sessionOverlayCount: 0 },
+        taskGraph,
+        theme,
+      },
+      registry,
+    );
+    const uncommittedPlain = stripTerminalSequences(
+      uncommittedFooter.render(160)[1] ?? "",
+    );
+    expect(uncommittedPlain).toContain("harness@uncommitted");
+    expect(uncommittedPlain).not.toContain("harness@uncommi ");
   });
 });

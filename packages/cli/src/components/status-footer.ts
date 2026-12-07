@@ -202,8 +202,9 @@ export class StatusFooter implements Component {
     )}`;
     leftParts.push(modelSegment);
 
+    const isHexSha = /^[0-9a-f]+$/i.test(status.harnessSha);
     const shortSha =
-      status.harnessSha.length > 7
+      isHexSha && status.harnessSha.length > 7
         ? status.harnessSha.slice(0, 7)
         : status.harnessSha;
     const notesSuffix =
@@ -254,21 +255,30 @@ export class StatusFooter implements Component {
       ),
     );
 
-    const leftText = leftParts.join(theme.fg("footerText", "  |  "));
-    const rightText = rightParts.join(theme.fg("footerText", "  |  "));
-
-    const leftWidth = visibleWidth(leftText);
+    const sep = theme.fg("footerText", "  |  ");
+    const rightText = rightParts.join(sep);
     const rightWidth = visibleWidth(rightText);
+
+    // Drop trailing left segments (e.g. harness@...) cleanly at narrow widths
+    // rather than slicing a label mid-word.
+    const fittedLeft = [...leftParts];
+    let leftText = fittedLeft.join(sep);
+    let leftWidth = visibleWidth(leftText);
+    while (fittedLeft.length > 1 && leftWidth + rightWidth + 2 > width) {
+      fittedLeft.pop();
+      leftText = fittedLeft.join(sep);
+      leftWidth = visibleWidth(leftText);
+    }
 
     let footerLine: string;
     if (leftWidth + rightWidth + 2 <= width) {
       const gap = " ".repeat(width - leftWidth - rightWidth);
       footerLine = `${leftText}${gap}${rightText}`;
     } else {
-      footerLine = truncateToWidth(`${leftText}  |  ${rightText}`, width);
+      footerLine = truncateToWidth(`${leftText}  |  ${rightText}`, width, "…");
     }
 
-    lines.push(truncateToWidth(footerLine, width));
+    lines.push(truncateToWidth(footerLine, width, "…"));
     return lines;
   }
 }

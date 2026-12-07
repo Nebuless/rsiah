@@ -423,6 +423,50 @@ function extractDiscoveredIds(payload: unknown): string[] {
  * non-secret config + secret credentials, writing discovered metadata ONLY to
  * `custom-provider-sync.json` (never writing secrets).
  */
+export interface ModelsDevCatalogFile {
+  readonly version: 1;
+  readonly syncedAt: number;
+  readonly models: Readonly<Record<string, CustomModelConfig>>;
+}
+
+function getModelsDevCatalogPath(piHome: string): string {
+  return path.join(path.resolve(piHome), "run", "models-dev-catalog.json");
+}
+
+function stripUndefined<T extends object>(obj: T): Partial<T> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(obj)) {
+    if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out as Partial<T>;
+}
+
+async function readModelsDevCatalogMap(
+  piHome: string,
+): Promise<Map<string, CustomModelConfig>> {
+  const catalogPath = getModelsDevCatalogPath(piHome);
+  try {
+    const parsed = await readJsonFileOrDefault<ModelsDevCatalogFile | null>(
+      catalogPath,
+      null,
+    );
+    if (!parsed || typeof parsed.models !== "object" || parsed.models === null) {
+      return new Map();
+    }
+    const map = new Map<string, CustomModelConfig>();
+    for (const [key, entry] of Object.entries(parsed.models)) {
+      if (entry && typeof entry.id === "string") {
+        map.set(key, entry);
+      }
+    }
+    return map;
+  } catch {
+    return new Map();
+  }
+}
+
 export async function discoverCustomProviderModels(
   piHome: string,
   rawSlug: string,
@@ -464,21 +508,31 @@ export async function discoverCustomProviderModels(
 
   const payload = (await response.json()) as unknown;
   const ids = extractDiscoveredIds(payload);
-  const discoveredModels: CustomModelConfig[] = ids.map((id) => ({
-    id,
-    name: id,
-  }));
+  const catalog = await readModelsDevCatalogMap(piHome);
 
   const { syncPath } = getBetterCustomPaths(piHome);
-  await withFileLock(
+  return withFileLock(
     syncPath,
     async () => {
       const existingSync = await readCustomProviderSyncFile(piHome);
       const prev = existingSync.providers[providerId];
+      const prevById = new Map(
+        (prev?.discoveredModels ?? []).map((item) => [item.id, item]),
+      );
+      let matchedCount = 0;
+      const discoveredModels: CustomModelConfig[] = ids.map((id) => {
+        const base = prevById.get(id) ?? { id, name: id };
+        const meta = lookupCatalogMetadata(catalog, id);
+        if (meta) {
+          matchedCount += 1;
+        }
+        return applyCatalogMetadata(base, meta);
+      });
       const nextEntry: CustomProviderSyncEntry = {
         syncedAt: Date.now(),
         discoveredModels,
-        modelsDevMatchedCount: prev?.modelsDevMatchedCount ?? 0,
+        modelsDevMatchedCount:
+          matchedCount > 0 ? matchedCount : (prev?.modelsDevMatchedCount ?? 0),
       };
       await writeFileAtomic(
         syncPath,
@@ -495,11 +549,10 @@ export async function discoverCustomProviderModels(
         )}\n`,
         0o644,
       );
+      return discoveredModels;
     },
     { initialContent: '{\n  "version": 1,\n  "providers": {}\n}\n', mode: 0o644 },
   );
-
-  return discoveredModels;
 }
 
 interface ModelsDevModelEntry {
@@ -515,6 +568,8 @@ interface ModelsDevModelEntry {
     readonly output?: number;
     readonly cache_read?: number;
     readonly cache_write?: number;
+    readonly cacheRead?: number;
+    readonly cacheWrite?: number;
   };
   readonly modalities?: {
     readonly input?: readonly string[];
@@ -525,36 +580,256 @@ interface ModelsDevProviderEntry {
   readonly models?: Readonly<Record<string, ModelsDevModelEntry>>;
 }
 
+function extractModelsDevCost(
+  rawCost: ModelsDevModelEntry["cost"],
+): ModelCost | undefined {
+  if (!rawCost || typeof rawCost !== "object") {
+    return undefined;
+  }
+  const hasAny =
+    rawCost.input !== undefined ||
+    rawCost.output !== undefined ||
+    rawCost.cache_read !== undefined ||
+    rawCost.cache_write !== undefined ||
+    rawCost.cacheRead !== undefined ||
+    rawCost.cacheWrite !== undefined;
+  if (!hasAny) {
+    return undefined;
+  }
+  return {
+    input: rawCost.input ?? 0,
+    output: rawCost.output ?? 0,
+    cacheRead: rawCost.cache_read ?? rawCost.cacheRead ?? 0,
+    cacheWrite: rawCost.cache_write ?? rawCost.cacheWrite ?? 0,
+  };
+}
+
+function toCatalogModelConfig(
+  id: string,
+  meta: ModelsDevModelEntry,
+): CustomModelConfig {
+  const modalities: ModelInputModality[] = [];
+  if (meta.modalities?.input?.includes("text") ?? true) {
+    modalities.push("text");
+  }
+  if (meta.modalities?.input?.includes("image")) {
+    modalities.push("image");
+  }
+  const cost = extractModelsDevCost(meta.cost);
+  return {
+    id,
+    ...(meta.name ? { name: meta.name } : {}),
+    ...(meta.reasoning !== undefined ? { reasoning: meta.reasoning } : {}),
+    ...(meta.limit?.context !== undefined
+      ? { contextWindow: meta.limit.context }
+      : {}),
+    ...(meta.limit?.output !== undefined
+      ? { maxTokens: meta.limit.output }
+      : {}),
+    ...(cost ? { cost } : {}),
+    ...(modalities.length > 0 ? { input: modalities } : {}),
+  };
+}
+
+function insertPreferredCatalogEntry(
+  index: Map<string, CustomModelConfig>,
+  exactKeys: Set<string>,
+  exactPricedKeys: Set<string>,
+  key: string,
+  candidate: CustomModelConfig,
+  isExact: boolean,
+): void {
+  if (!key) {
+    return;
+  }
+  const existing = index.get(key);
+  const wasExact = exactKeys.has(key);
+  const wasExactPriced = exactPricedKeys.has(key);
+  if (isExact) {
+    exactKeys.add(key);
+    if (candidate.cost) {
+      if (!wasExactPriced) {
+        exactPricedKeys.add(key);
+        index.set(key, candidate);
+      }
+      return;
+    }
+    if (!existing) {
+      index.set(key, candidate);
+    } else if (!wasExact) {
+      index.set(
+        key,
+        existing.cost ? { ...candidate, cost: { ...existing.cost } } : candidate,
+      );
+    }
+    return;
+  }
+  if (wasExact && existing) {
+    if (!wasExactPriced && !existing.cost && candidate.cost) {
+      index.set(key, { ...existing, cost: { ...candidate.cost } });
+    }
+    return;
+  }
+  if (!existing || (!existing.cost && Boolean(candidate.cost))) {
+    index.set(key, candidate);
+  }
+}
+
 function indexModelsDevCatalog(
   rawCatalog: unknown,
-): Map<string, ModelsDevModelEntry> {
-  const index = new Map<string, ModelsDevModelEntry>();
-  if (typeof rawCatalog !== "object" || rawCatalog === null) {
+): Map<string, CustomModelConfig> {
+  const index = new Map<string, CustomModelConfig>();
+  const exactKeys = new Set<string>();
+  const exactPricedKeys = new Set<string>();
+  if (typeof rawCatalog !== "object" || rawCatalog === null || Array.isArray(rawCatalog)) {
     return index;
   }
-  for (const providerBlock of Object.values(
+  for (const [providerKey, providerBlock] of Object.entries(
     rawCatalog as Readonly<Record<string, ModelsDevProviderEntry>>,
   )) {
-    if (!providerBlock || typeof providerBlock.models !== "object") {
+    if (
+      !providerBlock ||
+      typeof providerBlock !== "object" ||
+      Array.isArray(providerBlock) ||
+      typeof providerBlock.models !== "object" ||
+      providerBlock.models === null ||
+      Array.isArray(providerBlock.models)
+    ) {
       continue;
     }
     for (const [modelId, meta] of Object.entries(providerBlock.models)) {
-      index.set(modelId, meta);
-      const slashIdx = modelId.indexOf("/");
-      if (slashIdx !== -1) {
-        const shortId = modelId.slice(slashIdx + 1);
-        if (!index.has(shortId)) {
-          index.set(shortId, meta);
-        }
+      if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
+        continue;
+      }
+      const hasRawMeta =
+        meta.name !== undefined ||
+        meta.reasoning !== undefined ||
+        meta.limit !== undefined ||
+        meta.cost !== undefined ||
+        meta.modalities !== undefined;
+      if (!hasRawMeta) {
+        continue;
+      }
+      const candidate = toCatalogModelConfig(modelId, meta);
+      insertPreferredCatalogEntry(
+        index,
+        exactKeys,
+        exactPricedKeys,
+        modelId,
+        candidate,
+        true,
+      );
+
+      if (providerKey && !modelId.startsWith(`${providerKey}/`)) {
+        insertPreferredCatalogEntry(
+          index,
+          exactKeys,
+          exactPricedKeys,
+          `${providerKey}/${modelId}`,
+          candidate,
+          false,
+        );
+      }
+
+      const firstSlash = modelId.indexOf("/");
+      if (firstSlash !== -1) {
+        insertPreferredCatalogEntry(
+          index,
+          exactKeys,
+          exactPricedKeys,
+          modelId.slice(firstSlash + 1),
+          candidate,
+          false,
+        );
+      }
+      const lastSlash = modelId.lastIndexOf("/");
+      if (lastSlash > firstSlash) {
+        insertPreferredCatalogEntry(
+          index,
+          exactKeys,
+          exactPricedKeys,
+          modelId.slice(lastSlash + 1),
+          candidate,
+          false,
+        );
       }
     }
   }
   return index;
 }
 
+function lookupCatalogMetadata(
+  catalog: ReadonlyMap<string, CustomModelConfig>,
+  modelId: string,
+): CustomModelConfig | undefined {
+  if (catalog.size === 0) {
+    return undefined;
+  }
+  const candidates: string[] = [modelId];
+  const firstSlash = modelId.indexOf("/");
+  if (firstSlash !== -1) {
+    const afterFirst = modelId.slice(firstSlash + 1);
+    if (afterFirst) {
+      candidates.push(afterFirst);
+    }
+  }
+  const lastSlash = modelId.lastIndexOf("/");
+  if (lastSlash > firstSlash) {
+    const afterLast = modelId.slice(lastSlash + 1);
+    if (afterLast) {
+      candidates.push(afterLast);
+    }
+  }
+
+  let firstMatch: CustomModelConfig | undefined;
+  for (const key of candidates) {
+    const hit = catalog.get(key);
+    if (!hit) {
+      continue;
+    }
+    if (!firstMatch) {
+      firstMatch = hit;
+    }
+    if (hit.cost) {
+      return firstMatch === hit
+        ? hit
+        : { ...firstMatch, cost: { ...hit.cost } };
+    }
+  }
+  return firstMatch;
+}
+
+function applyCatalogMetadata(
+  model: CustomModelConfig,
+  meta: CustomModelConfig | undefined,
+  options?: { overwriteCost?: boolean },
+): CustomModelConfig {
+  if (!meta) {
+    return model;
+  }
+  const shouldApplyCost = Boolean(meta.cost) && (options?.overwriteCost || !model.cost);
+  return {
+    ...model,
+    ...(meta.name && !model.name ? { name: meta.name } : {}),
+    ...(meta.reasoning !== undefined && model.reasoning === undefined
+      ? { reasoning: meta.reasoning }
+      : {}),
+    ...(meta.contextWindow !== undefined && model.contextWindow === undefined
+      ? { contextWindow: meta.contextWindow }
+      : {}),
+    ...(meta.maxTokens !== undefined && model.maxTokens === undefined
+      ? { maxTokens: meta.maxTokens }
+      : {}),
+    ...(shouldApplyCost && meta.cost ? { cost: { ...meta.cost } } : {}),
+    ...(meta.input && meta.input.length > 0 && !model.input
+      ? { input: [...meta.input] }
+      : {}),
+  };
+}
+
 /**
  * Sync model limits, cost, and capability metadata from `models.dev` JSON
- * into `custom-provider-sync.json` (non-secret store).
+ * into `custom-provider-sync.json` (non-secret store) and `<piHome>/run/models-dev-catalog.json`.
  * Degrades gracefully when offline or when `models.dev` returns an HTTP/parse error,
  * returning the existing sync state with `offline: true` and a `warning`.
  */
@@ -570,6 +845,7 @@ export async function syncModelsDevMetadata(
   const url = options.url ?? "https://models.dev/api.json";
 
   let rawCatalog: unknown;
+  let catalogIndex: Map<string, CustomModelConfig>;
   try {
     const response = await fetchFn(url, {
       method: "GET",
@@ -581,6 +857,10 @@ export async function syncModelsDevMetadata(
       );
     }
     rawCatalog = (await response.json()) as unknown;
+    catalogIndex = indexModelsDevCatalog(rawCatalog);
+    if (catalogIndex.size === 0) {
+      throw new Error("models.dev returned an empty or malformed catalog");
+    }
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     const existingSync = await readCustomProviderSyncFile(piHome);
@@ -591,7 +871,18 @@ export async function syncModelsDevMetadata(
     };
   }
 
-  const catalogIndex = indexModelsDevCatalog(rawCatalog);
+  const syncedAt = Date.now();
+  const catalogPath = getModelsDevCatalogPath(piHome);
+  const catalogFile: ModelsDevCatalogFile = {
+    version: 1,
+    syncedAt,
+    models: Object.fromEntries(catalogIndex.entries()),
+  };
+  await writeFileAtomic(
+    catalogPath,
+    `${JSON.stringify(catalogFile)}\n`,
+    0o644,
+  );
 
   const config = await readCustomProvidersConfig(piHome);
   const { syncPath } = getBetterCustomPaths(piHome);
@@ -607,6 +898,9 @@ export async function syncModelsDevMetadata(
       for (const entry of config.providers) {
         const providerId = toCustomProviderId(entry.slug);
         const prevSync = existingSync.providers[providerId];
+        const explicitCostIds = new Set(
+          entry.models.filter((m) => m.cost !== undefined).map((m) => m.id),
+        );
         const mergedCandidates = mergeModelLists(
           entry.models,
           prevSync?.discoveredModels ?? [],
@@ -614,50 +908,18 @@ export async function syncModelsDevMetadata(
 
         let matchedCount = 0;
         const enriched: CustomModelConfig[] = mergedCandidates.map((model) => {
-          const meta = catalogIndex.get(model.id);
+          const meta = lookupCatalogMetadata(catalogIndex, model.id);
           if (!meta) {
             return model;
           }
           matchedCount += 1;
-          const modalities: ModelInputModality[] = [];
-          if (meta.modalities?.input?.includes("text") ?? true) {
-            modalities.push("text");
-          }
-          if (meta.modalities?.input?.includes("image")) {
-            modalities.push("image");
-          }
-
-          return {
-            ...model,
-            ...(meta.name && !model.name ? { name: meta.name } : {}),
-            ...(meta.reasoning !== undefined && model.reasoning === undefined
-              ? { reasoning: meta.reasoning }
-              : {}),
-            ...(meta.limit?.context !== undefined &&
-            model.contextWindow === undefined
-              ? { contextWindow: meta.limit.context }
-              : {}),
-            ...(meta.limit?.output !== undefined && model.maxTokens === undefined
-              ? { maxTokens: meta.limit.output }
-              : {}),
-            ...(meta.cost && !model.cost
-              ? {
-                  cost: {
-                    input: meta.cost.input ?? 0,
-                    output: meta.cost.output ?? 0,
-                    cacheRead: meta.cost.cache_read ?? 0,
-                    cacheWrite: meta.cost.cache_write ?? 0,
-                  },
-                }
-              : {}),
-            ...(modalities.length > 0 && !model.input
-              ? { input: modalities }
-              : {}),
-          };
+          return applyCatalogMetadata(model, meta, {
+            overwriteCost: !explicitCostIds.has(model.id),
+          });
         });
 
         nextProviders[providerId] = {
-          syncedAt: Date.now(),
+          syncedAt,
           discoveredModels: enriched,
           modelsDevMatchedCount: matchedCount,
         };
@@ -691,7 +953,7 @@ function mergeModelLists(
   }
   for (const item of configured) {
     const prev = byId.get(item.id);
-    byId.set(item.id, prev ? { ...prev, ...item } : item);
+    byId.set(item.id, prev ? { ...prev, ...stripUndefined(item) } : item);
   }
   return [...byId.values()];
 }
@@ -772,14 +1034,85 @@ function createCustomProviderAuth(
   };
 }
 
+function buildBuiltinModelsCatalog(
+  models: MutableModels,
+): Map<string, CustomModelConfig> {
+  const catalog = new Map<string, CustomModelConfig>();
+  for (const provider of models.getProviders()) {
+    if (provider.id.startsWith("custom.")) {
+      continue;
+    }
+    for (const model of models.getModels(provider.id)) {
+      const hasNonZeroCost =
+        model.cost.input > 0 ||
+        model.cost.output > 0 ||
+        model.cost.cacheRead > 0 ||
+        model.cost.cacheWrite > 0;
+      if (!hasNonZeroCost) {
+        continue;
+      }
+      const entry: CustomModelConfig = {
+        id: model.id,
+        name: model.name,
+        input: [...model.input],
+        cost: { ...model.cost },
+        reasoning: model.reasoning,
+        contextWindow: model.contextWindow,
+        maxTokens: model.maxTokens,
+      };
+      if (!catalog.has(model.id)) {
+        catalog.set(model.id, entry);
+      }
+      const firstSlash = model.id.indexOf("/");
+      if (firstSlash !== -1) {
+        const afterFirst = model.id.slice(firstSlash + 1);
+        if (afterFirst && !catalog.has(afterFirst)) {
+          catalog.set(afterFirst, entry);
+        }
+      }
+      const qualified = `${provider.id}/${model.id}`;
+      if (!catalog.has(qualified)) {
+        catalog.set(qualified, entry);
+      }
+    }
+  }
+  return catalog;
+}
+
+function enrichModelsFromCatalogs(
+  models: readonly CustomModelConfig[],
+  modelsDevCatalog: ReadonlyMap<string, CustomModelConfig>,
+  builtinCatalog?: ReadonlyMap<string, CustomModelConfig>,
+): CustomModelConfig[] {
+  return models.map((model) => {
+    let enriched = applyCatalogMetadata(
+      model,
+      lookupCatalogMetadata(modelsDevCatalog, model.id),
+    );
+    if (builtinCatalog && builtinCatalog.size > 0) {
+      enriched = applyCatalogMetadata(
+        enriched,
+        lookupCatalogMetadata(builtinCatalog, model.id),
+      );
+    }
+    return enriched;
+  });
+}
+
 function buildSingleCustomProvider(
   piHome: string,
   entry: CustomProviderConfig,
   syncedModels: readonly CustomModelConfig[],
+  modelsDevCatalog: ReadonlyMap<string, CustomModelConfig> = new Map(),
+  builtinCatalog?: ReadonlyMap<string, CustomModelConfig>,
 ): Provider<CustomProtocolApi> {
   const providerId = toCustomProviderId(entry.slug);
   const auth = createCustomProviderAuth(piHome, providerId, entry);
-  const mergedModels = mergeModelLists(entry.models, syncedModels);
+  const mergedModels = enrichModelsFromCatalogs(
+    mergeModelLists(entry.models, syncedModels),
+    modelsDevCatalog,
+    builtinCatalog,
+  );
 
   switch (entry.protocol) {
     case "openai-completions": {
@@ -872,15 +1205,21 @@ function buildSingleCustomProvider(
 export async function buildCustomProviders(
   piHome: string,
 ): Promise<readonly Provider<CustomProtocolApi>[]> {
-  const [config, sync] = await Promise.all([
+  const [config, sync, modelsDevCatalog] = await Promise.all([
     readCustomProvidersConfig(piHome),
     readCustomProviderSyncFile(piHome),
+    readModelsDevCatalogMap(piHome),
   ]);
 
   return config.providers.map((entry) => {
     const providerId = toCustomProviderId(entry.slug);
     const syncedModels = sync.providers[providerId]?.discoveredModels ?? [];
-    return buildSingleCustomProvider(piHome, entry, syncedModels);
+    return buildSingleCustomProvider(
+      piHome,
+      entry,
+      syncedModels,
+      modelsDevCatalog,
+    );
   });
 }
 
@@ -892,7 +1231,31 @@ export async function syncCustomProvidersIntoModels(
   models: MutableModels,
   piHome: string,
 ): Promise<readonly Provider<CustomProtocolApi>[]> {
-  const customProviders = await buildCustomProviders(piHome);
+  const [config, sync, modelsDevCatalog] = await Promise.all([
+    readCustomProvidersConfig(piHome),
+    readCustomProviderSyncFile(piHome),
+    readModelsDevCatalogMap(piHome),
+  ]);
+  const builtinCatalog = buildBuiltinModelsCatalog(models);
+  const customProviders = config.providers.map((entry) => {
+    const providerId = toCustomProviderId(entry.slug);
+    const syncedModels = sync.providers[providerId]?.discoveredModels ?? [];
+    const knownIds = new Set([
+      ...entry.models.map((m) => m.id),
+      ...syncedModels.map((m) => m.id),
+    ]);
+    const extraDynamicModels: CustomModelConfig[] = models
+      .getModels(providerId)
+      .filter((m) => !knownIds.has(m.id))
+      .map((m) => ({ id: m.id, name: m.name }));
+    return buildSingleCustomProvider(
+      piHome,
+      entry,
+      [...syncedModels, ...extraDynamicModels],
+      modelsDevCatalog,
+      builtinCatalog,
+    );
+  });
   const activeCustomIds = new Set(customProviders.map((p) => p.id));
 
   for (const existing of models.getProviders()) {
@@ -926,9 +1289,10 @@ export async function ensureCustomProviderModel(
     return true;
   }
 
-  const [config, sync] = await Promise.all([
+  const [config, sync, modelsDevCatalog] = await Promise.all([
     readCustomProvidersConfig(piHome),
     readCustomProviderSyncFile(piHome),
+    readModelsDevCatalogMap(piHome),
   ]);
   const entry = config.providers.find(
     (item) => toCustomProviderId(item.slug) === providerId,
@@ -938,26 +1302,25 @@ export async function ensureCustomProviderModel(
   }
 
   const syncedModels = sync.providers[providerId]?.discoveredModels ?? [];
-  const existingModels: CustomModelConfig[] = models
-    .getModels(providerId)
-    .map((m) => ({
-    id: m.id,
-    name: m.name,
-    input: m.input,
-    cost: m.cost,
-    reasoning: m.reasoning,
-    contextWindow: m.contextWindow,
-    maxTokens: m.maxTokens,
-  }));
-  const dynamicModel: CustomModelConfig = {
-    id: modelId,
-    name: modelId,
-  };
-  const updatedProvider = buildSingleCustomProvider(piHome, entry, [
-    ...syncedModels,
-    ...existingModels,
-    dynamicModel,
+  const knownIds = new Set([
+    ...entry.models.map((m) => m.id),
+    ...syncedModels.map((m) => m.id),
   ]);
+  const extraExistingModels: CustomModelConfig[] = models
+    .getModels(providerId)
+    .filter((m) => !knownIds.has(m.id))
+    .map((m) => ({ id: m.id, name: m.name }));
+  const dynamicModels: CustomModelConfig[] = knownIds.has(modelId)
+    ? []
+    : [{ id: modelId, name: modelId }];
+  const builtinCatalog = buildBuiltinModelsCatalog(models);
+  const updatedProvider = buildSingleCustomProvider(
+    piHome,
+    entry,
+    [...syncedModels, ...extraExistingModels, ...dynamicModels],
+    modelsDevCatalog,
+    builtinCatalog,
+  );
   models.setProvider(updatedProvider);
   return true;
 }
