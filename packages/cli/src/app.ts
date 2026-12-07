@@ -1243,6 +1243,7 @@ export class HarsiTuiApp {
           nextModelIds.length !== initialModelIds.length ||
           nextModelIds.some((id, idx) => id !== initialModelIds[idx]);
         if (changed) {
+          overlay.setModels(nextModelIds);
           overlay.setItems(
             buildCommandPaletteItems({
               index: this.autocomplete.getIndex(),

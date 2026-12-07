@@ -584,4 +584,72 @@ describe("HarsiTuiApp overlays and drawers PTY integration", () => {
       app.stop();
     }
   });
+
+  it("supports staged Tab argument completion and Enter execution in Command Palette", async () => {
+    const { app, terminal } = createAppHarness();
+    const executed: string[] = [];
+    app.submitInput = async (raw: string) => {
+      executed.push(raw);
+      return { ok: true, kind: "command", parsed: { kind: "empty", rawInput: raw } };
+    };
+    app.start();
+    try {
+      await flushAsync();
+
+      // 1. /reasoning -> Tab -> shows thinking levels -> filter 'hi' -> Tab -> Enter
+      terminal.sendInput("\x10"); // Ctrl+P
+      expect(app.getActiveOverlayKind()).toBe("command-palette");
+      for (const ch of "reas") {
+        terminal.sendInput(ch);
+      }
+      terminal.sendInput("\t"); // Tab completes `/reasoning `
+      const reasoningScreen = terminal.getVisibleText();
+      expect(reasoningScreen).toContain("> /reasoning ");
+      expect(reasoningScreen).toContain("high");
+      expect(reasoningScreen).toContain("xhigh");
+      for (const ch of "hi") {
+        terminal.sendInput(ch);
+      }
+      terminal.sendInput("\t"); // Tab completes `/reasoning high`
+      expect(terminal.getVisibleText()).toContain("> /reasoning high");
+      terminal.sendInput("\r"); // Enter executes
+      await flushAsync();
+      expect(app.getActiveOverlayKind()).toBeUndefined();
+      expect(executed[executed.length - 1]).toBe("/reasoning high");
+
+      // 2. Two-stage /skills -> Tab -> preview -> Tab -> skill slug -> Enter
+      terminal.sendInput("\x10");
+      for (const ch of "/skills") {
+        terminal.sendInput(ch);
+      }
+      terminal.sendInput("\t"); // -> `/skills `
+      expect(terminal.getVisibleText()).toContain("preview");
+      for (const ch of "prev") {
+        terminal.sendInput(ch);
+      }
+      terminal.sendInput("\t"); // -> `/skills preview `
+      expect(terminal.getVisibleText()).toContain("repo-audit");
+      terminal.sendInput("\r"); // executes `/skills preview repo-audit`
+      await flushAsync();
+      expect(executed[executed.length - 1]).toBe("/skills preview repo-audit");
+
+      // 3. /skill:repo-audit -> Tab -> type free-text prompt -> Enter executes full composed skill
+      terminal.sendInput("\x10");
+      for (const ch of "repo-audit") {
+        terminal.sendInput(ch);
+      }
+      terminal.sendInput("\t"); // -> `/skill:repo-audit `
+      expect(terminal.getVisibleText()).toContain("-> (chain another skill)");
+      for (const ch of "inspect auth") {
+        terminal.sendInput(ch);
+      }
+      terminal.sendInput("\r");
+      await flushAsync();
+      expect(executed[executed.length - 1]).toBe(
+        "/skill:repo-audit inspect auth",
+      );
+    } finally {
+      app.stop();
+    }
+  });
 });

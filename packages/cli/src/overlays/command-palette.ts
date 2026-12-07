@@ -1,4 +1,7 @@
-import type { AutocompleteIndex } from "@harsi/core";
+import {
+  MODEL_THINKING_LEVELS,
+  type AutocompleteIndex,
+} from "@harsi/core";
 import { scoreFuzzyCandidate } from "../components/autocomplete.js";
 import type { TuiSlotRegistry } from "../slots/registry.js";
 import type { ResolvedTheme } from "../theme/loader.js";
@@ -9,6 +12,7 @@ import {
   isDownKey,
   isEnterKey,
   isEscapeKey,
+  isTabKey,
   isUpKey,
   renderBoxedFrame,
   type OverlayLifecycleComponent,
@@ -20,6 +24,7 @@ export type CommandPaletteCategory =
   | "skill"
   | "role"
   | "model"
+  | "arg"
   | "custom";
 
 export interface CommandPaletteItem {
@@ -28,6 +33,7 @@ export interface CommandPaletteItem {
   readonly category: CommandPaletteCategory;
   readonly description?: string;
   readonly executeValue: string;
+  readonly tabCompleteValue?: string;
 }
 
 export interface CommandPaletteOverlayOptions {
@@ -48,10 +54,18 @@ const DEFAULT_PALETTE_COMMANDS: readonly {
   readonly description: string;
 }[] = [
   { label: "/model", description: "Switch active model" },
+  {
+    label: "/reasoning",
+    description: "Set reasoning effort (off|minimal|low|medium|high|xhigh|max)",
+  },
   { label: "/role", description: "Switch active role" },
   { label: "/custom-provider", description: "Open custom providers drawer" },
-  { label: "/skills", description: "Open skills manager drawer" },
+  { label: "/skills", description: "Manage or preview skills" },
+  { label: "/workflow", description: "Run a workflow by name" },
+  { label: "/theme", description: "Switch TUI color theme" },
   { label: "/goal", description: "View or update active goal" },
+  { label: "/refine", description: "Run fast-loop harness refinement" },
+  { label: "/harness", description: "Inspect diff or undo last harness edit" },
   { label: "/harness diff", description: "Inspect harness diff" },
   { label: "/harness undo", description: "Undo last harness edit" },
   { label: "/pause-rsi", description: "Pause autonomous RSI edits" },
@@ -64,12 +78,64 @@ const DEFAULT_PALETTE_COMMANDS: readonly {
   { label: "/logout", description: "OAuth provider logout" },
 ];
 
+const COMMANDS_ACCEPTING_ARGS = new Set<string>([
+  "/reasoning",
+  "/model",
+  "/role",
+  "/skills",
+  "/workflow",
+  "/wf",
+  "/theme",
+  "/harness",
+  "/goal",
+  "/refine",
+  "/autonomous",
+  "/heartbeat",
+  "/login",
+  "/logout",
+  "/compact",
+]);
+
+const SKILLS_SUBCOMMANDS: readonly {
+  readonly name: string;
+  readonly description: string;
+  readonly takesSkillArg: boolean;
+}[] = [
+  { name: "list", description: "List discovered skills", takesSkillArg: false },
+  {
+    name: "preview",
+    description: "Preview a skill's SKILL.md content",
+    takesSkillArg: true,
+  },
+  { name: "enable", description: "Enable a skill", takesSkillArg: true },
+  { name: "disable", description: "Disable a skill", takesSkillArg: true },
+  { name: "create", description: "Create a new skill", takesSkillArg: true },
+  { name: "remove", description: "Remove a harness skill", takesSkillArg: true },
+];
+
+const HARNESS_SUBCOMMANDS: readonly {
+  readonly name: string;
+  readonly description: string;
+}[] = [
+  { name: "diff", description: "Inspect uncommitted harness diff" },
+  { name: "undo", description: "Undo last harness edit" },
+];
+
+const BUILTIN_THEMES: readonly {
+  readonly name: string;
+  readonly description: string;
+}[] = [
+  { name: "harsi-midnight", description: "Dark midnight theme" },
+  { name: "harsi-daylight", description: "Light daylight theme" },
+];
+
 const CATEGORY_BADGES: Record<CommandPaletteCategory, string> = {
   command: "[cmd]",
   workflow: "[wf]",
   skill: "[skill]",
   role: "[role]",
   model: "[model]",
+  arg: "[arg]",
   custom: "[custom]",
 };
 
@@ -184,10 +250,13 @@ export class CommandPaletteOverlay implements OverlayLifecycleComponent {
   private readonly onClose?: () => void;
   private readonly onInvalidate?: () => void;
 
+  private index?: AutocompleteIndex;
+  private models: string[];
   private items: CommandPaletteItem[];
   private filtered: CommandPaletteItem[] = [];
   private query: string;
   private selectedIndex = 0;
+  private activeStageHint?: string;
 
   constructor(options: CommandPaletteOverlayOptions) {
     this.theme = options.theme;
@@ -196,6 +265,8 @@ export class CommandPaletteOverlay implements OverlayLifecycleComponent {
     this.onClose = options.onClose;
     this.onInvalidate = options.onInvalidate;
     this.query = options.initialQuery ?? "";
+    this.index = options.index;
+    this.models = [...(options.models ?? [])];
     this.items = options.items
       ? [...options.items]
       : buildCommandPaletteItems({
@@ -213,6 +284,12 @@ export class CommandPaletteOverlay implements OverlayLifecycleComponent {
 
   setItems(items: readonly CommandPaletteItem[]): void {
     this.items = [...items];
+    this.refilter();
+    this.invalidate();
+  }
+
+  setModels(models: readonly string[]): void {
+    this.models = [...models];
     this.refilter();
     this.invalidate();
   }
@@ -265,11 +342,19 @@ export class CommandPaletteOverlay implements OverlayLifecycleComponent {
       return;
     }
 
-    if (isEnterKey(data)) {
+    if (isTabKey(data)) {
       const selected = this.getSelectedItem();
-      this.onClose?.();
       if (selected) {
-        void this.onExecute?.(selected);
+        this.applyTabCompletion(selected);
+      }
+      return;
+    }
+
+    if (isEnterKey(data)) {
+      const toRun = this.resolveEnterExecution();
+      this.onClose?.();
+      if (toRun) {
+        void this.onExecute?.(toRun);
       }
       return;
     }
@@ -304,9 +389,11 @@ export class CommandPaletteOverlay implements OverlayLifecycleComponent {
     bodyLines.push(this.theme.fg("footerText", "─".repeat(Math.min(innerWidth, 72))));
 
     if (this.filtered.length === 0) {
-      bodyLines.push(
-        this.theme.fg("footerText", `  No matching entries for "${this.query}"`),
-      );
+      const trimmed = this.query.trim();
+      const emptyMsg = trimmed.startsWith("/")
+        ? `  Press Enter to run: ${trimmed}`
+        : `  No matching entries for "${this.query}"`;
+      bodyLines.push(this.theme.fg("footerText", emptyMsg));
     } else {
       const start = Math.max(
         0,
@@ -328,7 +415,7 @@ export class CommandPaletteOverlay implements OverlayLifecycleComponent {
           : "  ";
         const badge = CATEGORY_BADGES[item.category];
         const styledBadge =
-          item.category === "custom"
+          item.category === "custom" || item.category === "arg"
             ? this.theme.fg("badgeSmall", badge)
             : this.theme.fg("footerText", badge);
         const label = selected
@@ -352,18 +439,398 @@ export class CommandPaletteOverlay implements OverlayLifecycleComponent {
       }
     }
 
+    const subtitle =
+      this.activeStageHint ??
+      `${this.filtered.length} items · fuzzy search commands, workflows, skills, roles, models, slots`;
+
     return renderBoxedFrame({
       title: "Command Palette [Ctrl+P]",
-      subtitle: `${this.filtered.length} items · fuzzy search commands, workflows, skills, roles, models, slots`,
+      subtitle,
       bodyLines,
-      footerHint: "Type to filter · ↑/↓ navigate · Enter execute · Esc close",
+      footerHint:
+        "Type to filter · Tab complete arg · ↑/↓ navigate · Enter run · Esc close",
       width,
       theme: this.theme,
       borderRole: "overlayBorder",
     });
   }
 
+  private applyTabCompletion(selected: CommandPaletteItem): void {
+    let nextQuery = selected.tabCompleteValue ?? selected.executeValue;
+    const trimmed = nextQuery.trim();
+    if (
+      selected.tabCompleteValue === undefined &&
+      (COMMANDS_ACCEPTING_ARGS.has(trimmed) ||
+        trimmed.startsWith("/skill:") ||
+        trimmed.endsWith("->"))
+    ) {
+      nextQuery = `${trimmed} `;
+    }
+    this.query = nextQuery;
+    this.refilter();
+    this.invalidate();
+  }
+
+  private resolveEnterExecution(): CommandPaletteItem | undefined {
+    const selected = this.getSelectedItem();
+    const trimmed = this.query.trim();
+    if (selected) {
+      // If the user composed a free-text command/skill beyond the selected item's executeValue
+      // (e.g., `/skill:foo build a dashboard`), run the full composed query.
+      if (
+        trimmed.startsWith("/") &&
+        trimmed.includes(" ") &&
+        !selected.executeValue.toLowerCase().startsWith(trimmed.toLowerCase()) &&
+        selected.id === "__run_composed__"
+      ) {
+        return {
+          id: trimmed,
+          label: trimmed,
+          category: trimmed.startsWith("/skill:") ? "skill" : "command",
+          executeValue: trimmed,
+        };
+      }
+      return selected;
+    }
+    if (trimmed.startsWith("/")) {
+      return {
+        id: trimmed,
+        label: trimmed,
+        category: trimmed.startsWith("/skill:") ? "skill" : "command",
+        executeValue: trimmed,
+      };
+    }
+    return undefined;
+  }
+
+  private getKnownSkills(): readonly string[] {
+    if (this.index?.skills && this.index.skills.length > 0) {
+      return this.index.skills;
+    }
+    return this.items
+      .filter((item) => item.category === "skill")
+      .map((item) => item.id.replace(/^\/skill:/, ""));
+  }
+
+  private getKnownRoles(): readonly string[] {
+    if (this.index?.roles && this.index.roles.length > 0) {
+      return this.index.roles;
+    }
+    return this.items
+      .filter((item) => item.category === "role")
+      .map((item) => item.id);
+  }
+
+  private getKnownWorkflows(): readonly string[] {
+    if (this.index?.workflows && this.index.workflows.length > 0) {
+      return this.index.workflows;
+    }
+    return this.items
+      .filter((item) => item.category === "workflow")
+      .map((item) => item.id);
+  }
+
+  private getKnownModels(): readonly string[] {
+    if (this.models.length > 0) {
+      return this.models;
+    }
+    return this.items
+      .filter((item) => item.category === "model")
+      .map((item) => item.id);
+  }
+
+  private resolveArgumentStage(): {
+    readonly hint: string;
+    readonly partial: string;
+    readonly candidates: CommandPaletteItem[];
+  } | null {
+    const raw = this.query;
+    const trimmedStart = raw.trimStart();
+    if (!trimmedStart.startsWith("/")) {
+      return null;
+    }
+    const spaceIdx = trimmedStart.indexOf(" ");
+    if (spaceIdx === -1) {
+      return null;
+    }
+
+    const head = trimmedStart.slice(0, spaceIdx);
+    const lowerHead = head.toLowerCase();
+    const rest = trimmedStart.slice(spaceIdx + 1);
+
+    // Skill pipeline chaining: `/skill:foo -> <next-skill>`
+    if (lowerHead.startsWith("/skill:")) {
+      const arrowIdx = trimmedStart.lastIndexOf("->");
+      if (arrowIdx !== -1) {
+        const afterArrow = trimmedStart.slice(arrowIdx + 2);
+        const partial = afterArrow.trimStart();
+        if (!partial.includes(" ")) {
+          const prefix = trimmedStart.slice(0, arrowIdx + 2);
+          const skills = this.getKnownSkills();
+          const candidates: CommandPaletteItem[] = skills.map((slug) => {
+            const token = slug.startsWith("/skill:") ? slug : `/skill:${slug}`;
+            const full = `${prefix} ${token}`;
+            return {
+              id: `chain:${slug}`,
+              label: token,
+              category: "skill",
+              description: `Chain skill ${slug}`,
+              executeValue: full,
+              tabCompleteValue: `${full} `,
+            };
+          });
+          return {
+            hint: `Chain next skill after ${head} -> · Tab complete · Enter run`,
+            partial,
+            candidates,
+          };
+        }
+      }
+
+      // Composing prompt or chaining after `/skill:<slug> `
+      const trimmedFull = trimmedStart.trim();
+      const candidates: CommandPaletteItem[] = [];
+      if (rest.trim().length > 0) {
+        candidates.push({
+          id: "__run_composed__",
+          label: trimmedFull,
+          category: "skill",
+          description: "Run composed skill prompt",
+          executeValue: trimmedFull,
+          tabCompleteValue: trimmedFull,
+        });
+      }
+      if (rest.trim().length === 0 || rest.trim().startsWith("-")) {
+        const baseForChain = trimmedFull.replace(/\s*-+$/, "").trim();
+        const chainVal = `${baseForChain} -> `;
+        candidates.push({
+          id: "skill-chain-arrow",
+          label: "-> (chain another skill)",
+          category: "arg",
+          description: "Chain into another /skill:<slug> pipeline",
+          executeValue: baseForChain,
+          tabCompleteValue: chainVal,
+        });
+      }
+      return {
+        hint: `Composing ${head} · type prompt or Tab '->' to chain · Enter run`,
+        partial: "",
+        candidates,
+      };
+    }
+
+    if (lowerHead === "/reasoning") {
+      const partial = rest.trimStart();
+      if (!partial.includes(" ")) {
+        const candidates: CommandPaletteItem[] = MODEL_THINKING_LEVELS.map(
+          (level) => ({
+            id: `reasoning:${level}`,
+            label: level,
+            category: "arg",
+            description: `Set reasoning effort to ${level}`,
+            executeValue: `/reasoning ${level}`,
+            tabCompleteValue: `/reasoning ${level}`,
+          }),
+        );
+        return {
+          hint: "Argument options for /reasoning · Tab complete · Enter run",
+          partial,
+          candidates,
+        };
+      }
+    }
+
+    if (lowerHead === "/model") {
+      const partial = rest.trimStart();
+      if (!partial.includes(" ")) {
+        const candidates: CommandPaletteItem[] = this.getKnownModels().map(
+          (modelId) => ({
+            id: `model-arg:${modelId}`,
+            label: modelId,
+            category: "model",
+            description: `Switch model to ${modelId}`,
+            executeValue: `/model ${modelId}`,
+            tabCompleteValue: `/model ${modelId}`,
+          }),
+        );
+        return {
+          hint: "Argument options for /model · Tab complete · Enter run",
+          partial,
+          candidates,
+        };
+      }
+    }
+
+    if (lowerHead === "/role") {
+      const partial = rest.trimStart();
+      if (!partial.includes(" ")) {
+        const candidates: CommandPaletteItem[] = this.getKnownRoles().map(
+          (role) => ({
+            id: `role-arg:${role}`,
+            label: role,
+            category: "role",
+            description: `Switch role to ${role}`,
+            executeValue: `/role ${role}`,
+            tabCompleteValue: `/role ${role}`,
+          }),
+        );
+        return {
+          hint: "Argument options for /role · Tab complete · Enter run",
+          partial,
+          candidates,
+        };
+      }
+    }
+
+    if (lowerHead === "/workflow" || lowerHead === "/wf") {
+      const partial = rest.trimStart();
+      if (!partial.includes(" ")) {
+        const candidates: CommandPaletteItem[] = this.getKnownWorkflows().map(
+          (wf) => ({
+            id: `wf-arg:${wf}`,
+            label: wf,
+            category: "workflow",
+            description: `Run workflow ${wf}`,
+            executeValue: `${head} ${wf}`,
+            tabCompleteValue: `${head} ${wf}`,
+          }),
+        );
+        return {
+          hint: `Argument options for ${head} · Tab complete · Enter run`,
+          partial,
+          candidates,
+        };
+      }
+    }
+
+    if (lowerHead === "/theme") {
+      const partial = rest.trimStart();
+      if (!partial.includes(" ")) {
+        const candidates: CommandPaletteItem[] = BUILTIN_THEMES.map((t) => ({
+          id: `theme-arg:${t.name}`,
+          label: t.name,
+          category: "arg",
+          description: t.description,
+          executeValue: `/theme ${t.name}`,
+          tabCompleteValue: `/theme ${t.name}`,
+        }));
+        return {
+          hint: "Argument options for /theme · Tab complete · Enter run",
+          partial,
+          candidates,
+        };
+      }
+    }
+
+    if (lowerHead === "/harness") {
+      const partial = rest.trimStart();
+      if (!partial.includes(" ")) {
+        const candidates: CommandPaletteItem[] = HARNESS_SUBCOMMANDS.map(
+          (sub) => ({
+            id: `harness-arg:${sub.name}`,
+            label: sub.name,
+            category: "arg",
+            description: sub.description,
+            executeValue: `/harness ${sub.name}`,
+            tabCompleteValue: `/harness ${sub.name}`,
+          }),
+        );
+        return {
+          hint: "Subcommands for /harness · Tab complete · Enter run",
+          partial,
+          candidates,
+        };
+      }
+    }
+
+    if (lowerHead === "/skills") {
+      const restTrimmedStart = rest.trimStart();
+      const subSpaceIdx = restTrimmedStart.indexOf(" ");
+      if (subSpaceIdx === -1) {
+        const candidates: CommandPaletteItem[] = SKILLS_SUBCOMMANDS.map(
+          (sub) => ({
+            id: `skills-sub:${sub.name}`,
+            label: sub.name,
+            category: "arg",
+            description: sub.description,
+            executeValue: `/skills ${sub.name}`,
+            tabCompleteValue: sub.takesSkillArg
+              ? `/skills ${sub.name} `
+              : `/skills ${sub.name}`,
+          }),
+        );
+        return {
+          hint: "Subcommands for /skills · Tab complete · Enter run",
+          partial: restTrimmedStart,
+          candidates,
+        };
+      }
+
+      const subCmd = restTrimmedStart.slice(0, subSpaceIdx).toLowerCase();
+      const skillPartial = restTrimmedStart.slice(subSpaceIdx + 1).trimStart();
+      if (
+        (subCmd === "preview" ||
+          subCmd === "enable" ||
+          subCmd === "disable" ||
+          subCmd === "remove") &&
+        !skillPartial.includes(" ")
+      ) {
+        const candidates: CommandPaletteItem[] = this.getKnownSkills().map(
+          (slug) => ({
+            id: `skills-${subCmd}:${slug}`,
+            label: slug,
+            category: "skill",
+            description: `${subCmd} skill ${slug}`,
+            executeValue: `/skills ${subCmd} ${slug}`,
+            tabCompleteValue: `/skills ${subCmd} ${slug}`,
+          }),
+        );
+        return {
+          hint: `Select skill for /skills ${subCmd} · Tab complete · Enter run`,
+          partial: skillPartial,
+          candidates,
+        };
+      }
+    }
+
+    // Free-text argument command (e.g. `/goal ship v1`, `/refine ...`)
+    const trimmedFull = trimmedStart.trim();
+    if (COMMANDS_ACCEPTING_ARGS.has(lowerHead)) {
+      return {
+        hint: `Composing ${head} · type arguments and press Enter to run`,
+        partial: "",
+        candidates: [
+          {
+            id: "__run_composed__",
+            label: trimmedFull,
+            category: "command",
+            description: "Run composed command",
+            executeValue: trimmedFull,
+            tabCompleteValue: trimmedFull,
+          },
+        ],
+      };
+    }
+
+    return null;
+  }
+
   private refilter(): void {
+    const stage = this.resolveArgumentStage();
+    if (stage) {
+      this.activeStageHint = stage.hint;
+      const q = stage.partial.trim();
+      if (!q) {
+        this.filtered = [...stage.candidates];
+        this.selectedIndex = 0;
+        return;
+      }
+      this.filtered = this.scoreItems(stage.candidates, q);
+      this.selectedIndex = 0;
+      return;
+    }
+
+    this.activeStageHint = undefined;
     const q = this.query.trim();
     if (!q) {
       this.filtered = [...this.items];
@@ -371,9 +838,17 @@ export class CommandPaletteOverlay implements OverlayLifecycleComponent {
       return;
     }
 
+    this.filtered = this.scoreItems(this.items, q);
+    this.selectedIndex = 0;
+  }
+
+  private scoreItems(
+    source: readonly CommandPaletteItem[],
+    q: string,
+  ): CommandPaletteItem[] {
     const lowerQuery = q.toLowerCase();
     const scored: { readonly item: CommandPaletteItem; readonly score: number }[] = [];
-    for (const item of this.items) {
+    for (const item of source) {
       const haystack = item.description
         ? `${item.label} ${item.category} ${item.description}`
         : `${item.label} ${item.category}`;
@@ -397,8 +872,9 @@ export class CommandPaletteOverlay implements OverlayLifecycleComponent {
       }
     }
 
-    scored.sort((a, b) => b.score - a.score || a.item.label.localeCompare(b.item.label));
-    this.filtered = scored.map((s) => s.item);
-    this.selectedIndex = 0;
+    scored.sort(
+      (a, b) => b.score - a.score || a.item.label.localeCompare(b.item.label),
+    );
+    return scored.map((s) => s.item);
   }
 }
