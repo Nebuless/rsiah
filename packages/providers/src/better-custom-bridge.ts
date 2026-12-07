@@ -634,6 +634,7 @@ function toCatalogModelConfig(
 function insertPreferredCatalogEntry(
   index: Map<string, CustomModelConfig>,
   exactKeys: Set<string>,
+  exactPricedKeys: Set<string>,
   key: string,
   candidate: CustomModelConfig,
   isExact: boolean,
@@ -643,23 +644,28 @@ function insertPreferredCatalogEntry(
   }
   const existing = index.get(key);
   const wasExact = exactKeys.has(key);
+  const wasExactPriced = exactPricedKeys.has(key);
   if (isExact) {
     exactKeys.add(key);
+    if (candidate.cost) {
+      if (!wasExactPriced) {
+        exactPricedKeys.add(key);
+        index.set(key, candidate);
+      }
+      return;
+    }
     if (!existing) {
       index.set(key, candidate);
     } else if (!wasExact) {
-      if (candidate.cost || !existing.cost) {
-        index.set(key, candidate);
-      } else {
-        index.set(key, { ...candidate, cost: { ...existing.cost } });
-      }
-    } else if (!existing.cost && candidate.cost) {
-      index.set(key, candidate);
+      index.set(
+        key,
+        existing.cost ? { ...candidate, cost: { ...existing.cost } } : candidate,
+      );
     }
     return;
   }
   if (wasExact && existing) {
-    if (!existing.cost && candidate.cost) {
+    if (!wasExactPriced && !existing.cost && candidate.cost) {
       index.set(key, { ...existing, cost: { ...candidate.cost } });
     }
     return;
@@ -674,6 +680,7 @@ function indexModelsDevCatalog(
 ): Map<string, CustomModelConfig> {
   const index = new Map<string, CustomModelConfig>();
   const exactKeys = new Set<string>();
+  const exactPricedKeys = new Set<string>();
   if (typeof rawCatalog !== "object" || rawCatalog === null || Array.isArray(rawCatalog)) {
     return index;
   }
@@ -694,23 +701,30 @@ function indexModelsDevCatalog(
       if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
         continue;
       }
-      const candidate = toCatalogModelConfig(modelId, meta);
-      const hasUsefulMeta =
-        candidate.name !== undefined ||
-        candidate.reasoning !== undefined ||
-        candidate.contextWindow !== undefined ||
-        candidate.maxTokens !== undefined ||
-        candidate.cost !== undefined ||
-        (candidate.input !== undefined && candidate.input.length > 0);
-      if (!hasUsefulMeta) {
+      const hasRawMeta =
+        meta.name !== undefined ||
+        meta.reasoning !== undefined ||
+        meta.limit !== undefined ||
+        meta.cost !== undefined ||
+        meta.modalities !== undefined;
+      if (!hasRawMeta) {
         continue;
       }
-      insertPreferredCatalogEntry(index, exactKeys, modelId, candidate, true);
+      const candidate = toCatalogModelConfig(modelId, meta);
+      insertPreferredCatalogEntry(
+        index,
+        exactKeys,
+        exactPricedKeys,
+        modelId,
+        candidate,
+        true,
+      );
 
       if (providerKey && !modelId.startsWith(`${providerKey}/`)) {
         insertPreferredCatalogEntry(
           index,
           exactKeys,
+          exactPricedKeys,
           `${providerKey}/${modelId}`,
           candidate,
           false,
@@ -722,6 +736,7 @@ function indexModelsDevCatalog(
         insertPreferredCatalogEntry(
           index,
           exactKeys,
+          exactPricedKeys,
           modelId.slice(firstSlash + 1),
           candidate,
           false,
@@ -732,6 +747,7 @@ function indexModelsDevCatalog(
         insertPreferredCatalogEntry(
           index,
           exactKeys,
+          exactPricedKeys,
           modelId.slice(lastSlash + 1),
           candidate,
           false,
