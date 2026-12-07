@@ -126,7 +126,18 @@ export interface ShellEscapeResult {
   readonly blockedReason?: string;
 }
 
+export interface HostSessionSummary {
+  readonly id: ConversationId;
+  readonly active: boolean;
+  readonly messageCount: number;
+  readonly preview: string;
+  readonly updatedAt?: string;
+}
+
 export interface HarsiHostClient {
+  listSessions?(): Promise<readonly HostSessionSummary[]>;
+  createNewSession?(): Promise<{ readonly conversationId: ConversationId }>;
+  switchSession?(conversationId: ConversationId): Promise<{ readonly conversationId: ConversationId }>;
   watchConversation(
     convId: ConversationId,
     onUpdate: (update: HostConversationUpdate) => void,
