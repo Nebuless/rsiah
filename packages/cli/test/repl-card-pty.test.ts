@@ -23,6 +23,7 @@ import {
   HarsiTuiApp,
   VirtualTerminal,
 } from "../src/index.js";
+import { buildReplSemanticSummary } from "../src/components/repl-card.js";
 
 const tempDirs: string[] = [];
 
@@ -102,9 +103,12 @@ afterEach(() => {
 });
 
 describe("ReplCard & TranscriptView PTY integration", () => {
+  it("falls back to the Python snippet when description is omitted", () => {
+    expect(buildReplSemanticSummary({ id: "1", toolName: "repl_exec", status: "ok", code: "print(42)\nprint(43)", cell: 2 })).toContain("cell #2: print(42)");
+  });
   it("toggles focused ReplCard across collapsed -> python (e) -> diff (d) -> spillover (o) inside HarsiTuiApp", () => {
     const piHome = makeTempPiHome();
-    const terminal = new VirtualTerminal({ columns: 120, rows: 36 });
+    const terminal = new VirtualTerminal({ columns: 180, rows: 36 });
     const convId = 1 as ConversationId;
 
     const assistantMsg: AssistantMessage = {
@@ -129,6 +133,7 @@ describe("ReplCard & TranscriptView PTY integration", () => {
           name: "repl_exec",
           arguments: {
             code: "src = fs.read('src/auth.ts')\nfs.edit('src/auth.ts')\nsh.run('npm test')",
+            description: "  Update auth\n and run tests  ",
           },
         },
       ],
@@ -192,9 +197,11 @@ describe("ReplCard & TranscriptView PTY integration", () => {
     try {
       // 1. Default collapsed mode renders 1-line semantic summary without expanded code/diff/spillover
       const collapsedText = terminal.getVisibleText();
+      expect(collapsedText).toContain("cell #3: Update auth and run tests");
       expect(collapsedText).toContain("Read 2 files");
       expect(collapsedText).toContain("Edited src/auth.ts (+4 -2)");
       expect(collapsedText).toContain("Ran npm test (exit 0, 1.8s)");
+      expect(collapsedText).toContain("(1.8s)");
       expect(collapsedText).not.toContain("const newToken = verifyJwt();");
       expect(collapsedText).not.toContain("[spillover] full log line 1");
 
@@ -206,6 +213,8 @@ describe("ReplCard & TranscriptView PTY integration", () => {
       expect(app.getTranscript().getFocusedCard()?.getMode()).toBe("python");
       expect(pythonText).toContain("Python");
       expect(pythonText).toContain("fs.read('src/auth.ts')");
+      expect(pythonText).toContain("fs.edit('src/auth.ts')");
+      expect(pythonText).toContain("sh.run('npm test')");
       expect(pythonText).toContain("PASS auth.test.ts");
 
       // Press 'd' -> inline unified diff mode with diffAdd/diffDel truecolor escapes
