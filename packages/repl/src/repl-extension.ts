@@ -773,10 +773,15 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
         let compactionTaskId: TaskId<CompactionResult> | null = null;
 
         const convKey = String(runtime.conversationId);
+        if (thresholdTokens !== undefined && estimate.tokens < thresholdTokens) {
+          lastAutoCompactMessageCount.delete(convKey);
+        }
         const prevCompactMsgCount = lastAutoCompactMessageCount.get(convKey);
         const hasEligibleCut =
           view.messages.length >= 3 &&
-          (prevCompactMsgCount === undefined || view.messages.length > prevCompactMsgCount + 1);
+          (prevCompactMsgCount === undefined ||
+            view.messages.length < prevCompactMsgCount ||
+            view.messages.length >= prevCompactMsgCount + 2);
 
         if (
           thresholdTokens !== undefined &&
@@ -789,10 +794,10 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
             : undefined;
           const effectiveEnabled =
             (modelKey ? agent.compaction?.modelOverrides?.[modelKey]?.enabled : undefined) ??
-            agent.compaction?.enabled ??
             (modelKey
               ? runtime.settings.compaction.modelOverrides?.[modelKey]?.enabled
               : undefined) ??
+            agent.compaction?.enabled ??
             runtime.settings.compaction.enabled;
           const compactionEnabled = effectiveEnabled !== false;
           if (compactionEnabled) {
