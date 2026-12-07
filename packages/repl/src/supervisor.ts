@@ -769,7 +769,9 @@ export class ReplSupervisor {
     }
   }
 
-  private isToolPermitted(qualifiedName: string): boolean {
+  get readOnly(): boolean { return this.currentReadOnly; }
+
+  isToolPermitted(qualifiedName: string): boolean {
     const ns = qualifiedName.split(".", 1)[0] ?? "";
     const allowedNs = this.currentConfig.allowedNamespaces;
     if (allowedNs && !allowedNs.includes(ns)) {

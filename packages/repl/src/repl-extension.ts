@@ -33,6 +33,7 @@ import {
   type Tx,
 } from "@harsi/core";
 import { createExtendedCodingTools } from "./extended-coding-tools.js";
+import { McpBridge, StdioMcpAdapter, type McpToolAdapter } from "./mcp-bridge.js";
 import { seedToolGuidance } from "./guidance.js";
 import {
   computeAutoCompactThresholdTokens,
@@ -77,6 +78,9 @@ export interface ReplExtensionOptions {
   readonly workspaceDir: string;
   readonly minimalPrompt?: boolean;
   readonly onHostRpc?: () => void;
+  readonly mcpServers?: Readonly<Record<string, import("@harsi/core").McpServerConfig>>;
+  readonly mcpAdapters?: Readonly<Record<string, McpToolAdapter>>;
+  readonly mcpTimeoutMs?: number;
   readonly manifest?: HarnessManifest;
   readonly modelProfile?: ModelProfile;
   readonly modelId?: string;
@@ -330,6 +334,10 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
       ? resolveModelProfile(options.modelId, options.manifest).profile
       : "frontier";
 
+  const bridge = new McpBridge({
+    ...Object.fromEntries(Object.entries(options.mcpServers ?? options.manifest?.mcpServers ?? {}).map(([name, config]) => [name, new StdioMcpAdapter(config)])),
+    ...options.mcpAdapters,
+  }, options.mcpTimeoutMs);
   const supervisors = new Map<string, ReplSupervisor>();
   const initializedFromFork = new Set<string>();
   const dirtyConversations = new Set<string>();
@@ -455,6 +463,11 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
     truncation: { value: boolean },
   ): Promise<unknown> => {
     options.onHostRpc?.();
+    if (["mcp.list_servers", "mcp.list_tools", "mcp.describe", "mcp.call"].includes(req.qualifiedName)) {
+      const nested = await api.executeTool(req.qualifiedName, { payload: JSON.stringify(req.args) }, context);
+      if (nested.isError) throw new Error(nested.diagnostics.map((d) => d.message).filter(Boolean).join("; ") || "MCP request failed");
+      return nested.details ?? nested.structuredOutput ?? {};
+    }
     if (req.qualifiedName === "media.view") {
       if (attachments.length >= 4) {
         truncation.value = true;
@@ -638,6 +651,20 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
       ? { configuredGatePaths: options.configuredGatePaths }
       : {}),
   });
+
+  const mcpTools = ["mcp.list_servers", "mcp.list_tools", "mcp.describe", "mcp.call"].map((name) => defineTool({
+    name,
+    description: "Execute an MCP operation through the guarded host bridge.",
+    parameters: obj({ payload: str() }),
+    callers: ["tools"],
+    replay: "unsafe",
+    execute: async (args, api) => {
+      const supervisor = getSupervisor(api.conversationId);
+      if (!supervisor.isToolPermitted(name)) throw new Error("MCP namespace is not permitted for the current role");
+      const result = await bridge.execute(name, JSON.parse(args.payload) as Record<string, unknown>, supervisor.readOnly);
+      return { output: [{ type: "text" as const, text: JSON.stringify(result) }], details: { value: toJsonValue(result) } };
+    },
+  }));
 
   const replExecTool = defineTool({
     name: "repl_exec",
@@ -983,7 +1010,7 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
 
   const extension = defineExtension({
     name: "harsi-repl",
-    tools: [replExecTool, ...codingTools],
+    tools: [replExecTool, ...codingTools, ...mcpTools],
     sections: promptSections,
     hooks: [generationHook],
     tasks: [replSnapshotTask, replAutoCompactCheckTask],
@@ -1012,6 +1039,7 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
     getTurnCellCount: (id) => turnCellStates.get(String(id))?.cellCount ?? 0,
     getAutoCompactHistory: () => [...autoCompactHistory],
     shutdownAll: async () => {
+      bridge.close();
       const all = [...supervisors.values()];
       supervisors.clear();
       turnCellStates.clear();

@@ -77,6 +77,7 @@ class BaseNamespace:
 NAMESPACE_NAMES: tuple[str, ...] = (
     "fs",
     "media",
+    "mcp",
     "sh",
     "mem",
     "wf",
@@ -98,6 +99,7 @@ def build_namespaces(
 ) -> dict[str, BaseNamespace]:
     """Instantiate all 11 typed namespaces bound to `rpc` and `user_ns`."""
     from harsi_kernel.namespaces.compact import CompactNamespace
+    from harsi_kernel.namespaces.mcp import McpNamespace
     from harsi_kernel.namespaces.media import MediaNamespace
     from harsi_kernel.namespaces.fs import FsNamespace
     from harsi_kernel.namespaces.goal import GoalNamespace
@@ -115,6 +117,7 @@ def build_namespaces(
     return {
         "fs": FsNamespace(rpc),
         "media": MediaNamespace(rpc),
+        "mcp": McpNamespace(rpc),
         "sh": ShNamespace(rpc),
         "mem": MemNamespace(rpc),
         "wf": WfNamespace(rpc, user_ns),

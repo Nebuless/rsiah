@@ -127,6 +127,7 @@ describe("AC 1 & AC 2: harsi_kernel, Unix socket HMAC auth, 11 namespaces, Exten
     expect(stdout.trim().split(",")).toEqual([
       "fs",
       "media",
+      "mcp",
       "sh",
       "mem",
       "wf",

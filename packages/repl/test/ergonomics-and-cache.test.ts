@@ -291,7 +291,7 @@ describe("AC 6, AC 7 & AC 8: Small-model ergonomics, 8-section prompt cache stab
       "-c",
       "import harsi_kernel.worker; from harsi_kernel.namespaces import NAMESPACE_NAMES; print(len(NAMESPACE_NAMES))",
     ]);
-    expect(stdout.trim()).toBe("12");
+    expect(stdout.trim()).toBe("13");
   }, 30_000);
 
   it("supports bare namespace listing, fuzzy ToolArgumentError suggestions, and intact card lookup in tools.describe()", async () => {
