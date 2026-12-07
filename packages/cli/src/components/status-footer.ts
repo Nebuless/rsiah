@@ -230,8 +230,8 @@ export class StatusFooter implements Component {
     if (pendingCheckpoints > 0) {
       const label =
         pendingCheckpoints === 1
-          ? "CHECKPOINT [Ctrl+A]"
-          : `CHECKPOINTS (${pendingCheckpoints}) [Ctrl+A]`;
+          ? "CHECKPOINT [Ctrl+K]"
+          : `CHECKPOINTS (${pendingCheckpoints}) [Ctrl+K]`;
       leftParts.push(theme.fg("badgeFrontier", label, { bold: true }));
     }
 

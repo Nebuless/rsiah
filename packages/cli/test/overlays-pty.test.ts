@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
@@ -254,8 +254,15 @@ afterEach(() => {
   }
 });
 
-function createAppHarness(taskGraph: HostTaskGraphSnapshot = { nodes: [] }) {
-  const piHome = makeTempPiHome();
+function createAppHarness(
+  options: {
+    readonly taskGraph?: HostTaskGraphSnapshot;
+    readonly piHome?: string;
+    readonly workspaceRoot?: string;
+  } = {},
+) {
+  const piHome = options.piHome ?? makeTempPiHome();
+  const taskGraph = options.taskGraph ?? { nodes: [] };
   const terminal = new VirtualTerminal({ columns: 120, rows: 36 });
   const convId = 1 as ConversationId;
   const userMsg: Message = {
@@ -286,17 +293,18 @@ function createAppHarness(taskGraph: HostTaskGraphSnapshot = { nodes: [] }) {
 
   const app = new HarsiTuiApp({
     piHome,
+    ...(options.workspaceRoot ? { workspaceRoot: options.workspaceRoot } : {}),
     terminal,
     hostClient,
     conversationId: convId,
     watchConfig: false,
   });
 
-  return { app, terminal, hostClient };
+  return { app, terminal, hostClient, piHome };
 }
 
 describe("HarsiTuiApp overlays and drawers PTY integration", () => {
-  it("routes Ctrl+P, Ctrl+M, Ctrl+R, Ctrl+A, and Esc via KeymapScope='overlay' with single active overlay lifecycle", async () => {
+  it("routes Ctrl+P, Ctrl+M, Ctrl+R, Ctrl+K, and Esc via KeymapScope='overlay' with single active overlay lifecycle", async () => {
     const { app, terminal, hostClient } = createAppHarness();
     app.start();
     try {
@@ -308,7 +316,37 @@ describe("HarsiTuiApp overlays and drawers PTY integration", () => {
       expect(app.mainScreen.hasOverlay()).toBe(true);
       expect(terminal.getVisibleText()).toContain("Command Palette");
 
-      // Esc dismisses CommandPaletteOverlay
+      // Fuzzy-search built-in and custom models in CommandPaletteOverlay
+      for (const ch of "haiku") {
+        terminal.sendInput(ch);
+      }
+      expect(terminal.getVisibleText()).toContain("/model anthropic/claude-haiku-4-5");
+      for (let i = 0; i < "haiku".length; i++) {
+        terminal.sendInput("\x7f");
+      }
+      for (const ch of "local-gw") {
+        terminal.sendInput(ch);
+      }
+      expect(terminal.getVisibleText()).toContain("/model custom.local-gw/local-coder");
+
+      // Execute fuzzy-matched model entry via Enter -> switches model and closes palette
+      terminal.sendInput("\r");
+      await flushAsync();
+      expect(hostClient.switchedModels).toContain("custom.local-gw/local-coder");
+      expect(app.getActiveOverlayKind()).toBeUndefined();
+
+      // Reopen CommandPaletteOverlay and execute /model -> ModelSwitcherOverlay stays open
+      terminal.sendInput("\x10");
+      expect(app.getActiveOverlayKind()).toBe("command-palette");
+      for (const ch of "/model") {
+        terminal.sendInput(ch);
+      }
+      terminal.sendInput("\r");
+      await flushAsync();
+      expect(app.getActiveOverlayKind()).toBe("model-switcher");
+      expect(terminal.getVisibleText()).toContain("Switch Model");
+
+      // Esc dismisses ModelSwitcherOverlay
       terminal.sendInput("\x1b");
       expect(app.getActiveOverlayKind()).toBeUndefined();
       expect(app.mainScreen.hasOverlay()).toBe(false);
@@ -323,7 +361,7 @@ describe("HarsiTuiApp overlays and drawers PTY integration", () => {
       terminal.sendInput("\x1b[B");
       terminal.sendInput("\r");
       await flushAsync();
-      expect(hostClient.switchedModels.length).toBe(1);
+      expect(hostClient.switchedModels.length).toBe(2);
       expect(app.getActiveOverlayKind()).toBeUndefined();
 
       // Ctrl+R opens RoleSwitcherOverlay
@@ -352,10 +390,82 @@ describe("HarsiTuiApp overlays and drawers PTY integration", () => {
       expect(ptyText).toContain("•".repeat(secret.length));
       expect(ptyText).not.toContain(secret);
 
-      // Switching overlay with Ctrl+K (palette.open) disposes CustomProviderDrawer and wipes secret buffer
-      terminal.sendInput("\x0b");
+      // Switching overlay with Ctrl+P (palette.open) disposes CustomProviderDrawer and wipes secret buffer
+      terminal.sendInput("\x10");
       expect(app.getActiveOverlayKind()).toBe("command-palette");
       expect(drawer.getMaskedSecret()).toBe("");
+    } finally {
+      app.stop();
+    }
+  });
+
+  it("discovers global and trusted project roles from disk when opening RoleSwitcherOverlay in HarsiTuiApp", async () => {
+    const piHome = makeTempPiHome();
+    const workspaceRoot = makeTempPiHome();
+
+    const globalRolesDir = path.join(piHome, "harness", "roles");
+    const projectRolesDir = path.join(workspaceRoot, ".pi", "harness", "roles");
+    mkdirSync(globalRolesDir, { recursive: true });
+    mkdirSync(projectRolesDir, { recursive: true });
+
+    writeFileSync(
+      path.join(globalRolesDir, "global-auditor.md"),
+      [
+        "---",
+        "name: global-auditor",
+        "description: Global read-only auditor",
+        "readOnly: true",
+        "tools: ['!*', 'read', 'grep']",
+        "---",
+        "Audit carefully.",
+      ].join("\n"),
+      "utf8",
+    );
+
+    writeFileSync(
+      path.join(projectRolesDir, "proj-planner.md"),
+      [
+        "---",
+        "name: proj-planner",
+        "description: Trusted project planner",
+        "readOnly: false",
+        "tools: ['read', 'write']",
+        "---",
+        "Plan changes.",
+      ].join("\n"),
+      "utf8",
+    );
+
+    writeFileSync(
+      path.join(piHome, "trusted-projects.json"),
+      JSON.stringify({ trustedPaths: [workspaceRoot] }),
+      "utf8",
+    );
+
+    const { app, terminal, hostClient } = createAppHarness({
+      piHome,
+      workspaceRoot,
+    });
+    app.start();
+    try {
+      await flushAsync();
+
+      terminal.sendInput("\x12"); // Ctrl+R
+      await flushAsync();
+      expect(app.getActiveOverlayKind()).toBe("role-switcher");
+
+      const text = terminal.getVisibleText();
+      expect(text).toContain("global-auditor");
+      expect(text).toContain("proj-planner");
+
+      for (const ch of "proj-planner") {
+        terminal.sendInput(ch);
+      }
+      terminal.sendInput("\r");
+      await flushAsync();
+      expect(hostClient.switchedRoles).toContain("proj-planner");
+      expect(app.getStatus().role).toBe("proj-planner");
+      expect(app.getActiveOverlayKind()).toBeUndefined();
     } finally {
       app.stop();
     }
@@ -401,16 +511,16 @@ describe("HarsiTuiApp overlays and drawers PTY integration", () => {
         ],
       });
 
-      expect(terminal.getVisibleText()).toContain("CHECKPOINTS (2) [Ctrl+A]");
+      expect(terminal.getVisibleText()).toContain("CHECKPOINTS (2) [Ctrl+K]");
 
-      // Open CheckpointModal with Ctrl+A
-      terminal.sendInput("\x01");
+      // Open CheckpointModal with Ctrl+K
+      terminal.sendInput("\x0b");
       expect(app.getActiveOverlayKind()).toBe("checkpoint-modal");
       const modalText = terminal.getVisibleText();
       expect(modalText).toContain("Approve Tier-2 prompt tweak");
       expect(modalText).toContain("+new line");
 
-      // Approve first checkpoint -> badge updates to CHECKPOINT [Ctrl+A]
+      // Approve first checkpoint -> CheckpointModal remains open for second checkpoint, badge updates to CHECKPOINT [Ctrl+K]
       terminal.sendInput("a");
       await flushAsync();
       expect(hostClient.resolvedCheckpoints).toContainEqual({
@@ -418,12 +528,15 @@ describe("HarsiTuiApp overlays and drawers PTY integration", () => {
         stepKey: "step-1",
         decision: "approve",
       });
-      expect(terminal.getVisibleText()).toContain("CHECKPOINT [Ctrl+A]");
+      expect(app.getActiveOverlayKind()).toBe("checkpoint-modal");
+      const afterApproveText = terminal.getVisibleText();
+      expect(afterApproveText).toContain("CHECKPOINT [Ctrl+K]");
+      expect(afterApproveText).toContain("Approve Tier-2 role tweak");
 
       // Defer second checkpoint -> closes modal, badge remains visible
       terminal.sendInput("d");
       expect(app.getActiveOverlayKind()).toBeUndefined();
-      expect(terminal.getVisibleText()).toContain("CHECKPOINT [Ctrl+A]");
+      expect(terminal.getVisibleText()).toContain("CHECKPOINT [Ctrl+K]");
     } finally {
       app.stop();
     }

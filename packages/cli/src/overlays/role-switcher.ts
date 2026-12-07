@@ -91,6 +91,8 @@ export class RoleSwitcherOverlay implements OverlayLifecycleComponent {
   private readonly onClose?: () => void;
   private readonly onInvalidate?: () => void;
 
+  private readonly piHome?: string;
+  private readonly repoDir?: string;
   private currentRole?: string;
   private roles: ResolvedRoleProfile[];
   private filtered: ResolvedRoleProfile[] = [];
@@ -101,6 +103,8 @@ export class RoleSwitcherOverlay implements OverlayLifecycleComponent {
   constructor(options: RoleSwitcherOverlayOptions) {
     this.theme = options.theme;
     this.hostClient = options.hostClient;
+    this.piHome = options.piHome;
+    this.repoDir = options.repoDir;
     this.currentRole = options.currentRole;
     this.maxVisible = Math.max(3, options.maxVisible ?? 8);
     this.onSelect = options.onSelect;
@@ -111,14 +115,19 @@ export class RoleSwitcherOverlay implements OverlayLifecycleComponent {
     this.selectCurrentRole();
   }
 
-  async refreshFromDisk(options: {
-    readonly piHome: string;
+  async refreshFromDisk(options?: {
+    readonly piHome?: string;
     readonly repoDir?: string;
   }): Promise<void> {
+    const piHome = options?.piHome ?? this.piHome;
+    if (!piHome) {
+      return;
+    }
+    const repoDir = options?.repoDir ?? this.repoDir;
     try {
       const discovery = await discoverRoles({
-        piHome: options.piHome,
-        ...(options.repoDir ? { repoDir: options.repoDir } : {}),
+        piHome,
+        ...(repoDir ? { repoDir } : {}),
       });
       this.roles = sortRoleProfiles([...discovery.roles.values()]);
       this.refilter();

@@ -21,6 +21,7 @@ import {
   RoleSwitcherOverlay,
   TuiSlotRegistry,
   compileTheme,
+  type CommandPaletteItem,
 } from "../src/index.js";
 
 function makeStubWatch<T>(value: T): WatchHandle<T> {
@@ -148,8 +149,13 @@ describe("CommandPaletteOverlay", () => {
       execute: async () => {},
     });
 
-    const onExecute = vi.fn();
-    const onClose = vi.fn();
+    const events: string[] = [];
+    const onExecute = vi.fn((_item: CommandPaletteItem) => {
+      events.push("execute");
+    });
+    const onClose = vi.fn(() => {
+      events.push("close");
+    });
 
     const palette = new CommandPaletteOverlay({
       theme,
@@ -165,6 +171,14 @@ describe("CommandPaletteOverlay", () => {
       onExecute,
       onClose,
     });
+
+    const labels = palette.getItems().map((item) => item.label);
+    expect(labels).toContain("/pause-rsi");
+    expect(labels).toContain("/resume-rsi");
+    expect(labels).toContain("/preview-context");
+    expect(labels).not.toContain("/rsi pause");
+    expect(labels).not.toContain("/rsi resume");
+    expect(labels).not.toContain("/context");
 
     const initialLines = palette.render(90).join("\n");
     expect(initialLines).toContain("Command Palette");
@@ -187,11 +201,12 @@ describe("CommandPaletteOverlay", () => {
     const filtered = palette.getFilteredItems();
     expect(filtered[0]?.label).toBe("/skill:repo-audit");
 
-    // Press Enter to execute (also calls onClose)
+    // Press Enter to close first, then execute (so commands that open overlays stay open)
     palette.handleInput("\r");
     expect(onExecute).toHaveBeenCalledTimes(1);
     expect(onExecute.mock.calls[0]?.[0]?.executeValue).toBe("/skill:repo-audit");
     expect(onClose).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(["close", "execute"]);
 
     // Press Esc to dismiss
     palette.handleInput("\x1b");
@@ -369,7 +384,7 @@ describe("CheckpointModal", () => {
     expect(rendered).toContain("+new rule");
     expect(rendered).toContain("-old rule");
 
-    // 1. Approve first checkpoint
+    // 1. Approve first checkpoint -> modal stays open with 2 remaining
     modal.handleInput("a");
     await Promise.resolve();
     expect(spy.resolveCheckpointCalls[0]).toEqual({
@@ -378,8 +393,9 @@ describe("CheckpointModal", () => {
       decision: "approve",
     });
     expect(modal.getCheckpoints()).toHaveLength(2);
+    expect(onClose).not.toHaveBeenCalled();
 
-    // 2. Reject second checkpoint
+    // 2. Reject second checkpoint -> modal stays open with 1 remaining
     modal.handleInput("r");
     await Promise.resolve();
     expect(spy.resolveCheckpointCalls[1]).toEqual({
@@ -388,6 +404,7 @@ describe("CheckpointModal", () => {
       decision: "reject",
     });
     expect(modal.getCheckpoints()).toHaveLength(1);
+    expect(onClose).not.toHaveBeenCalled();
 
     // 3. Edit third checkpoint (enter edit mode, append text, press Enter to submit)
     modal.handleInput("e");
@@ -413,6 +430,7 @@ describe("CheckpointModal", () => {
       editedPayload: { content: "final-patch" },
     });
     expect(modal.getCheckpoints()).toHaveLength(0);
+    expect(onClose).toHaveBeenCalledTimes(1);
 
     // 4. Defer when another checkpoint arrives via watchTaskGraph update
     modal.updateFromTaskGraph({

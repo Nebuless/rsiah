@@ -54,9 +54,9 @@ const DEFAULT_PALETTE_COMMANDS: readonly {
   { label: "/goal", description: "View or update active goal" },
   { label: "/harness diff", description: "Inspect harness diff" },
   { label: "/harness undo", description: "Undo last harness edit" },
-  { label: "/rsi pause", description: "Pause autonomous RSI edits" },
-  { label: "/rsi resume", description: "Resume autonomous RSI edits" },
-  { label: "/context", description: "Preview compiled context" },
+  { label: "/pause-rsi", description: "Pause autonomous RSI edits" },
+  { label: "/resume-rsi", description: "Resume autonomous RSI edits" },
+  { label: "/preview-context", description: "Preview compiled context" },
   { label: "/heartbeat", description: "Trigger autonomous heartbeat" },
   { label: "/autonomous", description: "Configure autonomous loop" },
   { label: "/doctor", description: "Run diagnostics check" },
@@ -267,10 +267,10 @@ export class CommandPaletteOverlay implements OverlayLifecycleComponent {
 
     if (isEnterKey(data)) {
       const selected = this.getSelectedItem();
+      this.onClose?.();
       if (selected) {
         void this.onExecute?.(selected);
       }
-      this.onClose?.();
       return;
     }
 

@@ -170,7 +170,7 @@ describe("TuiSlotRegistry, HeaderPillBar, and StatusFooter", () => {
     expect(plainFooter).toContain("harness@abcdef1 (+3 notes)");
     expect(plainFooter).toContain("WARN: SANDBOX DISABLED");
     expect(plainFooter).toContain("RSI PAUSED");
-    expect(plainFooter).toContain("CHECKPOINT [Ctrl+A]");
+    expect(plainFooter).toContain("CHECKPOINT [Ctrl+K]");
     expect(plainFooter).toContain("branch:main");
     expect(plainFooter).toContain("12.4k tok | $0.42");
 

@@ -43,14 +43,14 @@ export const DEFAULT_KEYMAP_DEFINITIONS: Readonly<
 > = {
   "palette.open": {
     action: "palette.open",
-    defaultKeys: ["ctrl+k"],
+    defaultKeys: ["ctrl+p"],
     scope: "global",
     scopes: ["global"],
     description: "Open Command Palette overlay",
   },
   "checkpoint.open": {
     action: "checkpoint.open",
-    defaultKeys: ["ctrl+a"],
+    defaultKeys: ["ctrl+k"],
     scope: "global",
     scopes: ["global"],
     description: "Open pending Tier 2 / workflow checkpoint approval overlay",

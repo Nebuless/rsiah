@@ -400,7 +400,7 @@ describe("HarsiTuiApp virtual-terminal PTY integration", () => {
       const updatedText = terminal.getVisibleText();
       expect(updatedText).toContain("WARN: SANDBOX DISABLED");
       expect(updatedText).toContain("RSI PAUSED");
-      expect(updatedText).toContain("CHECKPOINT [Ctrl+A]");
+      expect(updatedText).toContain("CHECKPOINT [Ctrl+K]");
 
       // Disposing slots removes them cleanly
       terminal.clearOutput();

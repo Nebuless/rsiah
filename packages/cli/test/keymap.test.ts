@@ -34,8 +34,8 @@ afterEach(() => {
 describe("keymap defaults, overrides, conflict detection, and routing", () => {
   it("defines all 10 Section 4.2 actions with expected defaults and scopes", () => {
     expect(HARSI_KEY_ACTIONS).toHaveLength(10);
-    expect(DEFAULT_KEYMAP_DEFINITIONS["palette.open"].defaultKeys).toEqual(["ctrl+k"]);
-    expect(DEFAULT_KEYMAP_DEFINITIONS["checkpoint.open"].defaultKeys).toEqual(["ctrl+a"]);
+    expect(DEFAULT_KEYMAP_DEFINITIONS["palette.open"].defaultKeys).toEqual(["ctrl+p"]);
+    expect(DEFAULT_KEYMAP_DEFINITIONS["checkpoint.open"].defaultKeys).toEqual(["ctrl+k"]);
     expect(DEFAULT_KEYMAP_DEFINITIONS["repl.togglePython"].defaultKeys).toEqual(["e"]);
     expect(DEFAULT_KEYMAP_DEFINITIONS["repl.toggleDiff"].defaultKeys).toEqual(["d"]);
     expect(DEFAULT_KEYMAP_DEFINITIONS["repl.toggleSpillover"].defaultKeys).toEqual(["o"]);
@@ -54,8 +54,8 @@ describe("keymap defaults, overrides, conflict detection, and routing", () => {
     const keymap = loadKeymap(piHome);
 
     expect(keymap.source).toBe("default");
+    expect(matchesKey("\x10", "ctrl+p")).toBe(true);
     expect(matchesKey("\x0b", "ctrl+k")).toBe(true);
-    expect(matchesKey("\x01", "ctrl+a")).toBe(true);
     expect(matchesKey("\x1b", "escape")).toBe(true);
     expect(matchesKey("\t", "tab")).toBe(true);
 
@@ -77,9 +77,9 @@ describe("keymap defaults, overrides, conflict detection, and routing", () => {
     expect(resolveAction("\t", "editor", keymap)).toBe("autocomplete.accept");
 
     // Global actions resolve from any scope
-    expect(resolveAction("\x0b", "editor", keymap)).toBe("palette.open");
-    expect(resolveAction("\x01", "replCard", keymap)).toBe("checkpoint.open");
-    expect(resolveAction("\x0b", "dashboard", keymap)).toBe("palette.open");
+    expect(resolveAction("\x10", "editor", keymap)).toBe("palette.open");
+    expect(resolveAction("\x0b", "replCard", keymap)).toBe("checkpoint.open");
+    expect(resolveAction("\x10", "dashboard", keymap)).toBe("palette.open");
   });
 
   it("applies user overrides from keybindings.json and normalizes key aliases", () => {
@@ -94,7 +94,7 @@ describe("keymap defaults, overrides, conflict detection, and routing", () => {
     writeFileSync(
       filePath,
       JSON.stringify({
-        "palette.open": ["Ctrl+P", "f1"],
+        "palette.open": ["Ctrl+B", "f1"],
         "agent.steer": "t",
       }),
       "utf8",
@@ -104,9 +104,9 @@ describe("keymap defaults, overrides, conflict detection, and routing", () => {
     expect(keymap.source).toBe("file");
     expect(keymap.diagnostics).toEqual([]);
     expect(keymap.conflicts).toEqual([]);
-    expect(resolveAction("\x10", "editor", keymap)).toBe("palette.open");
+    expect(resolveAction("\x02", "editor", keymap)).toBe("palette.open");
     expect(resolveAction("\x1bOP", "editor", keymap)).toBe("palette.open");
-    expect(resolveAction("\x0b", "editor", keymap)).toBeNull();
+    expect(resolveAction("\x10", "editor", keymap)).toBeNull();
     expect(resolveAction("t", "dashboard", keymap)).toBe("agent.steer");
   });
 
@@ -155,7 +155,8 @@ describe("keymap defaults, overrides, conflict detection, and routing", () => {
     const badJson = loadKeymap(piHome);
     expect(badJson.source).toBe("fallback");
     expect(badJson.diagnostics[0]).toContain("invalid JSON");
-    expect(resolveAction("\x0b", "global", badJson)).toBe("palette.open");
+    expect(resolveAction("\x10", "global", badJson)).toBe("palette.open");
+    expect(resolveAction("\x0b", "global", badJson)).toBe("checkpoint.open");
 
     writeFileSync(
       filePath,
@@ -169,6 +170,7 @@ describe("keymap defaults, overrides, conflict detection, and routing", () => {
     expect(badEntries.source).toBe("fallback");
     expect(badEntries.diagnostics.some((d) => d.includes("unknown keybinding action"))).toBe(true);
     expect(badEntries.diagnostics.some((d) => d.includes("invalid key"))).toBe(true);
-    expect(resolveAction("\x0b", "global", badEntries)).toBe("palette.open");
+    expect(resolveAction("\x10", "global", badEntries)).toBe("palette.open");
+    expect(resolveAction("\x0b", "global", badEntries)).toBe("checkpoint.open");
   });
 });

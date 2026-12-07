@@ -35,9 +35,14 @@ import {
   type KeymapLoadResult,
 } from "./keymap/loader.js";
 import { CheckpointModal } from "./overlays/checkpoint-modal.js";
-import { CommandPaletteOverlay } from "./overlays/command-palette.js";
+import {
+  CommandPaletteOverlay,
+  buildCommandPaletteItems,
+} from "./overlays/command-palette.js";
 import {
   ModelSwitcherOverlay,
+  buildBuiltinModelCatalog,
+  extractCustomModelsFromHostPayload,
   type ModelSwitcherEntry,
 } from "./overlays/model-switcher.js";
 import {
@@ -92,10 +97,6 @@ function asRecord(
     return data as Readonly<Record<string, unknown>>;
   }
   return undefined;
-}
-
-function isCtrlP(data: string): boolean {
-  return data === "\x10" || piMatchesKey(data, "ctrl+p");
 }
 
 function isCtrlM(data: string): boolean {
@@ -304,6 +305,7 @@ export class HarsiTuiApp {
   private readonly themeDebounceMs: number;
   private readonly keymapDebounceMs: number;
   private readonly initialModels: readonly ModelSwitcherEntry[] | undefined;
+  private cachedCustomModels: readonly ModelSwitcherEntry[] = [];
   private readonly onCommandResult:
     | ((result: CommandDispatchResult) => void)
     | undefined;
@@ -585,6 +587,37 @@ export class HarsiTuiApp {
     } catch {
       // Non-fatal: keep existing index when host refresh fails.
     }
+    await this.refreshCustomModels();
+  }
+
+  private async refreshCustomModels(): Promise<readonly ModelSwitcherEntry[]> {
+    if (!this.hostClient) {
+      return this.cachedCustomModels;
+    }
+    try {
+      const res = await this.hostClient.manageCustomProviders({
+        action: "list",
+      });
+      this.cachedCustomModels = extractCustomModelsFromHostPayload(res);
+    } catch {
+      // Non-fatal: keep existing cached models when host refresh fails.
+    }
+    return this.cachedCustomModels;
+  }
+
+  private getPaletteModelIds(): string[] {
+    const entries = this.initialModels
+      ? [...this.initialModels, ...this.cachedCustomModels]
+      : buildBuiltinModelCatalog(this.cachedCustomModels);
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (const entry of entries) {
+      if (!seen.has(entry.id)) {
+        seen.add(entry.id);
+        ids.push(entry.id);
+      }
+    }
+    return ids;
   }
 
   async submitInput(rawInput: string): Promise<CommandDispatchResult> {
@@ -727,22 +760,45 @@ export class HarsiTuiApp {
   }
 
   openCommandPalette(initialQuery?: string): CommandPaletteOverlay {
+    const initialModelIds = this.getPaletteModelIds();
     const overlay = new CommandPaletteOverlay({
       theme: this.themeManager.theme,
       index: this.autocomplete.getIndex(),
+      models: initialModelIds,
       slots: this.slots,
       ...(initialQuery !== undefined ? { initialQuery } : {}),
       onExecute: (item) => {
-        this.hideOverlay();
         void this.submitInput(item.executeValue);
       },
       onClose: () => {
-        this.hideOverlay();
+        if (this.activeOverlay?.component === overlay) {
+          this.hideOverlay();
+        }
       },
       onInvalidate: () => {
         this.renderNow();
       },
     });
+    if (this.hostClient) {
+      void this.refreshCustomModels().then(() => {
+        if (this.activeOverlay?.component !== overlay) {
+          return;
+        }
+        const nextModelIds = this.getPaletteModelIds();
+        const changed =
+          nextModelIds.length !== initialModelIds.length ||
+          nextModelIds.some((id, idx) => id !== initialModelIds[idx]);
+        if (changed) {
+          overlay.setItems(
+            buildCommandPaletteItems({
+              index: this.autocomplete.getIndex(),
+              models: nextModelIds,
+              slots: this.slots,
+            }),
+          );
+        }
+      });
+    }
     return this.openManagedOverlay("command-palette", overlay, { width: "80%" });
   }
 
@@ -797,6 +853,10 @@ export class HarsiTuiApp {
       onInvalidate: () => {
         this.renderNow();
       },
+    });
+    void overlay.refreshFromDisk({
+      piHome: this.piHome,
+      repoDir: this.workspaceRoot,
     });
     return this.openManagedOverlay("role-switcher", overlay, { width: "85%" });
   }
@@ -1134,10 +1194,6 @@ export class HarsiTuiApp {
             return { consume: true };
           }
         }
-        if (isCtrlP(data)) {
-          this.openCommandPalette();
-          return { consume: true };
-        }
         if (isCtrlM(data)) {
           this.openModelSwitcher();
           return { consume: true };
@@ -1193,7 +1249,7 @@ export class HarsiTuiApp {
           this.renderNow();
           return { consume: true };
         }
-        if (action === "palette.open" || isCtrlP(data)) {
+        if (action === "palette.open") {
           this.openCommandPalette();
           return { consume: true };
         }
@@ -1223,7 +1279,7 @@ export class HarsiTuiApp {
           return { consume: true };
         }
       }
-      if (action === "palette.open" || isCtrlP(data)) {
+      if (action === "palette.open") {
         this.openCommandPalette();
         return { consume: true };
       }

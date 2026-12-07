@@ -157,7 +157,7 @@ function formatGateValue(value: boolean | number): string {
 }
 
 /**
- * Interactive Checkpoint Approval Modal (`Ctrl+K` / `Ctrl+A`).
+ * Interactive Checkpoint Approval Modal (`Ctrl+K`).
  */
 export class CheckpointModal implements OverlayLifecycleComponent {
   private theme: ResolvedTheme;
@@ -468,11 +468,12 @@ export class CheckpointModal implements OverlayLifecycleComponent {
 
     if (isEnterKey(data)) {
       const current = this.getSelectedCheckpoint();
-      if (current) {
-        this.submitDecision(current, "edit", { content: this.editBuffer });
-      }
+      const editedContent = this.editBuffer;
       this.mode = "decision";
       this.editBuffer = "";
+      if (current) {
+        this.submitDecision(current, "edit", { content: editedContent });
+      }
       return;
     }
 
@@ -496,6 +497,14 @@ export class CheckpointModal implements OverlayLifecycleComponent {
     decision: "approve" | "reject" | "edit",
     editedPayload?: unknown,
   ): void {
+    this.checkpoints = this.checkpoints.filter(
+      (cp) =>
+        !(cp.runId === checkpoint.runId && cp.stepKey === checkpoint.stepKey),
+    );
+    if (this.selectedIndex >= this.checkpoints.length) {
+      this.selectedIndex = Math.max(0, this.checkpoints.length - 1);
+    }
+
     const resolveOpts =
       editedPayload !== undefined ? { editedPayload } : undefined;
     if (this.hostClient) {
@@ -515,13 +524,10 @@ export class CheckpointModal implements OverlayLifecycleComponent {
       });
     }
 
-    this.checkpoints = this.checkpoints.filter(
-      (cp) =>
-        !(cp.runId === checkpoint.runId && cp.stepKey === checkpoint.stepKey),
-    );
-    if (this.selectedIndex >= this.checkpoints.length) {
-      this.selectedIndex = Math.max(0, this.checkpoints.length - 1);
+    if (this.checkpoints.length === 0) {
+      this.onClose?.();
+    } else {
+      this.invalidate();
     }
-    this.onClose?.();
   }
 }

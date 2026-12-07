@@ -351,11 +351,17 @@ describe("CustomProviderDrawer", () => {
     expect(afterSaveRendered).not.toContain(rawSecret);
     expect(afterSaveRendered).not.toContain("SUPER_SECRET_TOKEN");
 
-    // Verify secret buffer is wiped when opening form and canceling via Esc
+    // Verify secret buffer is wiped when opening form, typing into apiKey, and canceling via Esc
     drawer.handleInput("a");
-    for (const ch of "ephemeral-secret-xyz") {
+    drawer.handleInput("\t"); // baseUrl
+    drawer.handleInput("\t"); // protocol
+    drawer.handleInput("\t"); // authMode
+    drawer.handleInput("\t"); // apiKey
+    const ephemeralSecret = "ephemeral-secret-xyz";
+    for (const ch of ephemeralSecret) {
       drawer.handleInput(ch);
     }
+    expect(drawer.getMaskedSecret()).toBe("•".repeat(ephemeralSecret.length));
     expect(drawer.handleEscape()).toBe(true);
     expect(drawer.getMaskedSecret()).toBe("");
 
