@@ -44,6 +44,26 @@ function encodeFrame(msg: unknown): Buffer {
 }
 
 describe("AC 1 & AC 2: harsi_kernel, Unix socket HMAC auth, 11 namespaces, ExtendedCodingTools & repl_exec", () => {
+  it("accepts an optional description and sanitizes its metadata", async () => {
+    const bundle = await createDurableReplBundle({ replOptions: { noSandbox: true } });
+    cleanups.push(bundle.cleanup);
+    const root = await bundle.harness.root(bundle.ctx);
+    bundle.faux.setResponses([
+      fauxAssistantMessage([
+        fauxToolCall("repl_exec", { code: "print(42)", description: `  Run\n  ${"x".repeat(150)}  ` }),
+        fauxToolCall("repl_exec", { code: "print(42)" }),
+      ], { stopReason: "toolUse" }),
+      fauxAssistantMessage("Done."),
+    ]);
+    const sub = await root.submit({ type: "input", content: "Run both cells" }, bundle.ctx);
+    expect((await sub.wait(bundle.ctx)).status).toBe("done");
+    const view = await root.context(bundle.ctx);
+    const results = view.messages.filter((message) => message.role === "toolResult");
+    expect(results).toHaveLength(2);
+    expect(results[0]?.details).toMatchObject({ description: `Run ${"x".repeat(136)}`, stdout: "42\n" });
+    expect(results[1]?.details).toMatchObject({ stdout: "42\n" });
+    expect(results[1]?.details).not.toHaveProperty("description");
+  }, 45_000);
   it("installs harsi_kernel into isolated <piHome>/venv, exposes all 11 namespaces, and enforces 0600 socket + HMAC auth", async () => {
     const fixture = await createReplTestFixture({ installOwnVenv: true });
     cleanups.push(fixture.cleanup);

@@ -163,6 +163,7 @@ function buildCardDataFromToolCall(
   const code =
     asString(argsObj?.code) ??
     (toolName === "repl_exec" && argsObj ? JSON.stringify(argsObj, null, 2) : undefined);
+  const description = asString(detailsRec?.description) ?? asString(argsObj?.description);
 
   const stdout =
     asString(detailsRec?.stdout) ??
@@ -196,6 +197,7 @@ function buildCardDataFromToolCall(
     toolName,
     status,
     ...(code !== undefined ? { code } : {}),
+    ...(description !== undefined ? { description } : {}),
     ...(stdout !== undefined ? { stdout } : {}),
     ...(stderr !== undefined ? { stderr } : {}),
     ...(resultRepr !== undefined ? { resultRepr } : {}),
