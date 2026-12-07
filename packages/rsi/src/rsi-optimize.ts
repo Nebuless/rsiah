@@ -311,18 +311,34 @@ export async function proposePruningCandidates(
   overlayNotes: readonly string[] = [],
 ): Promise<RsiProposal[]> {
   const files: string[] = [];
-  const walk = async (dir: string): Promise<void> => {
-    let entries;
-    try { entries = await readdir(path.join(harnessDir, dir), { withFileTypes: true }); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
-    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-      const rel = `${dir}/${entry.name}`;
-      if (entry.isDirectory()) await walk(rel);
-      else if (entry.isFile()) files.push(rel);
+  if (await isGitRepo(harnessDir)) {
+    let tracked = "";
+    try {
+      tracked = await runGit(harnessDir, ["ls-tree", "-r", "--name-only", "HEAD", "--", "prompt/addenda", "tools/guidance"]);
+    } catch {
+      tracked = "";
     }
-  };
-  await walk("prompt/addenda");
-  await walk("tools/guidance");
+    for (const rel of tracked.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).sort((a, b) => a.localeCompare(b))) {
+      try {
+        if ((await lstat(path.join(harnessDir, rel))).isFile()) files.push(rel);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+  } else {
+    const walk = async (dir: string): Promise<void> => {
+      let entries;
+      try { entries = await readdir(path.join(harnessDir, dir), { withFileTypes: true }); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+      for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        const rel = `${dir}/${entry.name}`;
+        if (entry.isDirectory()) await walk(rel);
+        else if (entry.isFile()) files.push(rel);
+      }
+    };
+    await walk("prompt/addenda");
+    await walk("tools/guidance");
+  }
   const seen = new Set<string>();
   const proposals: RsiProposal[] = [];
   const notes = await Promise.all(files.map(async (targetPath) => ({ targetPath, content: await readFile(path.join(harnessDir, targetPath), "utf8") })));
@@ -1010,15 +1026,18 @@ export async function executeRsiOptimize(
       const harnessIsGit = !overlay && await isGitRepo(harnessDir);
       let commitSha = `local_${Date.now()}`;
       if (harnessIsGit) {
-        await runGit(harnessDir, ["add", "--all", "--", normalizedTarget]);
-        const subject = `rsi(tier-${selected.tier}): ${selected.proposal.summary}`;
-        const trailers = [
-          `Harsi-RSI-Tier: ${selected.tier}`,
-          `Harsi-RSI-RootCause: ${selected.proposal.rootCauseId}`,
-          `Harsi-RSI-ScoreDelta: ${selected.scoreDelta.toFixed(6)}`,
-        ].join("\n");
-        await runGit(harnessDir, ["commit", "-m", subject, "-m", trailers]);
-        commitSha = await runGit(harnessDir, ["rev-parse", "HEAD"]);
+        const porcelain = await runGit(harnessDir, ["status", "--porcelain", "--", normalizedTarget]);
+        if (porcelain.trim().length > 0) {
+          await runGit(harnessDir, ["add", "--all", "--", normalizedTarget]);
+          const subject = `rsi(tier-${selected.tier}): ${selected.proposal.summary}`;
+          const trailers = [
+            `Harsi-RSI-Tier: ${selected.tier}`,
+            `Harsi-RSI-RootCause: ${selected.proposal.rootCauseId}`,
+            `Harsi-RSI-ScoreDelta: ${selected.scoreDelta.toFixed(6)}`,
+          ].join("\n");
+          await runGit(harnessDir, ["commit", "-m", subject, "-m", trailers]);
+          commitSha = await runGit(harnessDir, ["rev-parse", "HEAD"]);
+        }
       }
 
       const simRec = await simStore.append({

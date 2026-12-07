@@ -158,6 +158,27 @@ describe("Deep-loop rsiOptimize & Composite ΔS", () => {
     }
   });
 
+  it("excludes untracked guidance files in git harnesses and handles untracked deletion safely", async () => {
+    const piHome = await makeTempDir("harsi-prune-untracked-");
+    const repoDir = await makeTempDir("harsi-prune-untracked-repo-");
+    await initGitRepo(repoDir); await bootstrapHarsiHome(piHome);
+    const harnessDir = path.join(piHome, "harness");
+    await mkdir(path.join(harnessDir, "tools/guidance"), { recursive: true });
+    await writeFile(path.join(harnessDir, "tools/guidance/wf.json"), "x".repeat(2500));
+    expect(await proposePruningCandidates(harnessDir)).toEqual([]);
+    const workflows = new WorkflowsEngine({ piHome, repoDir, defaultModel: { provider: "faux", modelId: "faux-model" } });
+    const baseline = { gatePass: 1, replErrorRate: 0, turns: 4, cost: 1, promptTokens: 1000 };
+    try {
+      workflows.defineWorkflowFunction({ name: "untracked-del", execute: createRsiOptimizeWorkflow({ piHome, workspaceDir: repoDir, mode: "sequential", candidateCount: 1, enablePruning: false, baseline,
+        proposer: () => ({ id: "u1", rootCauseId: "rc-u1", summary: "Delete untracked", rationale: "Cleanup", predictedOutcome: "Clean", targetPath: "tools/guidance/wf.json", action: "delete", content: "" }),
+        evaluator: () => ({ candidate: { ...baseline, promptTokens: 900 }, regressionPassed: 1, regressionTotal: 1, observedOutcome: "deleted" }),
+      }).execute });
+      const result = await workflows.executeDirect<RsiOptimizeResult>({ runId: "untracked-del", workflowName: "untracked-del", input: { piHome, workspaceDir: repoDir } });
+      expect(result.status).toBe("promoted");
+      expect(result.commitSha).toMatch(/^local_/);
+    } finally { await workflows.close(); }
+  });
+
   it("proposes and promotes session overlay deletion in its conversation document", async () => {
     const piHome = await makeTempDir("harsi-overlay-prune-");
     const repoDir = await makeTempDir("harsi-overlay-repo-");
