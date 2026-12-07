@@ -7,6 +7,7 @@ import type {
   HarsiHostClient,
   HostConversationUpdate,
   HostStatusSnapshot,
+  HostTaskGraphNode,
   HostTaskGraphSnapshot,
   SimRecordSummary,
   WatchHandle,
@@ -42,7 +43,10 @@ import {
   KeymapManager,
   type KeymapLoadResult,
 } from "./keymap/loader.js";
-import { CheckpointModal } from "./overlays/checkpoint-modal.js";
+import {
+  CheckpointModal,
+  extractPendingCheckpointsFromTaskGraph,
+} from "./overlays/checkpoint-modal.js";
 import {
   CommandPaletteOverlay,
   buildCommandPaletteItems,
@@ -80,6 +84,56 @@ import {
   type TerminalColorMode,
   type TuiMainScreenRenderState,
 } from "./tui-adapter.js";
+
+function isRefineTaskNode(node: HostTaskGraphNode): boolean {
+  if (node.kind === "checkpoint") {
+    return false;
+  }
+  const meta = node.metadata;
+  const haystack = [
+    node.label,
+    node.id,
+    typeof meta?.taskKind === "string" ? meta.taskKind : "",
+    typeof meta?.kind === "string" ? meta.kind : "",
+    typeof meta?.name === "string" ? meta.name : "",
+  ]
+    .join(" ")
+    .toLowerCase();
+  return (
+    haystack.includes("refine_plan") ||
+    haystack.includes("refine.run") ||
+    haystack.includes("refineplantask") ||
+    /\brefine\b/.test(haystack)
+  );
+}
+
+function extractRefineOverlayKey(node: HostTaskGraphNode): string | undefined {
+  const meta = node.metadata;
+  if (!meta) {
+    return undefined;
+  }
+  for (const field of ["overlayKey", "appliedKey", "snapId", "key"] as const) {
+    const val = meta[field];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractRefineFailureReason(node: HostTaskGraphNode): string | undefined {
+  const meta = node.metadata;
+  if (!meta) {
+    return undefined;
+  }
+  for (const field of ["error", "rejectedReason", "reason", "message"] as const) {
+    const val = meta[field];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return undefined;
+}
 
 export type TuiScreenMode = "main" | "alt";
 
@@ -423,6 +477,12 @@ export class HarsiTuiApp {
   private activeOverlay: ActiveOverlayState | undefined;
   private activeDashboard: DashboardComponent | undefined;
   private lastProgramStatusKey: string | undefined;
+  private readonly notifiedRefineTaskIds = new Set<string>();
+  private readonly notifiedCheckpointKeys = new Set<string>();
+  private lastAccountedOverlayCount = 0;
+  private uncountedRefineCompletions = 0;
+  private uncountedOverlayIncreases = 0;
+  private nextOverlayNoticeSeq = 0;
 
   private status: HostStatusSnapshot;
   private taskGraph: HostTaskGraphSnapshot;
@@ -613,6 +673,9 @@ export class HarsiTuiApp {
     this.mainScreen.addChild(this.mainRoot);
     this.mainScreen.setFocus(this.editorBar);
     this.altScreen.setLayoutRoot(this.altDashboard);
+
+    this.lastAccountedOverlayCount = this.status.sessionOverlayCount;
+    this.seedBaselineTaskGraph(this.taskGraph);
   }
 
   get isRunning(): boolean {
@@ -1253,12 +1316,14 @@ export class HarsiTuiApp {
 
   updateStatus(nextStatus: HostStatusSnapshot): void {
     this.status = nextStatus;
+    this.processStatusToasts(nextStatus);
     this.syncComponents();
     this.renderNow();
   }
 
   updateTaskGraph(nextTaskGraph: HostTaskGraphSnapshot): void {
     this.taskGraph = nextTaskGraph;
+    this.processTaskGraphToasts(nextTaskGraph);
     this.syncComponents();
     this.renderNow();
   }
@@ -1294,6 +1359,128 @@ export class HarsiTuiApp {
       }
     } finally {
       this.isRendering = false;
+    }
+  }
+
+  private seedBaselineTaskGraph(graph: HostTaskGraphSnapshot): void {
+    for (const node of graph.nodes) {
+      if (
+        isRefineTaskNode(node) &&
+        (node.status === "completed" || node.status === "failed")
+      ) {
+        this.notifiedRefineTaskIds.add(node.id);
+      }
+    }
+    for (const cp of extractPendingCheckpointsFromTaskGraph(graph)) {
+      this.notifiedCheckpointKeys.add(`${cp.runId}\0${cp.stepKey}`);
+    }
+  }
+
+  private processStatusToasts(nextStatus: HostStatusSnapshot): void {
+    const delta = nextStatus.sessionOverlayCount - this.lastAccountedOverlayCount;
+    if (delta < 0) {
+      this.lastAccountedOverlayCount = nextStatus.sessionOverlayCount;
+      return;
+    }
+    if (delta === 0) {
+      return;
+    }
+    this.lastAccountedOverlayCount = nextStatus.sessionOverlayCount;
+
+    const consumedByPendingRefine = Math.min(delta, this.uncountedRefineCompletions);
+    this.uncountedRefineCompletions -= consumedByPendingRefine;
+    const remainingDelta = delta - consumedByPendingRefine;
+    if (remainingDelta <= 0) {
+      return;
+    }
+
+    this.uncountedOverlayIncreases += remainingDelta;
+    this.nextOverlayNoticeSeq += 1;
+    const noteLabel = remainingDelta === 1 ? "session note" : "session notes";
+    this.transcript.addNotice(
+      `Background refine.run() completed — +${remainingDelta} ${noteLabel} active (/harness diff)`,
+      `refine-overlay:${this.nextOverlayNoticeSeq}`,
+    );
+  }
+
+  private processTaskGraphToasts(nextTaskGraph: HostTaskGraphSnapshot): void {
+    for (const node of nextTaskGraph.nodes) {
+      if (!isRefineTaskNode(node)) {
+        continue;
+      }
+      if (node.status !== "completed" && node.status !== "failed") {
+        continue;
+      }
+      if (this.notifiedRefineTaskIds.has(node.id)) {
+        continue;
+      }
+      this.notifiedRefineTaskIds.add(node.id);
+
+      if (node.status === "failed") {
+        const reason = extractRefineFailureReason(node);
+        this.transcript.addNotice(
+          reason
+            ? `Background refine.run() failed: ${reason}`
+            : "Background refine.run() failed",
+          `refine:${node.id}`,
+        );
+        continue;
+      }
+
+      const rejectedReason =
+        typeof node.metadata?.rejectedReason === "string" &&
+        node.metadata.rejectedReason.trim().length > 0
+          ? node.metadata.rejectedReason.trim()
+          : undefined;
+      if (rejectedReason || node.metadata?.applied === false) {
+        this.transcript.addNotice(
+          rejectedReason
+            ? `Background refine.run() completed — no overlay (${rejectedReason})`
+            : "Background refine.run() completed — no overlay applied",
+          `refine:${node.id}`,
+        );
+        continue;
+      }
+
+      if (this.uncountedOverlayIncreases > 0) {
+        this.uncountedOverlayIncreases -= 1;
+        continue;
+      }
+
+      this.uncountedRefineCompletions += 1;
+      const overlayKey = extractRefineOverlayKey(node);
+      if (overlayKey) {
+        this.transcript.addNotice(
+          `Background refine.run() completed — overlay ${overlayKey} active (/harness diff)`,
+          `refine:${node.id}`,
+        );
+      } else if (this.status.sessionOverlayCount > 0) {
+        const noteLabel =
+          this.status.sessionOverlayCount === 1 ? "session note" : "session notes";
+        this.transcript.addNotice(
+          `Background refine.run() completed — ${this.status.sessionOverlayCount} ${noteLabel} active (/harness diff)`,
+          `refine:${node.id}`,
+        );
+      } else {
+        this.transcript.addNotice(
+          "Background refine.run() completed (/harness diff)",
+          `refine:${node.id}`,
+        );
+      }
+    }
+
+    for (const cp of extractPendingCheckpointsFromTaskGraph(nextTaskGraph)) {
+      const dedupeKey = `${cp.runId}\0${cp.stepKey}`;
+      if (this.notifiedCheckpointKeys.has(dedupeKey)) {
+        continue;
+      }
+      this.notifiedCheckpointKeys.add(dedupeKey);
+      const name = (cp.label ?? "").trim() || cp.stepKey;
+      const text =
+        name.length > 0
+          ? `Checkpoint waiting: ${name} — press Ctrl+K to review`
+          : "Checkpoint waiting — press Ctrl+K to review";
+      this.transcript.addNotice(text, `checkpoint:${cp.runId}:${cp.stepKey}`);
     }
   }
 
@@ -1410,6 +1597,7 @@ export class HarsiTuiApp {
     });
     if (this.statusWatch.value !== undefined) {
       this.status = this.statusWatch.value;
+      this.lastAccountedOverlayCount = this.status.sessionOverlayCount;
     }
 
     this.taskGraphWatch = this.hostClient.watchTaskGraph((snapshot) => {
@@ -1417,6 +1605,7 @@ export class HarsiTuiApp {
     });
     if (this.taskGraphWatch.value !== undefined) {
       this.taskGraph = this.taskGraphWatch.value;
+      this.seedBaselineTaskGraph(this.taskGraph);
     }
 
     if (this.conversationId !== undefined) {
