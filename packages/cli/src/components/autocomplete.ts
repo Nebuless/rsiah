@@ -59,6 +59,25 @@ const DEFAULT_FALLBACK_MODELS: readonly string[] = [
   "gemini-2.5-pro",
 ];
 
+const HARNESS_SUBCOMMAND_ARGS: readonly { readonly value: string; readonly description: string }[] = [
+  { value: "diff", description: "[arg] Inspect uncommitted harness diff" },
+  { value: "undo", description: "[arg] Undo last harness edit" },
+];
+
+const SKILLS_SUBCOMMAND_ARGS: readonly { readonly value: string; readonly description: string }[] = [
+  { value: "list", description: "[arg] List discovered skills" },
+  { value: "preview", description: "[arg] Preview a skill's SKILL.md content" },
+  { value: "enable", description: "[arg] Enable a skill" },
+  { value: "disable", description: "[arg] Disable a skill" },
+  { value: "create", description: "[arg] Create a new skill" },
+  { value: "remove", description: "[arg] Remove a harness skill" },
+];
+
+const THEME_NAME_ARGS: readonly { readonly value: string; readonly description: string }[] = [
+  { value: "harsi-midnight", description: "[arg] Dark midnight theme" },
+  { value: "harsi-daylight", description: "[arg] Light daylight theme" },
+];
+
 const HARNESS_UNDO_ARGS: readonly { readonly value: string; readonly description: string }[] = [
   { value: "--log-to-sim", description: "[arg] Record reverted edit to SIM ledger" },
   { value: "--no-log-to-sim", description: "[arg] Revert without SIM log entry" },
@@ -552,6 +571,29 @@ export class AutocompleteEngine implements AutocompleteProvider {
     const arrowIdx = textBeforeCursor.lastIndexOf("->");
     const segment = arrowIdx >= 0 ? textBeforeCursor.slice(arrowIdx + 2) : textBeforeCursor;
     const trimmedLeft = segment.trimStart();
+
+    // Skill pipeline chaining: `/skill:foo -> <next-skill>`
+    if (arrowIdx >= 0 && !trimmedLeft.includes(" ") && !trimmedLeft.startsWith("/")) {
+      const beforeArrow = textBeforeCursor.slice(0, arrowIdx).trim();
+      if (beforeArrow.includes("/skill:")) {
+        const skillEntries = this.index.skills.map((slug) => {
+          const token = slug.startsWith("/skill:") ? slug : `/skill:${slug}`;
+          const scope = this.skillScopes[slug] ?? "G";
+          return buildIndexedEntry(
+            token,
+            "skill",
+            scope,
+            token,
+            formatBadgeDescription(scope, `Chain skill ${slug}`),
+          );
+        });
+        const items = this.searchEntries(skillEntries, argPrefix, limit);
+        return items.length > 0
+          ? { items, prefix: argPrefix, tokenStartCol, kind: "argument" }
+          : null;
+      }
+    }
+
     if (!trimmedLeft.startsWith("/")) {
       return null;
     }
@@ -592,14 +634,79 @@ export class AutocompleteEngine implements AutocompleteProvider {
         : null;
     }
 
-    if (cmdToken === "/harness" && subToken === "undo") {
-      const undoEntries = HARNESS_UNDO_ARGS.map((item) =>
-        buildIndexedEntry(item.value, "arg", "arg", item.value, item.description),
+    if ((cmdToken === "/workflow" || cmdToken === "/wf") && tokens.length === 1) {
+      const wfEntries = this.index.workflows.map((wf) =>
+        buildIndexedEntry(wf, "arg", "wf", wf, formatBadgeDescription("wf", `Run workflow ${wf}`)),
       );
-      const items = this.searchEntries(undoEntries, argPrefix, limit);
+      const items = this.searchEntries(wfEntries, argPrefix, limit);
       return items.length > 0
         ? { items, prefix: argPrefix, tokenStartCol, kind: "argument" }
         : null;
+    }
+
+    if (cmdToken === "/theme" && tokens.length === 1) {
+      const themeEntries = THEME_NAME_ARGS.map((item) =>
+        buildIndexedEntry(item.value, "arg", "theme", item.value, item.description),
+      );
+      const items = this.searchEntries(themeEntries, argPrefix, limit);
+      return items.length > 0
+        ? { items, prefix: argPrefix, tokenStartCol, kind: "argument" }
+        : null;
+    }
+
+    if (cmdToken === "/skills") {
+      if (tokens.length === 1) {
+        const subEntries = SKILLS_SUBCOMMAND_ARGS.map((item) =>
+          buildIndexedEntry(item.value, "arg", "arg", item.value, item.description),
+        );
+        const items = this.searchEntries(subEntries, argPrefix, limit);
+        return items.length > 0
+          ? { items, prefix: argPrefix, tokenStartCol, kind: "argument" }
+          : null;
+      }
+      if (
+        tokens.length === 2 &&
+        (subToken === "preview" ||
+          subToken === "enable" ||
+          subToken === "disable" ||
+          subToken === "remove")
+      ) {
+        const skillEntries = this.index.skills.map((slug) => {
+          const scope = this.skillScopes[slug] ?? "G";
+          return buildIndexedEntry(
+            slug,
+            "skill",
+            scope,
+            slug,
+            formatBadgeDescription(scope, `${subToken} skill ${slug}`),
+          );
+        });
+        const items = this.searchEntries(skillEntries, argPrefix, limit);
+        return items.length > 0
+          ? { items, prefix: argPrefix, tokenStartCol, kind: "argument" }
+          : null;
+      }
+    }
+
+    if (cmdToken === "/harness") {
+      if (tokens.length === 1) {
+        const subEntries = HARNESS_SUBCOMMAND_ARGS.map((item) =>
+          buildIndexedEntry(item.value, "arg", "arg", item.value, item.description),
+        );
+        const items = this.searchEntries(subEntries, argPrefix, limit);
+        return items.length > 0
+          ? { items, prefix: argPrefix, tokenStartCol, kind: "argument" }
+          : null;
+      }
+      if (subToken === "undo") {
+        const undoEntries = HARNESS_UNDO_ARGS.map((item) =>
+          buildIndexedEntry(item.value, "arg", "arg", item.value, item.description),
+        );
+        const items = this.searchEntries(undoEntries, argPrefix, limit);
+        return items.length > 0
+          ? { items, prefix: argPrefix, tokenStartCol, kind: "argument" }
+          : null;
+      }
     }
 
     if (cmdToken === "/sim") {

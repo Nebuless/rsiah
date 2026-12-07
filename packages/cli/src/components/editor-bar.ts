@@ -356,11 +356,28 @@ export class EditorBar implements Component, Focusable {
       this.autocompleteResult.prefix,
     );
 
+    const acceptedKind = this.autocompleteResult.kind;
     const nextText = applied.lines.join("\n");
     this.closeAutocomplete();
     this.editor.setText(nextText);
     this.moveEditorCursorTo(applied.lines, applied.cursorLine, applied.cursorCol);
     this.onChangeCallback?.(this.getText());
+
+    // Auto-advance into the next argument completion stage (e.g. `/reasoning ` -> levels,
+    // `/skills preview ` -> skill slugs) when the newly completed token expects an argument.
+    if (acceptedKind === "slash" || acceptedKind === "argument") {
+      const nextLine = applied.lines[applied.cursorLine] ?? "";
+      const nextBeforeCursor = nextLine.slice(0, applied.cursorCol);
+      const nextStage = this.autocompleteEngine.queryInput(nextBeforeCursor, {
+        force: true,
+        limit: this.maxVisibleSuggestions * 3,
+      });
+      if (nextStage && nextStage.kind === "argument" && nextStage.items.length > 0) {
+        this.autocompleteResult = nextStage;
+        this.autocompleteMode = "argument";
+        this.rebuildSelectList(nextStage);
+      }
+    }
     return true;
   }
 

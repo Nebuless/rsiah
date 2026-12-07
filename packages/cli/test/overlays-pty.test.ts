@@ -185,7 +185,7 @@ class TestHostClient implements HarsiHostClient {
   }
   async getAutocompleteIndex(): Promise<AutocompleteIndex> {
     return {
-      commands: ["/harness diff", "/model", "/role"],
+      commands: ["/harness diff", "/model", "/reasoning", "/role", "/skills"],
       workflows: ["code-review"],
       skills: ["repo-audit"],
       roles: ["coder", "architect", "reviewer"],
@@ -648,6 +648,76 @@ describe("HarsiTuiApp overlays and drawers PTY integration", () => {
       expect(executed[executed.length - 1]).toBe(
         "/skill:repo-audit inspect auth",
       );
+    } finally {
+      app.stop();
+    }
+  });
+
+  it("auto-advances staged Tab argument completion in the composer EditorBar", async () => {
+    const { app, terminal } = createAppHarness();
+    const submitted: string[] = [];
+    app.submitInput = async (raw: string) => {
+      submitted.push(raw);
+      return { ok: true, kind: "command", parsed: { kind: "empty", rawInput: raw } };
+    };
+    app.start();
+    try {
+      await flushAsync();
+
+      // 1. Type `/reas` in composer -> Tab auto-opens reasoning levels -> filter `hi` -> Tab -> Enter
+      for (const ch of "/reas") {
+        terminal.sendInput(ch);
+      }
+      expect(app.getEditorBar().isAutocompleteOpen()).toBe(true);
+      terminal.sendInput("\t"); // completes `/reasoning ` AND auto-opens level options
+      expect(app.getEditorBar().getText()).toBe("/reasoning ");
+      expect(app.getEditorBar().isAutocompleteOpen()).toBe(true);
+      expect(
+        app.getEditorBar().getAutocompleteItems().map((i) => i.value),
+      ).toContain("high");
+      for (const ch of "hi") {
+        terminal.sendInput(ch);
+      }
+      terminal.sendInput("\t"); // completes `/reasoning high ` and closes popup (terminal arg)
+      expect(app.getEditorBar().getText().trim()).toBe("/reasoning high");
+      expect(app.getEditorBar().isAutocompleteOpen()).toBe(false);
+      terminal.sendInput("\r");
+      await flushAsync();
+      expect(submitted[submitted.length - 1]?.trim()).toBe("/reasoning high");
+
+      // 2. Two-stage `/skills` -> Tab -> `preview` -> Tab -> auto-opens skill slugs -> Tab -> Enter
+      for (const ch of "/skills") {
+        terminal.sendInput(ch);
+      }
+      terminal.sendInput("\t"); // -> `/skills ` with subcommands open
+      expect(app.getEditorBar().isAutocompleteOpen()).toBe(true);
+      expect(
+        app.getEditorBar().getAutocompleteItems().map((i) => i.value),
+      ).toContain("preview");
+      for (const ch of "prev") {
+        terminal.sendInput(ch);
+      }
+      terminal.sendInput("\t"); // -> `/skills preview ` with skill slugs auto-opened
+      expect(app.getEditorBar().getText()).toBe("/skills preview ");
+      expect(app.getEditorBar().isAutocompleteOpen()).toBe(true);
+      expect(
+        app.getEditorBar().getAutocompleteItems().map((i) => i.value),
+      ).toContain("repo-audit");
+      terminal.sendInput("\t");
+      expect(app.getEditorBar().getText().trim()).toBe("/skills preview repo-audit");
+      terminal.sendInput("\r");
+      await flushAsync();
+      expect(submitted[submitted.length - 1]?.trim()).toBe(
+        "/skills preview repo-audit",
+      );
+
+      // 3. Skill chaining in composer: `/skill:repo-audit -> ` + Tab offers next skills
+      app.getEditorBar().setText("/skill:repo-audit -> ");
+      terminal.sendInput("\t");
+      expect(app.getEditorBar().isAutocompleteOpen()).toBe(true);
+      expect(
+        app.getEditorBar().getAutocompleteItems().map((i) => i.value),
+      ).toContain("/skill:repo-audit");
     } finally {
       app.stop();
     }

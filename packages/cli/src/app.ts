@@ -939,6 +939,7 @@ export class HarsiTuiApp {
         action: "list",
       });
       this.cachedCustomModels = extractCustomModelsFromHostPayload(res);
+      this.autocomplete.setModels(this.getPaletteModelIds());
     } catch {
       // Non-fatal: keep existing cached models when host refresh fails.
     }
