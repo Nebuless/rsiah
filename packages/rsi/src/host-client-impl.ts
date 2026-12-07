@@ -29,7 +29,7 @@ import {
   Watch,
   type WatchHandle,
 } from "@harsi/core";
-import { detectSandboxBackend, parseMarkdownFrontmatter } from "@harsi/guardrails";
+import { detectSandboxBackend } from "@harsi/guardrails";
 import { synthesizeSkill } from "@harsi/memory";
 import {
   type CustomAuthMode,
@@ -46,7 +46,12 @@ import {
   upsertCustomProvider,
 } from "@harsi/providers";
 import { previewContext as computePromptPreview } from "@harsi/repl";
-import { type RolesResolverController } from "@harsi/roles";
+import {
+  type DiscoveredSkillSummary,
+  listDiscoveredSkills,
+  resolveDefaultAgentsHome,
+  type RolesResolverController,
+} from "@harsi/roles";
 import { type WorkflowsEngine } from "@harsi/workflows";
 import { parseAutonomousSlashCommand } from "./autonomous.js";
 import { type CanaryMonitor } from "./canary.js";
@@ -57,6 +62,7 @@ const execFileAsync = promisify(execFile);
 export interface HarsiHostClientOptions {
   readonly piHome: string;
   readonly workspaceDir: string;
+  readonly agentsHome?: string;
   readonly harness: Harness;
   readonly simStore: SimStore;
   readonly canary: CanaryMonitor;
@@ -94,77 +100,18 @@ function defaultAutocompleteCommands(): readonly string[] {
   ];
 }
 
-interface DiskSkillEntry {
-  readonly slug: string;
-  readonly name: string;
-  readonly description: string;
-  readonly filePath: string;
-  readonly source: "global" | "project";
-}
-
-async function readSkillsFromDirectory(
-  skillsDir: string,
-  source: "global" | "project",
-): Promise<DiskSkillEntry[]> {
-  let dirs;
-  try {
-    dirs = await readdir(skillsDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-
-  const out: DiskSkillEntry[] = [];
-  for (const entry of dirs) {
-    if (!entry.isDirectory()) {
-      continue;
-    }
-    const skillPath = path.join(skillsDir, entry.name, "SKILL.md");
-    try {
-      const content = await readFile(skillPath, "utf8");
-      const fm = parseMarkdownFrontmatter(content);
-      const name =
-        typeof fm.frontmatter?.name === "string" ? fm.frontmatter.name : entry.name;
-      const description =
-        typeof fm.frontmatter?.description === "string"
-          ? fm.frontmatter.description
-          : "";
-      out.push({
-        slug: entry.name,
-        name,
-        description,
-        filePath: skillPath,
-        source,
-      });
-    } catch {
-      // Skip unreadable or incomplete skill directories
-    }
-  }
-  return out;
-}
-
 async function listSkillsFromDisk(
   piHome: string,
   workspaceDir?: string,
-): Promise<readonly DiskSkillEntry[]> {
-  const globalSkills = await readSkillsFromDirectory(
-    path.join(piHome, "harness", "skills"),
-    "global",
-  );
-  const projectSkills = workspaceDir
-    ? await readSkillsFromDirectory(
-        path.join(workspaceDir, ".pi", "harness", "skills"),
-        "project",
-      )
-    : [];
-
-  const bySlug = new Map<string, DiskSkillEntry>();
-  for (const skill of globalSkills) {
-    bySlug.set(skill.slug, skill);
-  }
-  for (const skill of projectSkills) {
-    bySlug.set(skill.slug, skill);
-  }
-  return [...bySlug.values()];
+  agentsHome?: string,
+): Promise<readonly DiscoveredSkillSummary[]> {
+  const discovery = await listDiscoveredSkills({
+    piHome,
+    ...(workspaceDir !== undefined ? { repoDir: workspaceDir } : {}),
+    ...(agentsHome !== undefined ? { agentsHome } : {}),
+    includeUntrustedProjectSkills: true,
+  });
+  return discovery.skills;
 }
 
 async function readDisabledSkillsSet(piHome: string): Promise<Set<string>> {
@@ -463,6 +410,7 @@ export function createHarsiHostClient(
 ): HarsiHostClient {
   const piHome = path.resolve(options.piHome);
   const workspaceDir = path.resolve(options.workspaceDir);
+  const agentsHome = resolveDefaultAgentsHome(options.agentsHome);
   const harnessDir = path.join(piHome, "harness");
   const ctx = options.context ?? BACKGROUND_CONTEXT;
 
@@ -1209,7 +1157,11 @@ export function createHarsiHostClient(
   };
 
   const getAutocompleteIndex = async (): Promise<AutocompleteIndex> => {
-    const skills = await listSkillsFromDisk(piHome);
+    const [catalog, disabled] = await Promise.all([
+      listSkillsFromDisk(piHome, workspaceDir, agentsHome),
+      readDisabledSkillsSet(piHome),
+    ]);
+    const skills = catalog.filter((s) => !disabled.has(s.slug));
     const roles = options.roles
       ? (await options.roles.listRoles()).map((r) => r.name)
       : ["scout", "researcher", "oracle", "developer", "reviewer"];
@@ -1321,7 +1273,7 @@ export function createHarsiHostClient(
   const manageSkills = async (
     command: SkillManagementCommand,
   ): Promise<Readonly<Record<string, unknown>>> => {
-    const catalog = await listSkillsFromDisk(piHome, workspaceDir);
+    const catalog = await listSkillsFromDisk(piHome, workspaceDir, agentsHome);
     const disabled = await readDisabledSkillsSet(piHome);
     if (command.action === "list") {
       return {
@@ -1330,12 +1282,14 @@ export function createHarsiHostClient(
           name: s.name,
           description: s.description,
           path: s.filePath,
+          filePath: s.filePath,
           source: s.source,
           enabled: !disabled.has(s.slug),
+          trusted: s.trusted,
         })),
       };
     }
-    if (command.action === "inspect") {
+    if (command.action === "inspect" || command.action === "preview") {
       const found = catalog.find((s) => s.slug === command.slug);
       if (!found) {
         return { found: false, slug: command.slug ?? null };
@@ -1344,10 +1298,14 @@ export function createHarsiHostClient(
       return {
         found: true,
         slug: found.slug,
+        name: found.name,
+        description: found.description,
         content,
         path: found.filePath,
+        filePath: found.filePath,
         source: found.source,
         enabled: !disabled.has(found.slug),
+        trusted: found.trusted,
       };
     }
     if (command.action === "install" || command.action === "create") {
@@ -1394,7 +1352,30 @@ export function createHarsiHostClient(
       if (!command.slug) {
         throw new Error("manageSkills remove requires slug");
       }
-      const targetDir = path.join(piHome, "harness", "skills", command.slug);
+      if (!/^[a-zA-Z0-9._-]+$/.test(command.slug) || command.slug.includes("..")) {
+        throw new Error(`Invalid skill slug '${command.slug}'`);
+      }
+      const writableSkillsRoot = path.resolve(piHome, "harness", "skills");
+      const found = catalog.find((s) => s.slug === command.slug);
+      if (found) {
+        const rel = path.relative(writableSkillsRoot, path.resolve(found.filePath));
+        const isInsideWritableRoot =
+          rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel);
+        if (!isInsideWritableRoot || found.rootKind !== "global_pi") {
+          throw new Error(
+            `Cannot remove external ${found.source} skill '${command.slug}' at '${found.filePath}'. Only skills under '${writableSkillsRoot}' can be removed.`,
+          );
+        }
+      }
+      const targetDir = path.resolve(writableSkillsRoot, command.slug);
+      const targetRel = path.relative(writableSkillsRoot, targetDir);
+      if (
+        !targetRel ||
+        targetRel.startsWith("..") ||
+        path.isAbsolute(targetRel)
+      ) {
+        throw new Error(`Refusing to remove skill outside '${writableSkillsRoot}'`);
+      }
       await rm(targetDir, { recursive: true, force: true });
       disabled.delete(command.slug);
       await writeDisabledSkillsSet(piHome, disabled);

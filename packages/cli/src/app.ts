@@ -19,7 +19,7 @@ import {
   type CommandViewHooks,
   type CommandViewOpenRequest,
 } from "./commands/handlers.js";
-import { AutocompleteEngine } from "./components/autocomplete.js";
+import { AutocompleteEngine, type SkillScope } from "./components/autocomplete.js";
 import { EditorBar } from "./components/editor-bar.js";
 import {
   HeaderPillBar,
@@ -36,7 +36,7 @@ import { WorkflowDashboard } from "./dashboards/workflow-dashboard.js";
 import {
   CustomProviderDrawer,
 } from "./drawers/custom-provider-drawer.js";
-import { SkillsDrawer } from "./drawers/skills-drawer.js";
+import { parseSkillsListPayload, SkillsDrawer } from "./drawers/skills-drawer.js";
 import type { HarsiKeyAction, KeyScope } from "./keymap/defaults.js";
 import {
   DEFAULT_KEYMAP_DEBOUNCE_MS,
@@ -774,8 +774,20 @@ export class HarsiTuiApp {
       return;
     }
     try {
-      const index = await this.hostClient.getAutocompleteIndex();
-      this.autocomplete.setIndex(index);
+      const [index, skillsPayload] = await Promise.all([
+        this.hostClient.getAutocompleteIndex(),
+        this.hostClient.manageSkills({ action: "list" }).catch(() => undefined),
+      ]);
+      const skillScopes: Record<string, SkillScope> = {};
+      for (const item of parseSkillsListPayload(skillsPayload)) {
+        skillScopes[item.slug] =
+          item.source === "project"
+            ? "P"
+            : item.source === "synthesized"
+              ? "S"
+              : "G";
+      }
+      this.autocomplete.setIndex(index, { skillScopes });
     } catch {
       // Non-fatal: keep existing index when host refresh fails.
     }

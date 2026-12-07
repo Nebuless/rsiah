@@ -97,7 +97,9 @@ export function parseSkillsListPayload(
     const skillPath =
       typeof obj.path === "string" && obj.path.length > 0
         ? obj.path
-        : undefined;
+        : typeof obj.filePath === "string" && obj.filePath.length > 0
+          ? obj.filePath
+          : undefined;
     const content =
       typeof obj.content === "string" && obj.content.length > 0
         ? obj.content
@@ -655,7 +657,11 @@ export class SkillsDrawer implements OverlayLifecycleComponent {
             ? res.content
             : this.previewContent;
         this.previewPath =
-          typeof res.path === "string" ? res.path : this.previewPath;
+          typeof res.path === "string"
+            ? res.path
+            : typeof res.filePath === "string"
+              ? res.filePath
+              : this.previewPath;
       }
       this.invalidate();
     } catch (error) {

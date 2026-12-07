@@ -129,6 +129,7 @@ export interface RunWorkflowAgentParams {
   readonly ctx: Context;
   readonly piHome: string;
   readonly repoDir: string;
+  readonly agentsHome?: string;
   readonly defaultCwd: string;
   readonly defaultModel: ModelRef;
   readonly workflowResultTool: ToolRegistration;
@@ -162,6 +163,7 @@ export async function runWorkflowAgent<T = unknown>(
   const expanded = await expandSkillPrompt(params.prompt, {
     piHome: params.piHome,
     repoDir: params.repoDir,
+    ...(params.agentsHome !== undefined ? { agentsHome: params.agentsHome } : {}),
     role: roleProfile,
   });
 

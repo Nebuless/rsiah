@@ -392,4 +392,76 @@ describe("Live Interactive Harsi Runtime E2E", () => {
     expect(result.stdout).toContain("The computed result is 42.");
     expect(server.receivedModels()).toContain("hf:thinkingmachines/Inkling-2-Mini");
   }, 25_000);
+
+  it("discovers project and global .agents/skills through bootLiveHarsiHost, autocomplete, and /skills drawer", async () => {
+    const piHome = await makeTempDir("harsi-live-skills-pi-");
+    const workspaceDir = await makeTempDir("harsi-live-skills-ws-");
+    const agentsHome = await makeTempDir("harsi-live-skills-agents-");
+    await initGitRepo(workspaceDir);
+
+    mkdirSync(path.join(workspaceDir, ".agents", "skills", "proj-agent-skill"), {
+      recursive: true,
+    });
+    writeFileSync(
+      path.join(workspaceDir, ".agents", "skills", "proj-agent-skill", "SKILL.md"),
+      "---\nname: Project Agent Skill\ndescription: From repo .agents/skills\n---\n# Project Agent Skill\n",
+      "utf8",
+    );
+
+    mkdirSync(path.join(agentsHome, "skills", "global-agent-skill"), {
+      recursive: true,
+    });
+    writeFileSync(
+      path.join(agentsHome, "skills", "global-agent-skill", "SKILL.md"),
+      "---\nname: Global Agent Skill\ndescription: From global ~/.agents/skills\n---\n# Global Agent Skill\n",
+      "utf8",
+    );
+
+    const live = await bootLiveHarsiHost({
+      piHome,
+      workspaceDir,
+      agentsHome,
+      noSandbox: true,
+    });
+    cleanups.push(() => live.dispose());
+
+    const idx = await live.hostClient.getAutocompleteIndex();
+    expect(idx.skills).toContain("proj-agent-skill");
+    expect(idx.skills).toContain("global-agent-skill");
+
+    const terminal = new VirtualTerminal({ columns: 110, rows: 34 });
+    const app = new HarsiTuiApp({
+      piHome,
+      terminal,
+      hostClient: live.hostClient,
+      conversationId: live.conversationId,
+      watchConfig: false,
+    });
+    app.start();
+    try {
+      await app.refreshAutocompleteIndex();
+      const acItems = app.autocomplete.queryPrefix("/skill:");
+      expect(acItems.find((i) => i.value === "/skill:proj-agent-skill")?.description).toContain("[P]");
+      expect(acItems.find((i) => i.value === "/skill:global-agent-skill")?.description).toContain("[G]");
+
+      await app.submitInput("/skills");
+      await waitUntil(() => {
+        const text = terminal.getVisibleText();
+        return (
+          text.includes("/skill:proj-agent-skill") &&
+          text.includes("/skill:global-agent-skill")
+        );
+      });
+      const drawerRendered = terminal.getVisibleText();
+      expect(drawerRendered).toContain("[P]");
+      expect(drawerRendered).toContain("[G]");
+
+      const previewRes = await app.submitInput("/skills preview proj-agent-skill");
+      expect(previewRes.ok).toBe(true);
+      expect((previewRes.data as { source?: string; content?: string })?.source).toBe("project");
+      expect((previewRes.data as { content?: string })?.content).toContain("# Project Agent Skill");
+    } finally {
+      app.stop();
+    }
+  });
 });

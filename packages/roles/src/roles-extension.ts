@@ -36,6 +36,7 @@ export interface ReplControllerLike {
 export interface RolesResolverOptions {
   readonly piHome: string;
   readonly repoDir?: string;
+  readonly agentsHome?: string;
   readonly defaultRole?: string;
   readonly parentCeiling?: RoleParentCeiling;
   readonly lockCeilingToInitialRole?: boolean;
@@ -335,6 +336,7 @@ export function createRolesResolver(
       return expandSkillPrompt(rawInput, {
         piHome: options.piHome,
         ...(options.repoDir !== undefined ? { repoDir: options.repoDir } : {}),
+        ...(options.agentsHome !== undefined ? { agentsHome: options.agentsHome } : {}),
         role,
       });
     },

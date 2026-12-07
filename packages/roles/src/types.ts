@@ -2,6 +2,27 @@ export type RoleSource = "project" | "global" | "builtin";
 
 export type SkillSource = "project" | "global";
 
+export type SkillRootKind =
+  | "project_pi"
+  | "project_agents"
+  | "global_pi"
+  | "global_agents";
+
+export interface DiscoveredSkillSummary {
+  readonly slug: string;
+  readonly name: string;
+  readonly description: string;
+  readonly filePath: string;
+  readonly source: SkillSource;
+  readonly rootKind: SkillRootKind;
+  readonly trusted: boolean;
+}
+
+export interface SkillDiscoveryResult {
+  readonly skills: readonly DiscoveredSkillSummary[];
+  readonly diagnostics: readonly RoleDiagnostic[];
+}
+
 export interface RoleParentCeiling {
   readonly tools?: readonly string[];
   readonly skills?: readonly string[];
@@ -56,6 +77,7 @@ export interface RoleDiscoveryResult {
 
 export interface ResolvedSkill {
   readonly slug: string;
+  readonly name?: string;
   readonly description?: string;
   readonly content: string;
   readonly body: string;
