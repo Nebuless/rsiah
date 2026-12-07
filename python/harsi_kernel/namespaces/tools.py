@@ -1,7 +1,8 @@
-"""`tools` namespace: permission-filtered catalog and <=8-line guidance cards."""
+"""`tools` namespace: permission-filtered catalog, namespace summaries, and <=8-line guidance cards."""
 
 from __future__ import annotations
 
+from difflib import get_close_matches
 import json
 from pathlib import Path
 from typing import Any, Callable
@@ -10,7 +11,7 @@ from pydantic import Field
 
 from harsi_kernel.namespaces import BaseNamespace
 from harsi_kernel.rpc_client import HostRpcClient
-from harsi_kernel.validators import StrictArgsModel, validate_tool_args
+from harsi_kernel.validators import StrictArgsModel, ToolArgumentError, validate_tool_args
 
 
 _BUILTIN_CARDS: dict[str, dict[str, str]] = {
@@ -218,8 +219,9 @@ _BUILTIN_CARDS: dict[str, dict[str, str]] = {
     },
     "tools.describe": {
         "signature": "tools.describe(qualified_name: str) -> str",
-        "description": "Return a concise <=8-line usage card for a qualified tool name.",
+        "description": "Return a <=8-line card for a 'ns.fn' tool or list all functions in a 'ns' namespace.",
         "example": 'tools.describe("fs.read")',
+        "notes": "Pass 'fs' for namespace summary or 'fs.read' for a single tool card.",
     },
     "compact.run": {
         "signature": "await compact.run(instructions: str | None = None) -> dict",
@@ -249,12 +251,211 @@ _BUILTIN_CARDS: dict[str, dict[str, str]] = {
 }
 
 
+_BUILTIN_NAMESPACE_SUMMARIES: dict[str, str] = {
+    "fs": "Workspace file read, write, edit, glob, grep, and directory listing.",
+    "sh": "Host shell command execution via guarded bash tool.",
+    "mem": "Durable project memory search, timeline, and observation capture.",
+    "wf": "Non-blocking workflow orchestration returning WorkflowHandle.",
+    "roles": "Role listing, inspection, and active role switching.",
+    "subagents": "Child subagent lifecycle management.",
+    "harness": "Inspect and update Tier-1/Tier-2 harness documents.",
+    "refine": "Asynchronous RSI self-refinement and rollback.",
+    "tools": "Discover permitted REPL namespaces and concise tool usage cards.",
+    "compact": "Asynchronous context compaction control.",
+    "goal": "Active long-horizon goal tracking and completion.",
+}
+
+_TOOL_ALIAS_HINTS: dict[str, tuple[str, ...]] = {
+    "fs.list": ("fs.ls", "fs.glob"),
+    "fs.dir": ("fs.ls", "fs.glob"),
+    "fs.listdir": ("fs.ls", "fs.glob"),
+    "fs.lsdir": ("fs.ls", "fs.glob"),
+    "fs.readdir": ("fs.ls", "fs.glob"),
+    "fs.scandir": ("fs.ls", "fs.glob"),
+    "fs.tree": ("fs.glob", "fs.ls"),
+    "fs.mkdir": ("fs.write", "sh.run"),
+    "fs.makedirs": ("fs.write", "sh.run"),
+    "fs.touch": ("fs.write", "sh.run"),
+    "fs.rm": ("sh.run",),
+    "fs.remove": ("sh.run",),
+    "fs.unlink": ("sh.run",),
+    "fs.delete": ("sh.run",),
+    "fs.rmdir": ("sh.run",),
+    "fs.mv": ("sh.run",),
+    "fs.move": ("sh.run",),
+    "fs.cp": ("sh.run",),
+    "fs.copy": ("sh.run",),
+    "fs.chmod": ("sh.run",),
+    "fs.stat": ("fs.ls", "fs.glob", "fs.read"),
+    "fs.exists": ("fs.ls", "fs.glob", "fs.read"),
+    "fs.isfile": ("fs.ls", "fs.read"),
+    "fs.isdir": ("fs.ls",),
+    "fs.cat": ("fs.read",),
+    "fs.view": ("fs.read",),
+    "fs.open": ("fs.read",),
+    "fs.head": ("fs.read",),
+    "fs.tail": ("fs.read",),
+    "fs.read_file": ("fs.read",),
+    "fs.readfile": ("fs.read",),
+    "fs.save": ("fs.write", "fs.edit"),
+    "fs.create": ("fs.write",),
+    "fs.put": ("fs.write",),
+    "fs.write_file": ("fs.write",),
+    "fs.writefile": ("fs.write",),
+    "fs.append": ("fs.edit", "fs.write"),
+    "fs.replace": ("fs.edit",),
+    "fs.patch": ("fs.edit",),
+    "fs.update": ("fs.edit",),
+    "fs.modify": ("fs.edit",),
+    "fs.sed": ("fs.edit",),
+    "fs.find": ("fs.grep", "fs.glob"),
+    "fs.search": ("fs.grep", "fs.glob"),
+    "fs.rg": ("fs.grep",),
+    "fs.ripgrep": ("fs.grep",),
+    "fs.files": ("fs.glob", "fs.ls"),
+    "fs.walk": ("fs.glob", "fs.ls"),
+    "sh.exec": ("sh.run",),
+    "sh.execute": ("sh.run",),
+    "sh.bash": ("sh.run",),
+    "sh.cmd": ("sh.run",),
+    "sh.command": ("sh.run",),
+    "sh.shell": ("sh.run",),
+    "sh.subprocess": ("sh.run",),
+    "sh.popen": ("sh.run",),
+    "mem.find": ("mem.search", "mem.get"),
+    "mem.query": ("mem.search", "mem.get"),
+    "mem.lookup": ("mem.search", "mem.get"),
+    "mem.recall": ("mem.search", "mem.get"),
+    "mem.add": ("mem.save",),
+    "mem.write": ("mem.save",),
+    "mem.store": ("mem.save",),
+    "mem.remember": ("mem.save",),
+    "mem.put": ("mem.save",),
+    "mem.log": ("mem.save",),
+    "mem.list": ("mem.summary", "mem.timeline"),
+    "mem.recent": ("mem.summary", "mem.timeline"),
+    "mem.history": ("mem.summary", "mem.timeline"),
+    "mem.project": ("mem.current_project",),
+    "mem.info": ("mem.current_project",),
+    "wf.start": ("wf.run",),
+    "wf.launch": ("wf.run",),
+    "wf.exec": ("wf.run",),
+    "wf.trigger": ("wf.run",),
+    "wf.list": ("wf.status",),
+    "wf.get": ("wf.status",),
+    "wf.inspect": ("wf.status",),
+    "wf.poll": ("wf.status",),
+    "roles.get": ("roles.inspect",),
+    "roles.show": ("roles.inspect",),
+    "roles.describe": ("roles.inspect",),
+    "roles.info": ("roles.inspect",),
+    "roles.set": ("roles.use",),
+    "roles.switch": ("roles.use",),
+    "roles.select": ("roles.use",),
+    "roles.activate": ("roles.use",),
+    "subagents.spawn": ("subagents.run",),
+    "subagents.start": ("subagents.run",),
+    "subagents.launch": ("subagents.run",),
+    "subagents.create": ("subagents.run",),
+    "subagents.exec": ("subagents.run",),
+    "subagents.kill": ("subagents.stop",),
+    "subagents.cancel": ("subagents.stop",),
+    "subagents.abort": ("subagents.stop",),
+    "subagents.terminate": ("subagents.stop",),
+    "subagents.status": ("subagents.inspect",),
+    "subagents.get": ("subagents.inspect",),
+    "subagents.info": ("subagents.inspect",),
+    "subagents.result": ("subagents.inspect",),
+    "subagents.send": ("subagents.steer",),
+    "subagents.message": ("subagents.steer",),
+    "subagents.msg": ("subagents.steer",),
+    "harness.read": ("harness.get",),
+    "harness.inspect": ("harness.get",),
+    "harness.show": ("harness.get",),
+    "harness.ls": ("harness.list",),
+    "harness.dir": ("harness.list",),
+    "harness.rm": ("harness.delete",),
+    "harness.remove": ("harness.delete",),
+    "harness.add_note": ("harness.upsert_prompt_note",),
+    "harness.set_note": ("harness.upsert_prompt_note",),
+    "harness.note": ("harness.upsert_prompt_note",),
+    "harness.prompt_note": ("harness.upsert_prompt_note",),
+    "harness.add_skill": ("harness.upsert_skill",),
+    "harness.set_skill": ("harness.upsert_skill",),
+    "harness.skill": ("harness.upsert_skill",),
+    "refine.start": ("refine.run",),
+    "refine.trigger": ("refine.run",),
+    "refine.revert": ("refine.rollback",),
+    "refine.undo": ("refine.rollback",),
+    "tools.ls": ("tools.list",),
+    "tools.all": ("tools.list",),
+    "tools.dir": ("tools.list",),
+    "tools.help": ("tools.describe",),
+    "tools.info": ("tools.describe",),
+    "tools.inspect": ("tools.describe",),
+    "tools.show": ("tools.describe",),
+    "tools.doc": ("tools.describe",),
+    "tools.docs": ("tools.describe",),
+    "compact.start": ("compact.run",),
+    "compact.now": ("compact.run",),
+    "compact.trigger": ("compact.run",),
+    "goal.info": ("goal.status",),
+    "goal.get": ("goal.status",),
+    "goal.show": ("goal.status",),
+    "goal.done": ("goal.complete",),
+    "goal.finish": ("goal.complete",),
+    "goal.save": ("goal.checkpoint",),
+    "goal.update": ("goal.checkpoint",),
+    "goal.progress": ("goal.checkpoint",),
+}
+
+_NAMESPACE_ALIAS_HINTS: dict[str, str] = {
+    "file": "fs",
+    "files": "fs",
+    "filesystem": "fs",
+    "dir": "fs",
+    "directory": "fs",
+    "path": "fs",
+    "shell": "sh",
+    "bash": "sh",
+    "cmd": "sh",
+    "command": "sh",
+    "exec": "sh",
+    "terminal": "sh",
+    "memory": "mem",
+    "memories": "mem",
+    "obs": "mem",
+    "observations": "mem",
+    "workflow": "wf",
+    "workflows": "wf",
+    "role": "roles",
+    "subagent": "subagents",
+    "agent": "subagents",
+    "agents": "subagents",
+    "tool": "tools",
+    "compaction": "compact",
+    "goals": "goal",
+    "rsi": "refine",
+}
+
+_TOOLS_DESCRIBE_SIGNATURE = "tools.describe(qualified_name: str) -> str"
+_TOOLS_DESCRIBE_EXAMPLE = 'tools.describe("fs.read")'
+
+
 class _ToolsListArgs(StrictArgsModel):
     ns: str | None = None
 
 
 class _ToolsDescribeArgs(StrictArgsModel):
-    qualified_name: str = Field(min_length=3, pattern=r"^[a-z_]+\.[a-z_]+$")
+    qualified_name: str = Field(min_length=1)
+
+
+def _append_unique(dst: list[str], items: list[str] | tuple[str, ...], limit: int = 4) -> None:
+    for item in items:
+        if item not in dst:
+            dst.append(item)
+            if len(dst) >= limit:
+                return
 
 
 class ToolsNamespace(BaseNamespace):
@@ -268,8 +469,11 @@ class ToolsNamespace(BaseNamespace):
         self._get_guidance_dir = get_guidance_dir
         self._is_tool_permitted = is_tool_permitted
 
-    def _load_guidance_catalog(self, ns: str | None = None) -> dict[str, dict[str, str]]:
+    def _load_guidance_data(
+        self, ns: str | None = None
+    ) -> tuple[dict[str, dict[str, str]], dict[str, str]]:
         catalog: dict[str, dict[str, str]] = {}
+        summaries: dict[str, str] = {}
         guidance_dir = self._get_guidance_dir()
         if guidance_dir:
             gpath = Path(guidance_dir)
@@ -282,7 +486,13 @@ class ToolsNamespace(BaseNamespace):
                         parsed = json.loads(file.read_text(encoding="utf-8"))
                     except Exception:
                         continue
-                    tools_map = parsed.get("tools") if isinstance(parsed, dict) else None
+                    if not isinstance(parsed, dict):
+                        continue
+                    ns_key = parsed.get("namespace") if isinstance(parsed.get("namespace"), str) else file.stem
+                    summary = parsed.get("summary")
+                    if isinstance(summary, str) and summary.strip():
+                        summaries[ns_key] = summary.strip()
+                    tools_map = parsed.get("tools")
                     if isinstance(tools_map, dict):
                         for key, entry in tools_map.items():
                             if isinstance(key, str) and isinstance(entry, dict):
@@ -295,7 +505,115 @@ class ToolsNamespace(BaseNamespace):
             if ns is not None and not key.startswith(f"{ns}."):
                 continue
             catalog.setdefault(key, entry)
+        for ns_key, summary in _BUILTIN_NAMESPACE_SUMMARIES.items():
+            if ns is not None and ns_key != ns:
+                continue
+            summaries.setdefault(ns_key, summary)
+        return catalog, summaries
+
+    def _load_guidance_catalog(self, ns: str | None = None) -> dict[str, dict[str, str]]:
+        catalog, _ = self._load_guidance_data(ns)
         return catalog
+
+    @staticmethod
+    def _format_tool_card(entry: dict[str, str]) -> str:
+        if "card" in entry and entry["card"].strip():
+            lines = [line for line in entry["card"].strip().splitlines()[:8]]
+            return "\n".join(lines)
+
+        lines: list[str] = []
+        if entry.get("signature"):
+            lines.append(entry["signature"])
+        if entry.get("description"):
+            lines.append(entry["description"])
+        if entry.get("example"):
+            lines.append(f"Example: {entry['example']}")
+        if entry.get("notes"):
+            lines.append(f"Notes: {entry['notes']}")
+        return "\n".join(lines[:8])
+
+    @staticmethod
+    def _format_namespace_summary(
+        ns: str,
+        permitted_tools: dict[str, dict[str, str]],
+        summary: str | None,
+    ) -> str:
+        header = f"{ns} — {summary}" if summary else f"{ns} namespace:"
+        lines: list[str] = [header]
+        for qname in sorted(permitted_tools):
+            card = permitted_tools[qname]
+            sig = " ".join((card.get("signature") or qname).split())
+            desc = " ".join((card.get("description") or "").split())
+            if not desc and card.get("card"):
+                card_lines = [ln.strip() for ln in card["card"].splitlines() if ln.strip()]
+                if len(card_lines) > 1:
+                    desc = card_lines[1]
+            lines.append(f"  - {sig} — {desc}" if desc else f"  - {sig}")
+        lines.append('Call tools.describe("<ns>.<fn>") for full card + example.')
+        return "\n".join(lines)
+
+    def _suggest_for_unknown(
+        self,
+        target: str,
+        all_catalog: dict[str, dict[str, str]],
+    ) -> tuple[list[str], list[str], list[str]]:
+        permitted_tools = sorted(q for q in all_catalog if self._is_tool_permitted(q))
+        permitted_set = set(permitted_tools)
+        permitted_ns = sorted({q.split(".", 1)[0] for q in permitted_tools})
+        suggestions: list[str] = []
+
+        if "." in target:
+            ns, fn_part = target.split(".", 1)
+            permitted_in_ns = [q for q in permitted_tools if q.split(".", 1)[0] == ns]
+            alias_matches = [
+                q for q in _TOOL_ALIAS_HINTS.get(target.lower(), ()) if q in permitted_set
+            ]
+            _append_unique(suggestions, alias_matches)
+
+            if permitted_in_ns and fn_part:
+                fn_map = {q.split(".", 1)[1]: q for q in permitted_in_ns}
+                fn_close = get_close_matches(fn_part.lower(), list(fn_map), n=3, cutoff=0.45)
+                _append_unique(suggestions, [fn_map[m] for m in fn_close])
+
+            ns_alias = _NAMESPACE_ALIAS_HINTS.get(ns.lower())
+            if ns_alias and ns_alias in permitted_ns and fn_part:
+                remapped = f"{ns_alias}.{fn_part}"
+                if remapped in permitted_set:
+                    _append_unique(suggestions, [remapped])
+                else:
+                    remapped_aliases = [
+                        q for q in _TOOL_ALIAS_HINTS.get(remapped.lower(), ()) if q in permitted_set
+                    ]
+                    _append_unique(suggestions, remapped_aliases)
+
+            tool_close = get_close_matches(target.lower(), permitted_tools, n=3, cutoff=0.55)
+            _append_unique(suggestions, tool_close)
+            return suggestions, permitted_in_ns, permitted_ns
+
+        ns_alias = _NAMESPACE_ALIAS_HINTS.get(target.lower())
+        if ns_alias and ns_alias in permitted_ns:
+            _append_unique(suggestions, [ns_alias])
+
+        ns_close = get_close_matches(target.lower(), permitted_ns, n=3, cutoff=0.5)
+        _append_unique(suggestions, ns_close)
+
+        exact_fn_matches = [
+            q for q in permitted_tools if q.split(".", 1)[1].lower() == target.lower()
+        ]
+        _append_unique(suggestions, exact_fn_matches)
+
+        if len(suggestions) < 4:
+            fn_names = sorted({q.split(".", 1)[1] for q in permitted_tools})
+            fn_close = get_close_matches(target.lower(), fn_names, n=3, cutoff=0.6)
+            for fn_name in fn_close:
+                _append_unique(
+                    suggestions,
+                    [q for q in permitted_tools if q.split(".", 1)[1] == fn_name],
+                )
+
+        tool_close = get_close_matches(target.lower(), permitted_tools, n=3, cutoff=0.55)
+        _append_unique(suggestions, tool_close)
+        return suggestions, [], permitted_ns
 
     @validate_tool_args(_ToolsListArgs, "tools.list(ns: str | None = None) -> list[dict]", 'tools.list("fs")')
     def list(self, ns: str | None = None) -> list[dict[str, Any]]:
@@ -319,30 +637,66 @@ class ToolsNamespace(BaseNamespace):
 
     @validate_tool_args(
         _ToolsDescribeArgs,
-        "tools.describe(qualified_name: str) -> str",
-        'tools.describe("fs.read")',
+        _TOOLS_DESCRIBE_SIGNATURE,
+        _TOOLS_DESCRIBE_EXAMPLE,
     )
     def describe(self, qualified_name: str) -> str:
         self._rpc.check_permission("tools.describe")
-        if not self._is_tool_permitted(qualified_name):
-            raise PermissionError(f"Tool '{qualified_name}' is not permitted for the current role.")
-        ns = qualified_name.split(".", 1)[0]
-        catalog = self._load_guidance_catalog(ns)
-        entry = catalog.get(qualified_name)
-        if entry is None:
-            raise KeyError(f"Unknown tool: {qualified_name}")
+        target = qualified_name.strip()
+        if not target:
+            raise ToolArgumentError(
+                signature=_TOOLS_DESCRIBE_SIGNATURE,
+                issue="qualified_name must be a non-empty namespace (e.g. 'fs') or qualified tool name (e.g. 'fs.read').",
+                example=_TOOLS_DESCRIBE_EXAMPLE,
+            )
 
-        if "card" in entry and entry["card"].strip():
-            lines = [line for line in entry["card"].strip().splitlines()[:8]]
-            return "\n".join(lines)
+        all_catalog, summaries = self._load_guidance_data()
 
-        lines: list[str] = []
-        if entry.get("signature"):
-            lines.append(entry["signature"])
-        if entry.get("description"):
-            lines.append(entry["description"])
-        if entry.get("example"):
-            lines.append(f"Example: {entry['example']}")
-        if entry.get("notes"):
-            lines.append(f"Notes: {entry['notes']}")
-        return "\n".join(lines[:8])
+        if "." not in target:
+            ns_all = {
+                q: entry for q, entry in all_catalog.items() if q.split(".", 1)[0] == target
+            }
+            if ns_all:
+                ns_permitted = {
+                    q: entry for q, entry in ns_all.items() if self._is_tool_permitted(q)
+                }
+                if not ns_permitted:
+                    raise PermissionError(
+                        f"Namespace '{target}' is not permitted for the current role."
+                    )
+                return self._format_namespace_summary(
+                    target, ns_permitted, summaries.get(target)
+                )
+
+        entry = all_catalog.get(target)
+        if entry is not None:
+            if not self._is_tool_permitted(target):
+                raise PermissionError(f"Tool '{target}' is not permitted for the current role.")
+            return self._format_tool_card(entry)
+
+        suggestions, available_in_ns, available_ns = self._suggest_for_unknown(
+            target, all_catalog
+        )
+        if "." in target:
+            ns = target.split(".", 1)[0]
+            if any(q.split(".", 1)[0] == ns for q in all_catalog) and not available_in_ns:
+                raise PermissionError(
+                    f"Namespace '{ns}' is not permitted for the current role."
+                )
+            issue = f"Unknown tool '{target}'."
+        else:
+            issue = f"Unknown namespace or tool '{target}'."
+
+        if suggestions:
+            issue += f" Did you mean: {', '.join(suggestions)}?"
+        if available_in_ns:
+            issue += f" Available in '{target.split('.', 1)[0]}': {', '.join(available_in_ns)}."
+        elif available_ns:
+            issue += f" Available namespaces: {', '.join(available_ns)}."
+
+        example = f'tools.describe("{suggestions[0]}")' if suggestions else _TOOLS_DESCRIBE_EXAMPLE
+        raise ToolArgumentError(
+            signature=_TOOLS_DESCRIBE_SIGNATURE,
+            issue=issue,
+            example=example,
+        )
