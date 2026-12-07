@@ -16,6 +16,9 @@ export interface BuiltinSlashCommandDef {
  * and `/harness` dispatches `diff` and `undo` subcommands.
  */
 export const BUILTIN_SLASH_COMMANDS: readonly BuiltinSlashCommandDef[] = [
+  { name: "/new", category: "customization", description: "Start a new session" },
+  { name: "/clear", category: "customization", description: "Start a new session" },
+  { name: "/sessions", category: "customization", description: "Switch sessions" },
   // Workflows & Agents
   { name: "/scout", category: "workflow", description: "Run single-pass scout workflow" },
   { name: "/parallel-scout", category: "workflow", description: "Run parallel scout workflow" },

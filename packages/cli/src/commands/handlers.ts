@@ -226,6 +226,19 @@ export class CommandDispatcher {
         const message = await this.runTranscriptCommand(cmd.canonicalName === "/copy" ? "copy" : "export", cmd.args);
         return { ok: true, kind: "command", message, parsed: cmd };
       }
+      case "/new":
+      case "/clear": {
+        const check = requireHostClient(this.hostClient, cmd.canonicalName, cmd);
+        if (!check.ok) return check.result;
+        if (!check.client.createNewSession) return errorResult("Session creation is unavailable", cmd);
+        const result = await check.client.createNewSession();
+        await this.viewHooks.openOverlay?.({ view: "session-changed", title: "New session", rawInput: cmd.rawInput, data: result.conversationId });
+        return { ok: true, kind: "command", parsed: cmd };
+      }
+      case "/sessions": {
+        await this.viewHooks.openOverlay?.({ view: "sessions", title: "Sessions", rawInput: cmd.rawInput });
+        return { ok: true, kind: "command", parsed: cmd };
+      }
       case "/workflow": {
         await this.viewHooks.openDashboard?.({
           view: "workflow",

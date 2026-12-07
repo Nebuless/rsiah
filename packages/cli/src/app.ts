@@ -71,6 +71,7 @@ import {
   isEscapeKey,
   type OverlayLifecycleComponent,
 } from "./overlays/overlay-frame.js";
+import { SessionsOverlay } from "./overlays/sessions-overlay.js";
 import { RoleSwitcherOverlay } from "./overlays/role-switcher.js";
 import { TuiSlotRegistry } from "./slots/registry.js";
 import type { BuiltinThemeName } from "./theme/defaults.js";
@@ -151,6 +152,7 @@ export type ActiveOverlayKind =
   | "command-palette"
   | "model-switcher"
   | "role-switcher"
+  | "sessions"
   | "checkpoint-modal"
   | "custom-provider"
   | "skills"
@@ -565,7 +567,7 @@ export class HarsiTuiApp {
 
   private readonly workspaceRoot: string;
   private readonly hostClient: HarsiHostClient | undefined;
-  private readonly conversationId: ConversationId | undefined;
+  private conversationId: ConversationId | undefined;
   private readonly watchConfig: boolean;
   private readonly themeDebounceMs: number;
   private readonly keymapDebounceMs: number;
@@ -665,6 +667,14 @@ export class HarsiTuiApp {
       openOverlay: async (req) => {
         if (options.viewHooks?.openOverlay) {
           await options.viewHooks.openOverlay(req);
+          return;
+        }
+        if (req.view === "session-changed") {
+          this.switchConversation(req.data as ConversationId);
+          return;
+        }
+        if (req.view === "sessions") {
+          this.openSessionsOverlay();
           return;
         }
         if (req.view === "role-picker") {
@@ -1398,6 +1408,43 @@ export class HarsiTuiApp {
     return this.openManagedOverlay("model-switcher", overlay, { width: "82%" });
   }
 
+  private switchConversation(id: ConversationId): void {
+    void this.conversationWatch?.stop();
+    this.conversationId = id;
+    this.conversation = undefined;
+    this.transcript.clearSession();
+    this.transcript.addNotice(`Switched to session ${String(id)}`);
+    if (this.hostClient) {
+      this.conversationWatch = this.hostClient.watchConversation(id, (update) => {
+        if (this.conversationId === id) this.updateConversation(update);
+      });
+      if (this.conversationWatch.value) this.conversation = this.conversationWatch.value;
+    }
+    this.syncComponents();
+    this.renderNow();
+  }
+
+  openSessionsOverlay(): SessionsOverlay {
+    const host = this.hostClient;
+    const overlay = new SessionsOverlay({
+      theme: this.themeManager.theme,
+      list: async () => {
+        if (!host?.listSessions) throw new Error("Session listing is unavailable");
+        return host.listSessions();
+      },
+      onSelect: async (session) => {
+        if (!host?.switchSession) throw new Error("Session switching is unavailable");
+        const result = await host.switchSession(session.id);
+        this.hideOverlay();
+        this.switchConversation(result.conversationId);
+      },
+      onClose: () => this.hideOverlay(),
+      onInvalidate: () => this.renderNow(),
+    });
+    void overlay.refresh();
+    return this.openManagedOverlay("sessions", overlay, { width: "85%" });
+  }
+
   openRoleSwitcher(): RoleSwitcherOverlay {
     const overlay = new RoleSwitcherOverlay({
       theme: this.themeManager.theme,
@@ -1961,10 +2008,11 @@ export class HarsiTuiApp {
     }
 
     if (this.conversationId !== undefined) {
+      const watchedId = this.conversationId;
       this.conversationWatch = this.hostClient.watchConversation(
-        this.conversationId,
+        watchedId,
         (update) => {
-          this.updateConversation(update);
+          if (this.conversationId === watchedId) this.updateConversation(update);
         },
       );
       if (this.conversationWatch.value !== undefined) {

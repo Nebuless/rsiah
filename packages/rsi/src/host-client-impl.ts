@@ -3,6 +3,7 @@ import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
+  AgentDoc,
   type AutocompleteIndex,
   BACKGROUND_CONTEXT,
   type Context,
@@ -16,6 +17,7 @@ import {
   type HostConversationUpdate,
   type HostStatusSnapshot,
   type HostModifiedFile,
+  type HostSessionSummary,
   type HostTaskGraphNode,
   type HostTaskGraphSnapshot,
   LiveDoc,
@@ -97,6 +99,8 @@ export interface HarsiHostClientOptions {
   readonly roles?: RolesResolverController;
   readonly workflows?: WorkflowsEngine;
   readonly activeConversationId?: ConversationId;
+  readonly listSessionIds?: () => Promise<readonly ConversationId[]>;
+  readonly onActiveConversationChanged?: (convId: ConversationId) => Promise<void>;
   readonly initialModel?: string;
   readonly initialModelProfile?: ModelProfileTier;
   readonly initialThinkingLevel?: ModelThinkingLevel;
@@ -114,6 +118,9 @@ export interface HarsiHostClientOptions {
 
 function defaultAutocompleteCommands(): readonly string[] {
   return [
+    "/new",
+    "/clear",
+    "/sessions",
     "/goal",
     "/heartbeat",
     "/autonomous",
@@ -1172,6 +1179,67 @@ export function createHarsiHostClient(
     await emitStatus();
   };
 
+  const listSessions = async (): Promise<readonly HostSessionSummary[]> => {
+    const ids = await options.listSessionIds?.() ?? [activeConvId];
+    return Promise.all(ids.map(async (id) => {
+      const conv = await options.harness.conversation(id, ctx);
+      const messages = [];
+      if (conv) {
+        let cursor: Awaited<ReturnType<typeof conv.entries>>["next"] | undefined;
+        do {
+          const page = await conv.entries({ order: "ascending" }, 500, cursor, ctx);
+          messages.push(...page.items.flatMap((entry) => entry.model ?? []));
+          cursor = page.next;
+        } while (cursor);
+      }
+      const first = messages.find((message) => message.role === "user");
+      const content = first?.content;
+      const preview = typeof content === "string" ? content : Array.isArray(content)
+        ? content.filter((part) => part.type === "text").map((part) => "text" in part ? part.text : "").join(" ") : "";
+      return { id, active: id === activeConvId, messageCount: messages.length, preview: preview.replace(/\s+/g, " ").trim() };
+    }));
+  };
+
+  const switchSession = async (conversationId: ConversationId) => {
+    const ids = await options.listSessionIds?.();
+    const conv = await options.harness.conversation(conversationId, ctx);
+    if (!conv || (ids && !ids.includes(conversationId))) throw new Error(`Session '${String(conversationId)}' not found`);
+    const agent = await conv.agent(ctx);
+    if (agent.model) await options.onSwitchModel?.(`${agent.model.provider}/${agent.model.modelId}`);
+    await options.roles?.getActiveRole(conversationId);
+    await options.onActiveConversationChanged?.(conversationId);
+    activeConvId = conversationId;
+    activeModel = agent.model ? `${agent.model.provider}/${agent.model.modelId}` : activeModel;
+    activeThinkingLevel = agent.thinkingLevel;
+    latestTurnContextTokens = 0;
+    await emitStatus();
+    return { conversationId };
+  };
+
+  const createNewSession = async () => {
+    const current = await options.harness.conversation(activeConvId, ctx);
+    if (!current) throw new Error(`Active conversation '${String(activeConvId)}' not found`);
+    const agent = await current.agent(ctx);
+    const role = await options.roles?.getActiveRole(activeConvId);
+    const state = await options.harness.snapshot(AgentDoc, activeConvId, ctx);
+    const available = agent.extensions.flatMap((extension) => extension.tools ?? []);
+    const resolveTools = (names: readonly string[]) => names.flatMap((name) => {
+      const tool = available.find((item) => item.name === name);
+      return tool ? [tool] : [];
+    });
+    const filter = state?.modelTools;
+    const modelTools = Array.isArray(filter) ? resolveTools(filter) : filter && {
+      ...(filter.add ? { add: resolveTools(filter.add) } : {}),
+      ...(filter.remove ? { remove: resolveTools(filter.remove) } : {}),
+    };
+    const created = await options.harness.createConversation({
+      ownership: { kind: "ownerless" },
+      agent: { ...(agent.model ? { model: agent.model } : {}), ...(agent.cwd ? { cwd: agent.cwd } : {}), ...(modelTools ? { modelTools } : {}), thinkingLevel: agent.thinkingLevel },
+    }, ctx);
+    if (role) await options.roles?.setActiveRole(created.id, role.name);
+    return switchSession(created.id);
+  };
+
   const abortActiveRun = async (): Promise<void> => {
     const conv = await options.harness.conversation(activeConvId, ctx);
     if (conv) {
@@ -1546,6 +1614,9 @@ export function createHarsiHostClient(
 
   return {
     watchConversation,
+    listSessions,
+    createNewSession,
+    switchSession,
     watchTaskGraph,
     watchStatus,
     submitPrompt,

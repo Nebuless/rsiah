@@ -26,6 +26,7 @@ export * from "./overlays/command-palette.js";
 export * from "./overlays/model-switcher.js";
 export * from "./overlays/overlay-frame.js";
 export * from "./overlays/role-switcher.js";
+export * from "./overlays/sessions-overlay.js";
 export * from "./replay.js";
 export * from "./slots/registry.js";
 export * from "./theme/defaults.js";
