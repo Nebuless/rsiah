@@ -66,7 +66,7 @@ describe("Bounded Autonomous Mode (/goal, /heartbeat, /autonomous --gate)", () =
   it("parses slash commands, guards --gate commands, caches by git write-tree hash, and enforces bounds & rsiPaused", async () => {
     const piHome = await makeTempDir("harsi-auto-home-");
     const repoDir = await makeTempDir("harsi-auto-repo-");
-    await bootstrapHarsiHome(piHome);
+    const bootstrap = await bootstrapHarsiHome(piHome);
     await initGitRepo(repoDir);
 
     expect(parseAutonomousSlashCommand("/goal Ship phase 5")).toEqual({
@@ -223,7 +223,7 @@ describe("createHarsiHostClient() Section 10 Contract", () => {
   it("implements all 19 HarsiHostClient methods and Watch handles against real Pi Durable harness", async () => {
     const piHome = await makeTempDir("harsi-hc-home-");
     const repoDir = await makeTempDir("harsi-hc-repo-");
-    await bootstrapHarsiHome(piHome);
+    const bootstrap = await bootstrapHarsiHome(piHome);
     await initGitRepo(repoDir);
     const pin = await pinTier3Digests(path.join(piHome, "harness"));
 
@@ -318,6 +318,9 @@ describe("createHarsiHostClient() Section 10 Contract", () => {
       // 1-3: Watchers
       const statusWatch = client.watchStatus(() => undefined);
       expect(statusWatch.value.rsiPaused).toBe(false);
+      expect(statusWatch.value.harnessSha).toBe(
+        bootstrap.seedCommitSha.slice(0, 7),
+      );
       await statusWatch.stop();
 
       const graphWatch = client.watchTaskGraph(() => undefined);

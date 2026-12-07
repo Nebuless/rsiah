@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -71,6 +71,8 @@ export interface HarsiHostClientOptions {
   ) => Promise<void> | void;
   readonly onSwitchModel?: (modelId: string) => Promise<void> | void;
   readonly onOAuthLogin?: (providerId: string) => Promise<void> | void;
+  readonly initialHarnessSha?: string;
+  readonly onCustomProvidersUpdated?: () => Promise<void> | void;
 }
 
 function defaultAutocompleteCommands(): readonly string[] {
@@ -311,12 +313,33 @@ async function listRelativeFilesBounded(
   return results;
 }
 
+function normalizeHarnessSha(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) {
+    return "uncommitted";
+  }
+  return /^[0-9a-f]{8,}$/i.test(trimmed) ? trimmed.slice(0, 7) : trimmed;
+}
+
+function readHeadShaSync(harnessDir: string): string {
+  try {
+    const stdout = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+      cwd: harnessDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return normalizeHarnessSha(stdout);
+  } catch {
+    return "uncommitted";
+  }
+}
+
 async function readHeadSha(harnessDir: string): Promise<string> {
   try {
     const { stdout } = await execFileAsync("git", ["rev-parse", "--short", "HEAD"], {
       cwd: harnessDir,
     });
-    return stdout.trim() || "uncommitted";
+    return normalizeHarnessSha(stdout);
   } catch {
     return "uncommitted";
   }
@@ -460,8 +483,9 @@ export function createHarsiHostClient(
       ? await options.roles.getActiveRole(activeConvId)
       : undefined;
     const usage = await options.harness.usage(ctx);
-    const harnessSha =
-      sessionDoc?.activeCommitSha ?? (await readHeadSha(harnessDir));
+    const harnessSha = normalizeHarnessSha(
+      sessionDoc?.activeCommitSha ?? (await readHeadSha(harnessDir)),
+    );
     if (cachedSandboxMode === null) {
       cachedSandboxMode =
         (await detectSandboxBackend()) === "none" ? "disabled" : "enforced";
@@ -694,7 +718,9 @@ export function createHarsiHostClient(
       role: "developer",
       model: activeModel,
       modelProfile: activeModelProfile,
-      harnessSha: "uncommitted",
+      harnessSha: options.initialHarnessSha
+        ? normalizeHarnessSha(options.initialHarnessSha)
+        : readHeadShaSync(harnessDir),
       sessionOverlayCount: 0,
       sandboxMode: options.noSandbox ? "disabled" : "enforced",
       rsiPaused: options.canary.isRsiPaused(),
@@ -959,6 +985,7 @@ export function createHarsiHostClient(
         throw new Error("manageCustomProviders remove requires slug");
       }
       await removeCustomProvider(piHome, command.slug);
+      await options.onCustomProvidersUpdated?.();
       const cfg = await readCustomProvidersConfig(piHome);
       return { ok: true, removed: command.slug, providers: cfg.providers.map((p) => p.slug) };
     }
@@ -975,6 +1002,7 @@ export function createHarsiHostClient(
         ? { apiKey: rawApiKey }
         : undefined;
       const saved = await upsertCustomProvider(piHome, providerCfg, secret);
+      await options.onCustomProvidersUpdated?.();
       return { ok: true, slug: saved.slug, provider: saved };
     }
     if (command.action === "discover") {
@@ -982,6 +1010,7 @@ export function createHarsiHostClient(
         throw new Error("manageCustomProviders discover requires slug");
       }
       const models = await discoverCustomProviderModels(piHome, command.slug);
+      await options.onCustomProvidersUpdated?.();
       return {
         ok: true,
         slug: command.slug,
@@ -1011,6 +1040,7 @@ export function createHarsiHostClient(
       }
     }
     const syncRes = await syncModelsDevMetadata(piHome);
+    await options.onCustomProvidersUpdated?.();
     return {
       ok: !syncRes.offline,
       offline: syncRes.offline,

@@ -24,6 +24,7 @@ import {
   FileModelsStore,
   resolveModelAlias,
   resolveOrRegisterModel,
+  syncCustomProvidersIntoModels,
 } from "@harsi/providers";
 import {
   createReplExtension,
@@ -326,7 +327,11 @@ export async function bootLiveHarsiHost(
       activeConversationId: rootConv.id,
       initialModel: initialModelName,
       initialModelProfile: modelProfile,
+      initialHarnessSha: bootstrap.seedCommitSha,
       noSandbox: options.noSandbox ?? false,
+      onCustomProvidersUpdated: async () => {
+        await syncCustomProvidersIntoModels(models, piHome);
+      },
       onSwitchModel: async (nextTarget) => {
         const expanded = expandManifestAlias(nextTarget, manifest.aliases);
         await resolveOrRegisterModel({

@@ -6,6 +6,7 @@ import { createModels, DEFAULT_HARNESS_MANIFEST } from "@harsi/core";
 import {
   createHarsiModels,
   discoverCustomProviderModels,
+  ensureCustomProviderModel,
   type FetchLike,
   FileModelsStore,
   getBetterCustomPaths,
@@ -322,5 +323,175 @@ describe("better-custom-bridge, FileModelsStore, and alias resolution", () => {
     expect(
       offlineHttpResult.providers["custom.ollama-offline"],
     ).toEqual(initial.providers["custom.ollama-offline"]);
+  });
+
+  it("populates models.dev pricing by exact ID or suffix after '/', supports dynamic models, preserves explicit pricing, and stays offline-safe", async () => {
+    const piHome = await mkdtemp(path.join(os.tmpdir(), "harsi-bcb-pricing-"));
+    tempDirs.push(piHome);
+
+    await upsertCustomProvider(piHome, {
+      slug: "crtxi-1",
+      name: "CRTXI Proxy",
+      protocol: "openai-completions",
+      baseUrl: "https://crtxi.example.test/v1",
+      authMode: "bearer",
+      models: [
+        // Exact match in models.dev
+        { id: "claude-sonnet-4-5" },
+        // Prefixed match via suffix after '/'
+        { id: "anthropic/claude-sonnet-4-5" },
+        // Explicit custom pricing must NEVER be overwritten
+        {
+          id: "claude-opus-4-6",
+          cost: { input: 99, output: 199, cacheRead: 9, cacheWrite: 19 },
+        },
+      ],
+    });
+
+    const pricingFetch: FetchLike = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("models.dev")) {
+        return new Response(
+          JSON.stringify({
+            anthropic: {
+              models: {
+                "claude-sonnet-4-5": {
+                  name: "Claude Sonnet 4.5",
+                  reasoning: true,
+                  limit: { context: 200000, output: 16384 },
+                  cost: {
+                    input: 3,
+                    output: 15,
+                    cache_read: 0.3,
+                    cache_write: 3.75,
+                  },
+                },
+                "claude-opus-4-6": {
+                  name: "Claude Opus 4.6",
+                  cost: {
+                    input: 15,
+                    output: 75,
+                    cache_read: 1.5,
+                    cache_write: 18.75,
+                  },
+                },
+              },
+            },
+            "other-unpriced-provider": {
+              models: {
+                // Unpriced entry should not clobber priced entry above
+                "claude-sonnet-4-5": {
+                  name: "Claude Sonnet 4.5 (unpriced)",
+                },
+              },
+            },
+            openrouter: {
+              models: {
+                "openai/gpt-5.4": {
+                  name: "GPT-5.4",
+                  cost: {
+                    input: 2.5,
+                    output: 10,
+                    cache_read: 0.25,
+                    cache_write: 0,
+                  },
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/models")) {
+        return new Response(
+          JSON.stringify({
+            data: [{ id: "claude-sonnet-4-5" }, { id: "custom/gpt-5.4" }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const syncRes = await syncModelsDevMetadata(piHome, {
+      fetchImpl: pricingFetch,
+    });
+    expect(syncRes.offline).toBe(false);
+
+    const models = createModels();
+    await syncCustomProvidersIntoModels(models, piHome);
+
+    // Exact ID match populated full cost
+    const exactSonnet = models.getModel("custom.crtxi-1", "claude-sonnet-4-5");
+    expect(exactSonnet?.cost).toEqual({
+      input: 3,
+      output: 15,
+      cacheRead: 0.3,
+      cacheWrite: 3.75,
+    });
+
+    // Suffix-after-'/' match populated full cost
+    const prefixedSonnet = models.getModel(
+      "custom.crtxi-1",
+      "anthropic/claude-sonnet-4-5",
+    );
+    expect(prefixedSonnet?.cost).toEqual({
+      input: 3,
+      output: 15,
+      cacheRead: 0.3,
+      cacheWrite: 3.75,
+    });
+
+    // Explicit custom cost was preserved
+    const explicitOpus = models.getModel("custom.crtxi-1", "claude-opus-4-6");
+    expect(explicitOpus?.cost).toEqual({
+      input: 99,
+      output: 199,
+      cacheRead: 9,
+      cacheWrite: 19,
+    });
+
+    // Dynamic model registration inherits cached models.dev pricing (by suffix after '/')
+    const ensured = await ensureCustomProviderModel(
+      models,
+      piHome,
+      "custom.crtxi-1",
+      "vendor/gpt-5.4",
+    );
+    expect(ensured).toBe(true);
+    const dynamicGpt = models.getModel("custom.crtxi-1", "vendor/gpt-5.4");
+    expect(dynamicGpt?.cost).toEqual({
+      input: 2.5,
+      output: 10,
+      cacheRead: 0.25,
+      cacheWrite: 0,
+    });
+
+    // /models discovery retains models.dev pricing from cached catalog
+    const discovered = await discoverCustomProviderModels(piHome, "crtxi-1", {
+      fetchImpl: pricingFetch,
+    });
+    expect(discovered.find((m) => m.id === "custom/gpt-5.4")?.cost).toEqual({
+      input: 2.5,
+      output: 10,
+      cacheRead: 0.25,
+      cacheWrite: 0,
+    });
+
+    // Subsequent offline sync failure never throws and keeps previously synced pricing
+    const offlineRes = await syncModelsDevMetadata(piHome, {
+      fetchImpl: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+    });
+    expect(offlineRes.offline).toBe(true);
+    expect(offlineRes.warning).toContain("ECONNREFUSED");
+    await syncCustomProvidersIntoModels(models, piHome);
+    expect(models.getModel("custom.crtxi-1", "claude-sonnet-4-5")?.cost).toEqual({
+      input: 3,
+      output: 15,
+      cacheRead: 0.3,
+      cacheWrite: 3.75,
+    });
   });
 });

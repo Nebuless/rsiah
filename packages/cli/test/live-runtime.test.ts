@@ -282,8 +282,19 @@ describe("Live Interactive Harsi Runtime E2E", () => {
 
     app.start();
     try {
-      expect(terminal.getVisibleText()).toContain("custom.test-live/mock-model");
-      expect(terminal.getVisibleText()).toContain("WARN: SANDBOX DISABLED");
+      const { stdout: harnessHeadSha } = await execFileAsync(
+        "git",
+        ["rev-parse", "--short", "HEAD"],
+        { cwd: path.join(piHome, "harness") },
+      );
+      const shortHarnessSha = harnessHeadSha.trim().slice(0, 7);
+      expect(shortHarnessSha).toMatch(/^[0-9a-f]{7}$/i);
+
+      const initialVisible = terminal.getVisibleText();
+      expect(initialVisible).toContain("custom.test-live/mock-model");
+      expect(initialVisible).toContain(`harness@${shortHarnessSha}`);
+      expect(initialVisible).not.toContain("harness@uncommi");
+      expect(initialVisible).toContain("WARN: SANDBOX DISABLED");
 
       await app.submitInput("Compute 21 * 2 using Python");
 

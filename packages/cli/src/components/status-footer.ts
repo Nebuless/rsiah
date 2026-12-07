@@ -202,8 +202,9 @@ export class StatusFooter implements Component {
     )}`;
     leftParts.push(modelSegment);
 
+    const isHexSha = /^[0-9a-f]+$/i.test(status.harnessSha);
     const shortSha =
-      status.harnessSha.length > 7
+      isHexSha && status.harnessSha.length > 7
         ? status.harnessSha.slice(0, 7)
         : status.harnessSha;
     const notesSuffix =
