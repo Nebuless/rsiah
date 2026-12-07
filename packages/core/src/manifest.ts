@@ -5,6 +5,7 @@ import {
   compile,
   int,
   num,
+  map,
   obj,
   oneOf,
   opt,
@@ -39,6 +40,13 @@ const ManifestAliasesSchema = obj(
   { open: true },
 );
 
+export const McpServerConfigSchema = obj({
+  command: str({ minLength: 1 }),
+  args: opt(arr(str())),
+  env: opt(map(str())),
+});
+export type McpServerConfig = Static<typeof McpServerConfigSchema>;
+
 export const HarnessManifestSchema = obj(
   {
     version: str({ minLength: 1 }),
@@ -47,6 +55,7 @@ export const HarnessManifestSchema = obj(
     modelProfiles: arr(ModelProfileEntrySchema),
     budgets: ManifestBudgetsSchema,
     rsiGatePaths: opt(arr(str({ minLength: 1 }))),
+    mcpServers: opt(map(McpServerConfigSchema)),
   },
   { open: true },
 );

@@ -16,6 +16,16 @@ export interface ToolGuidanceFile {
 
 export const BUILTIN_TOOL_GUIDANCE: readonly ToolGuidanceFile[] = [
   {
+    namespace: "mcp",
+    summary: "Discover and call configured MCP server tools.",
+    tools: {
+      "mcp.list_servers": { signature: "mcp.list_servers() -> list[str]", description: "List configured MCP servers.", example: "mcp.list_servers()" },
+      "mcp.list_tools": { signature: "mcp.list_tools(server: str | None = None)", description: "List server tools.", example: 'mcp.list_tools("demo")' },
+      "mcp.describe": { signature: "mcp.describe(server: str, tool: str) -> dict", description: "Inspect an MCP tool.", example: 'mcp.describe("demo", "search")' },
+      "mcp.call": { signature: "mcp.call(server: str, tool: str, **kwargs)", description: "Call a guarded MCP tool; mcp.server.tool(**kwargs) is equivalent.", example: 'mcp.demo.search(query="harsi")' },
+    },
+  },
+  {
     namespace: "fs",
     summary: "Workspace file read, write, edit, glob, grep, and directory listing.",
     tools: {
