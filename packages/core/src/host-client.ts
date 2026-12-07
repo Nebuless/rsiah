@@ -42,6 +42,7 @@ export interface HostConversationUpdate {
   }[];
   readonly streamingText?: string;
   readonly turnError?: string;
+  readonly isWorking?: boolean;
   readonly nestedTools: readonly {
     readonly callId: string;
     readonly name: string;

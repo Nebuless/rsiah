@@ -333,6 +333,44 @@ function sumUsageUsd(usage: UsageState): number {
   return total;
 }
 
+function sumUsageTokens(usage: UsageState): number {
+  let total = 0;
+  for (const item of Object.values(usage.models)) {
+    if (typeof item.totalTokens === "number" && Number.isFinite(item.totalTokens)) {
+      total += item.totalTokens;
+    } else {
+      total += (item.input ?? 0) + (item.output ?? 0);
+    }
+  }
+  return total;
+}
+
+function extractMessageTokens(msg: unknown): number {
+  if (!msg || typeof msg !== "object") {
+    return 0;
+  }
+  const usage = (msg as { usage?: unknown }).usage;
+  if (!usage || typeof usage !== "object") {
+    return 0;
+  }
+  const rec = usage as {
+    totalTokens?: number;
+    input?: number;
+    output?: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+  };
+  if (typeof rec.totalTokens === "number" && Number.isFinite(rec.totalTokens) && rec.totalTokens > 0) {
+    return rec.totalTokens;
+  }
+  const summed =
+    (rec.input ?? 0) +
+    (rec.output ?? 0) +
+    (rec.cacheRead ?? 0) +
+    (rec.cacheWrite ?? 0);
+  return Number.isFinite(summed) && summed > 0 ? summed : 0;
+}
+
 function mapTaskGraphStatus(raw: string): HostTaskGraphNode["status"] {
   if (
     raw === "pending" ||
@@ -410,6 +448,7 @@ export function createHarsiHostClient(
     ? "disabled"
     : null;
   let lastStatusEmitAt = 0;
+  let latestTurnContextTokens = 0;
 
   const buildStatusSnapshot = async (): Promise<HostStatusSnapshot> => {
     const sessionDoc = await options.harness.snapshot(
@@ -429,6 +468,12 @@ export function createHarsiHostClient(
     }
     const sandboxMode: "enforced" | "disabled" = cachedSandboxMode;
     const preview = await previewContext(activeConvId);
+    const usageTokens = sumUsageTokens(usage);
+    const contextTokens = Math.max(
+      preview.totalTokens,
+      latestTurnContextTokens,
+      usageTokens,
+    );
 
     return {
       role: activeRole?.name ?? "developer",
@@ -439,7 +484,7 @@ export function createHarsiHostClient(
       sandboxMode,
       rsiPaused: options.canary.isRsiPaused(),
       usageUsd: sumUsageUsd(usage),
-      contextTokens: preview.totalTokens,
+      contextTokens,
       diagnostics: options.canary.isRsiPaused() ? ["RSI paused"] : [],
     };
   };
@@ -504,7 +549,8 @@ export function createHarsiHostClient(
         const live = view?.docs?.[LiveDoc.definition.kind] as
           | LiveState
           | undefined;
-        const page = await conv.entries({ order: "ascending" }, 100, undefined, callCtx);
+        const page = await conv.entries({ order: "descending" }, 250, undefined, callCtx);
+        const orderedEntries = [...page.items].reverse();
 
         let streamingText = "";
         const genMsg = live?.generation?.message;
@@ -529,6 +575,26 @@ export function createHarsiHostClient(
           status: slot.summary?.isError ? "error" : slot.status,
         }));
 
+        let observedTokens = extractMessageTokens(genMsg);
+        if (observedTokens === 0) {
+          for (let i = orderedEntries.length - 1; i >= 0; i -= 1) {
+            const msgTokens = extractMessageTokens(orderedEntries[i]?.model?.[0]);
+            if (msgTokens > 0) {
+              observedTokens = msgTokens;
+              break;
+            }
+          }
+        }
+        if (observedTokens > 0) {
+          latestTurnContextTokens = Math.max(latestTurnContextTokens, observedTokens);
+        }
+
+        const isWorking =
+          live?.run !== undefined ||
+          live?.generation !== undefined ||
+          (live?.tools?.length ?? 0) > 0 ||
+          nestedTools.some((slot) => slot.status === "running");
+
         const turnError =
           live?.runFailure !== undefined
             ? live.runFailure.detail
@@ -541,12 +607,13 @@ export function createHarsiHostClient(
 
         const update: HostConversationUpdate = {
           conversationId: convId,
-          entries: page.items.map((entry) => ({
+          entries: orderedEntries.map((entry) => ({
             id: entry.id,
             ...(entry.model?.[0] !== undefined ? { message: entry.model[0] } : {}),
           })),
           ...(streamingText.length > 0 ? { streamingText } : {}),
           ...(turnError !== undefined ? { turnError } : {}),
+          isWorking,
           nestedTools,
         };
         watch.advance(
@@ -554,7 +621,7 @@ export function createHarsiHostClient(
           callCtx,
         );
         const now = Date.now();
-        if (now - lastStatusEmitAt >= 250 || streamingText.length === 0) {
+        if (now - lastStatusEmitAt >= 250 || !isWorking) {
           lastStatusEmitAt = now;
           void emitStatus().catch(() => undefined);
         }

@@ -855,12 +855,37 @@ export function createFastLoopArtifacts(options: FastLoopOptions): FastLoopArtif
   ): Promise<JsonObject> => {
     const kind =
       typeof args.kind === "string" && args.kind.trim() ? args.kind.trim() : undefined;
-    const files = await listHarnessFilesRecursive(harnessDir, options.role, kind);
     const sessionDoc = await api.snapshot(RsiSessionHarnessDoc, api.conversationId, context);
+    const overlayNotes = sessionDoc?.tier1OverlayNotes ?? [];
+    const overlayItems = overlayNotes.map((raw, idx) => {
+      const keyMatch = /^\[([^\]]+)\]\s*([\s\S]*)$/.exec(raw);
+      const key = keyMatch?.[1]?.trim() || `note-${idx + 1}`;
+      const content = keyMatch?.[2]?.trim() || raw;
+      return {
+        path: `session-overlay/${key}`,
+        kind: "prompt-note",
+        scope: "session",
+        key,
+        section: "prompt-addenda",
+        content,
+      };
+    });
+    const isNotesOnlyKind =
+      kind === "notes" ||
+      kind === "prompt-notes" ||
+      kind === "prompt-note" ||
+      kind === "overlays";
+    const files = isNotesOnlyKind
+      ? []
+      : await listHarnessFilesRecursive(harnessDir, options.role, kind);
+    const items =
+      kind === undefined || isNotesOnlyKind
+        ? [...files, ...overlayItems]
+        : files;
     return toJsonObject({
-      items: files,
+      items,
       activeCommitSha: sessionDoc?.activeCommitSha ?? null,
-      tier1OverlayNotes: sessionDoc?.tier1OverlayNotes ?? [],
+      tier1OverlayNotes: overlayNotes,
     });
   };
 

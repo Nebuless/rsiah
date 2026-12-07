@@ -422,6 +422,7 @@ export class HarsiTuiApp {
   private savedMainRenderState: TuiMainScreenRenderState | undefined;
   private activeOverlay: ActiveOverlayState | undefined;
   private activeDashboard: DashboardComponent | undefined;
+  private lastProgramStatusKey: string | undefined;
 
   private status: HostStatusSnapshot;
   private taskGraph: HostTaskGraphSnapshot;
@@ -827,6 +828,7 @@ export class HarsiTuiApp {
     } else {
       this.mainScreen.stop({ preserveScreen: true });
     }
+    this.emitProgramStatus({ state: "clear" });
   }
 
   enterAltScreen(options: AltScreenViewOptions = {}): void {
@@ -1345,6 +1347,56 @@ export class HarsiTuiApp {
         this.activeOverlay.component.updateFromTaskGraph(this.taskGraph);
       }
     }
+
+    this.syncProgramStatus();
+  }
+
+  private emitProgramStatus(status: {
+    readonly state: "idle" | "working" | "blocked" | "done" | "error" | "clear";
+    readonly app?: string;
+    readonly kind?: "permission" | "question" | "auth";
+    readonly message?: string;
+  }): void {
+    const key = `${status.state}:${status.kind ?? ""}:${status.message ?? ""}`;
+    if (key === this.lastProgramStatusKey) {
+      return;
+    }
+    this.lastProgramStatusKey = key;
+    this.terminal.setProgramStatus?.(status);
+  }
+
+  private syncProgramStatus(): void {
+    if (!this.running) {
+      return;
+    }
+    const hasPendingCheckpoint =
+      this.activeOverlay?.kind === "checkpoint-modal" ||
+      this.taskGraph.nodes.some((n) => n.status === "waiting_checkpoint");
+    if (hasPendingCheckpoint) {
+      this.emitProgramStatus({
+        state: "blocked",
+        app: "harsi",
+        kind: "permission",
+        message: "Awaiting checkpoint approval",
+      });
+      return;
+    }
+    const isWorking =
+      this.conversation?.isWorking === true ||
+      Boolean(this.conversation?.streamingText) ||
+      (this.conversation?.nestedTools.some((t) => t.status === "running") ?? false);
+    if (isWorking) {
+      this.emitProgramStatus({
+        state: "working",
+        app: "harsi",
+        message: `${this.status.role} · ${this.status.model}`,
+      });
+      return;
+    }
+    this.emitProgramStatus({
+      state: "idle",
+      app: "harsi",
+    });
   }
 
   private attachHostWatches(): void {
