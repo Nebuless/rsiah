@@ -318,7 +318,7 @@ export class AutocompleteEngine implements AutocompleteProvider {
     const slash: IndexedEntry[] = [];
     const seenSlash = new Set<string>();
 
-    for (const rawCmd of this.index.commands) {
+    for (const rawCmd of ["/undo", ...this.index.commands]) {
       const normalized = rawCmd.startsWith("/") ? rawCmd : `/${rawCmd}`;
       if (seenSlash.has(normalized)) {
         continue;

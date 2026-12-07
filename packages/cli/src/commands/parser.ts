@@ -17,6 +17,7 @@ export interface BuiltinSlashCommandDef {
  */
 export const BUILTIN_SLASH_COMMANDS: readonly BuiltinSlashCommandDef[] = [
   { name: "/new", category: "customization", description: "Start a new session" },
+  { name: "/undo", category: "customization", description: "Rewind the last turn" },
   { name: "/clear", category: "customization", description: "Start a new session" },
   { name: "/sessions", category: "customization", description: "Switch sessions" },
   // Workflows & Agents

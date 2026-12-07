@@ -765,6 +765,7 @@ export class HarsiTuiApp {
       piHome: this.piHome,
       getStatus: () => this.status,
       getConversationId: () => this.conversationId ?? this.conversation?.conversationId,
+      isWorking: () => this.conversation?.isWorking === true,
       viewHooks,
     });
 
@@ -1048,6 +1049,11 @@ export class HarsiTuiApp {
       result.parsed.kind === "command"
     ) {
       const cmd = result.parsed;
+      if (cmd.canonicalName === "/undo" && result.data) {
+        const undo = result.data as { conversationId: string; restoredPrompt: string };
+        this.switchConversation(Number(undo.conversationId) as ConversationId);
+        this.editorBar.setText(undo.restoredPrompt);
+      }
       if (cmd.canonicalName === "/reasoning" && cmd.args[0]) {
         const rawLevel = cmd.args[0].trim().toLowerCase();
         const normalized = rawLevel === "none" ? "off" : rawLevel;
@@ -1072,7 +1078,7 @@ export class HarsiTuiApp {
 
       if (
         result.message &&
-        (cmd.canonicalName === "/reasoning" ||
+        (cmd.canonicalName === "/undo" || cmd.canonicalName === "/reasoning" ||
           (cmd.canonicalName === "/model" && cmd.args.length > 0) ||
           (cmd.canonicalName === "/role" && cmd.args.length > 0) ||
           cmd.canonicalName === "/rsi" ||

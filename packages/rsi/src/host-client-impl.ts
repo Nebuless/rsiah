@@ -119,6 +119,7 @@ export interface HarsiHostClientOptions {
 function defaultAutocompleteCommands(): readonly string[] {
   return [
     "/new",
+    "/undo",
     "/clear",
     "/sessions",
     "/goal",
@@ -1240,6 +1241,35 @@ export function createHarsiHostClient(
     return switchSession(created.id);
   };
 
+  const undoLastTurn = async () => {
+    const conv = await options.harness.conversation(activeConvId, ctx);
+    if (!conv) throw new Error(`Active conversation '${String(activeConvId)}' not found`);
+    let cursor: Awaited<ReturnType<typeof conv.entries>>["next"] | undefined;
+    let previous: Awaited<ReturnType<typeof conv.entries>>["items"][number] | undefined;
+    let boundary: typeof previous;
+    let prompt: string | undefined;
+    do {
+      const page = await conv.entries({ order: "ascending" }, 500, cursor, ctx);
+      for (const entry of page.items) {
+        const user = entry.model?.find((message) => message.role === "user");
+        if (user) {
+          boundary = previous;
+          prompt = typeof user.content === "string" ? user.content : user.content.filter((part) => part.type === "text").map((part) => part.text).join("");
+        }
+        previous = entry;
+      }
+      cursor = page.next;
+    } while (cursor);
+    if (prompt === undefined) return null;
+    if (!boundary) {
+      const created = await createNewSession();
+      return { conversationId: String(created.conversationId), restoredPrompt: prompt };
+    }
+    const forked = await conv.fork(boundary.id, { ownership: { kind: "ownerless" } }, ctx);
+    await switchSession(forked.id);
+    return { conversationId: String(forked.id), restoredPrompt: prompt, forkedFromEntryId: Number(boundary.id) };
+  };
+
   const abortActiveRun = async (): Promise<void> => {
     const conv = await options.harness.conversation(activeConvId, ctx);
     if (conv) {
@@ -1617,6 +1647,7 @@ export function createHarsiHostClient(
     listSessions,
     createNewSession,
     switchSession,
+    undoLastTurn,
     watchTaskGraph,
     watchStatus,
     submitPrompt,

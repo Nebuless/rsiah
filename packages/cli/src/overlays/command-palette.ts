@@ -54,6 +54,7 @@ const DEFAULT_PALETTE_COMMANDS: readonly {
   readonly description: string;
 }[] = [
   { label: "/new", description: "Start a new session" },
+  { label: "/undo", description: "Rewind the last turn" },
   { label: "/clear", description: "Start a new session" },
   { label: "/sessions", description: "Switch sessions" },
   { label: "/model", description: "Switch active model" },

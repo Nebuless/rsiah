@@ -39,6 +39,7 @@ export interface CommandDispatcherOptions {
   readonly piHome?: string;
   readonly getStatus?: () => HostStatusSnapshot;
   readonly getConversationId?: () => ConversationId | undefined;
+  readonly isWorking?: () => boolean;
   readonly viewHooks?: CommandViewHooks;
   readonly runDoctorFn?: (options?: DoctorOptions) => Promise<DoctorReport>;
 }
@@ -119,6 +120,7 @@ export class CommandDispatcher {
   private readonly piHome: string | undefined;
   private readonly getStatus: () => HostStatusSnapshot;
   private readonly getConversationId: () => ConversationId | undefined;
+  private readonly isWorking: () => boolean;
   private readonly viewHooks: CommandViewHooks;
   private readonly runDoctorFn: (options?: DoctorOptions) => Promise<DoctorReport>;
 
@@ -128,6 +130,7 @@ export class CommandDispatcher {
     this.piHome = options.piHome;
     this.getStatus = options.getStatus ?? createDefaultHostStatus;
     this.getConversationId = options.getConversationId ?? (() => undefined);
+    this.isWorking = options.isWorking ?? (() => false);
     this.viewHooks = options.viewHooks ?? {};
     this.runDoctorFn = options.runDoctorFn ?? runDoctor;
   }
@@ -217,6 +220,14 @@ export class CommandDispatcher {
     }
 
     switch (cmd.canonicalName) {
+      case "/undo": {
+        if (this.isWorking()) return { ok: true, kind: "command", parsed: cmd, message: "Wait for the active turn to finish (or press Esc) before running /undo." };
+        const check = requireHostClient(this.hostClient, cmd.canonicalName, cmd);
+        if (!check.ok) return check.result;
+        if (!check.client.undoLastTurn) return errorResult("Turn rewind is unavailable", cmd);
+        const result = await check.client.undoLastTurn();
+        return { ok: true, kind: "command", parsed: cmd, data: result, message: result ? "Rewound last turn — prompt restored to composer." : "Nothing to undo in this session." };
+      }
       case "/new":
       case "/clear": {
         const check = requireHostClient(this.hostClient, cmd.canonicalName, cmd);
