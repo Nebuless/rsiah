@@ -1,4 +1,10 @@
+import { ThemePickerOverlay } from "./overlays/theme-picker.js";
+import { HelpOverlay } from "./overlays/help-overlay.js";
+import { compileTheme, saveThemeSelection } from "./theme/loader.js";
+import { getBuiltinTheme } from "./theme/defaults.js";
 import os from "node:os";
+import { writeFileSync } from "node:fs";
+import { copyToClipboard, extractLatestAssistantText, formatTranscriptMarkdown, resolveExportPath } from "./utils/export-and-copy.js";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type {
@@ -147,6 +153,8 @@ function extractRefineFailureReason(node: HostTaskGraphNode): string | undefined
 export type TuiScreenMode = "main" | "alt";
 
 export type ActiveOverlayKind =
+  | "theme-picker"
+  | "help"
   | "command-palette"
   | "model-switcher"
   | "role-switcher"
@@ -667,6 +675,17 @@ export class HarsiTuiApp {
           await options.viewHooks.openOverlay(req);
           return;
         }
+        if (req.view === "help") { this.openHelp(); return; }
+        if (req.view === "theme-picker") {
+          if (req.args) {
+            const preset = getBuiltinTheme(req.args);
+            if (!preset) throw new Error(`Unknown theme: ${req.args}`);
+            saveThemeSelection(this.piHome, preset.name);
+            this.themeManager.reload();
+            this.transcript.addNotice(`Theme -> ${preset.name}`);
+          } else this.openThemePicker();
+          return;
+        }
         if (req.view === "session-changed") {
           this.switchConversation(req.data as ConversationId);
           return;
@@ -766,6 +785,20 @@ export class HarsiTuiApp {
       getStatus: () => this.status,
       getConversationId: () => this.conversationId ?? this.conversation?.conversationId,
       isWorking: () => this.conversation?.isWorking === true,
+      runTranscriptCommand: (command, args) => {
+        const entries = this.conversation?.entries ?? [];
+        if (command === "copy") {
+          const text = extractLatestAssistantText(entries);
+          if (text === undefined) return "No assistant reply to copy yet.";
+          copyToClipboard(text, this.terminal);
+          return `Copied last reply (${text.length} chars) to clipboard.`;
+        }
+        if (args.length > 1) throw new Error("Usage: /export [path]");
+        const target = resolveExportPath(args[0], this.workspaceRoot);
+        writeFileSync(target, formatTranscriptMarkdown(entries, { workspace: this.workspaceRoot, model: this.status.model, role: this.status.role }), { encoding: "utf8", flag: "wx" });
+        return `Exported transcript (${entries.length} entries) to ${target}.`;
+      },
+
       viewHooks,
     });
 
@@ -1078,7 +1111,10 @@ export class HarsiTuiApp {
 
       if (
         result.message &&
-        (cmd.canonicalName === "/undo" || cmd.canonicalName === "/reasoning" ||
+        (cmd.canonicalName === "/undo" ||
+          cmd.canonicalName === "/copy" ||
+          cmd.canonicalName === "/export" ||
+          cmd.canonicalName === "/reasoning" ||
           (cmd.canonicalName === "/model" && cmd.args.length > 0) ||
           (cmd.canonicalName === "/role" && cmd.args.length > 0) ||
           cmd.canonicalName === "/rsi" ||
@@ -1321,6 +1357,22 @@ export class HarsiTuiApp {
 
   getActiveOverlayComponent(): OverlayLifecycleComponent | undefined {
     return this.activeOverlay?.component;
+  }
+
+  openThemePicker(): ThemePickerOverlay {
+    const overlay = new ThemePickerOverlay({
+      theme: this.themeManager.theme,
+      onPreview: (theme) => this.themeManager.preview(theme),
+      onCancel: (theme) => this.themeManager.preview(theme),
+      onSelect: (name) => { saveThemeSelection(this.piHome, name); this.themeManager.preview(compileTheme(getBuiltinTheme(name)!, this.themeManager.theme.colorMode)); this.transcript.addNotice(`Theme -> ${name}`); },
+      onClose: () => this.hideOverlay(), onInvalidate: () => this.renderNow(),
+    });
+    return this.openManagedOverlay("theme-picker", overlay, { width: "80%" });
+  }
+
+  openHelp(): HelpOverlay {
+    const overlay = new HelpOverlay({ theme: this.themeManager.theme, bindings: this.keymapManager.result.bindings, onClose: () => this.hideOverlay(), onInvalidate: () => this.renderNow() });
+    return this.openManagedOverlay("help", overlay, { width: "80%" });
   }
 
   openCommandPalette(initialQuery?: string): CommandPaletteOverlay {
@@ -2092,6 +2144,10 @@ export class HarsiTuiApp {
         return undefined;
       }
 
+      if (scope === "editor" && data === "?" && this.editorBar.getText() === "" && !this.editorBar.isAutocompleteOpen()) {
+        this.openHelp();
+        return { consume: true };
+      }
       if (!this.editorBar.isAutocompleteOpen() && action === "cycleRole") {
         const roles = ["developer", "scout", "reviewer"];
         const role = roles[(roles.indexOf(this.status.role) + 1) % roles.length]!;

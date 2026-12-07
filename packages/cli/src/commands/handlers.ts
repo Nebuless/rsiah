@@ -41,6 +41,7 @@ export interface CommandDispatcherOptions {
   readonly getConversationId?: () => ConversationId | undefined;
   readonly isWorking?: () => boolean;
   readonly viewHooks?: CommandViewHooks;
+  readonly runTranscriptCommand?: (command: "copy" | "export", args: readonly string[]) => string | Promise<string>;
   readonly runDoctorFn?: (options?: DoctorOptions) => Promise<DoctorReport>;
 }
 
@@ -122,6 +123,7 @@ export class CommandDispatcher {
   private readonly getConversationId: () => ConversationId | undefined;
   private readonly isWorking: () => boolean;
   private readonly viewHooks: CommandViewHooks;
+  private readonly runTranscriptCommand: CommandDispatcherOptions["runTranscriptCommand"];
   private readonly runDoctorFn: (options?: DoctorOptions) => Promise<DoctorReport>;
 
   constructor(options: CommandDispatcherOptions = {}) {
@@ -132,6 +134,7 @@ export class CommandDispatcher {
     this.getConversationId = options.getConversationId ?? (() => undefined);
     this.isWorking = options.isWorking ?? (() => false);
     this.viewHooks = options.viewHooks ?? {};
+    this.runTranscriptCommand = options.runTranscriptCommand;
     this.runDoctorFn = options.runDoctorFn ?? runDoctor;
   }
 
@@ -228,6 +231,13 @@ export class CommandDispatcher {
         const result = await check.client.undoLastTurn();
         return { ok: true, kind: "command", parsed: cmd, data: result, message: result ? "Rewound last turn — prompt restored to composer." : "Nothing to undo in this session." };
       }
+      case "/copy":
+      case "/export": {
+        if (!this.runTranscriptCommand) return errorResult("Transcript commands are unavailable", cmd);
+        const message = await this.runTranscriptCommand(cmd.canonicalName === "/copy" ? "copy" : "export", cmd.args);
+        return { ok: true, kind: "command", message, parsed: cmd };
+
+      }
       case "/new":
       case "/clear": {
         const check = requireHostClient(this.hostClient, cmd.canonicalName, cmd);
@@ -273,6 +283,14 @@ export class CommandDispatcher {
 
       case "/subagents":
         return await this.handleSubagents(cmd);
+
+      case "/themes":
+      case "/theme":
+      case "/help": {
+        if (cmd.args.length > (cmd.canonicalName === "/theme" ? 1 : 0)) return errorResult(`Usage: ${cmd.command}${cmd.canonicalName === "/theme" ? " [name]" : ""}`, cmd);
+        await this.viewHooks.openOverlay?.({ view: cmd.canonicalName === "/help" ? "help" : "theme-picker", title: cmd.canonicalName === "/help" ? "Help" : "Themes", rawInput: cmd.rawInput, ...(cmd.args[0] ? { args: cmd.args[0] } : {}) });
+        return { ok: true, kind: "command", parsed: cmd };
+      }
 
       case "/role": {
         const roleName = cmd.args[0];

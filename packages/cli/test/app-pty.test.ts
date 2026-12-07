@@ -305,7 +305,7 @@ describe("HarsiTuiApp virtual-terminal PTY integration", () => {
       await waitMs(350);
 
       expect(app.isRunning).toBe(true);
-      expect(app.getTheme().name).toBe("harsi-midnight");
+      expect(app.getTheme().name).toBe("tokyo-dusk");
       expect(app.getDiagnostics().some((d) => d.includes("invalid JSON"))).toBe(true);
       expect(terminal.getVisibleText()).toContain("invalid JSON");
     } finally {

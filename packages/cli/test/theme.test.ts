@@ -64,7 +64,7 @@ describe("theme defaults, schema validation, and loader", () => {
 
     expect(result.source).toBe("default");
     expect(result.diagnostics).toEqual([]);
-    expect(result.theme.name).toBe("harsi-midnight");
+    expect(result.theme.name).toBe("tokyo-dusk");
   });
 
   it("loads custom theme.json and resolves two-tier vars -> roles to truecolor ANSI", () => {
@@ -116,7 +116,7 @@ describe("theme defaults, schema validation, and loader", () => {
     writeFileSync(themePath, "{ bad json", "utf8");
     const badJson = loadTheme(piHome);
     expect(badJson.source).toBe("fallback");
-    expect(badJson.theme.name).toBe("harsi-midnight");
+    expect(badJson.theme.name).toBe("tokyo-dusk");
     expect(badJson.diagnostics[0]).toContain("invalid JSON");
 
     // 2. Schema errors: invalid var color, unknown role, missing var ref

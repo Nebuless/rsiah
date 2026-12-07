@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, mkdirSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { createDebouncedFileWatcher } from "../utils/debounced-file-watcher.js";
 import {
@@ -14,6 +14,7 @@ import {
 } from "../tui-adapter.js";
 import {
   BUILTIN_THEMES,
+  getBuiltinTheme,
   HARSI_MIDNIGHT_THEME,
   THEME_ROLE_NAMES,
   type BuiltinThemeName,
@@ -80,7 +81,7 @@ export interface ThemeWatcher {
   stop(): void;
 }
 
-const KNOWN_TOP_LEVEL_KEYS = new Set(["$schema", "name", "base", "vars", "roles"]);
+const KNOWN_TOP_LEVEL_KEYS = new Set(["$schema", "name", "base", "preset", "vars", "roles"]);
 const KNOWN_ROLE_SET = new Set<string>(THEME_ROLE_NAMES);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -96,11 +97,20 @@ function tryParseColor(value: string): Color | null {
 }
 
 function isBuiltinThemeName(value: unknown): value is BuiltinThemeName {
-  return value === "harsi-midnight" || value === "harsi-daylight";
+  return typeof value === "string" && getBuiltinTheme(value) !== undefined;
 }
 
 export function resolveThemeFilePath(piHome: string): string {
   return path.join(piHome, "harness", "tui", "theme.json");
+}
+
+export function saveThemeSelection(piHome: string, themeName: string): void {
+  if (!getBuiltinTheme(themeName)) throw new Error(`Unknown theme: ${themeName}`);
+  const file = resolveThemeFilePath(piHome);
+  mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  try { writeFileSync(tmp, JSON.stringify({ preset: themeName }, null, 2) + "\n", { flag: "wx" }); renameSync(tmp, file); }
+  finally { if (existsSync(tmp)) unlinkSync(tmp); }
 }
 
 /**
@@ -204,7 +214,7 @@ export interface ThemeValidationOutcome {
  */
 export function validateThemeConfig(
   raw: unknown,
-  defaultTheme: BuiltinThemeName = "harsi-midnight",
+  defaultTheme: BuiltinThemeName = "tokyo-dusk",
   fileLabel = "theme.json",
 ): ThemeValidationOutcome {
   const baseDefault = BUILTIN_THEMES[defaultTheme];
@@ -222,12 +232,15 @@ export function validateThemeConfig(
   }
 
   let selectedBase: ThemeConfig = baseDefault;
-  if (raw.base !== undefined) {
+  if (raw.preset !== undefined) {
+    if (isBuiltinThemeName(raw.preset)) selectedBase = BUILTIN_THEMES[raw.preset];
+    else diagnostics.push(`${fileLabel}: unknown preset "${String(raw.preset)}"`);
+  } else if (raw.base !== undefined) {
     if (isBuiltinThemeName(raw.base)) {
       selectedBase = BUILTIN_THEMES[raw.base];
     } else {
       diagnostics.push(
-        `${fileLabel}: "base" must be "harsi-midnight" or "harsi-daylight"`,
+        `${fileLabel}: "base" must name a built-in theme`,
       );
     }
   } else if (isBuiltinThemeName(raw.name)) {
@@ -315,7 +328,7 @@ export function loadTheme(
   piHome: string,
   options: ThemeLoadOptions = {},
 ): ThemeLoadResult {
-  const defaultThemeName = options.defaultTheme ?? "harsi-midnight";
+  const defaultThemeName = options.defaultTheme ?? "tokyo-dusk";
   const colorMode = options.colorMode ?? "truecolor";
   const filePath = resolveThemeFilePath(piHome);
 
@@ -440,6 +453,10 @@ export class ThemeManager {
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  preview(theme: ResolvedTheme): void {
+    this.applyResult({ ...this.current, theme });
   }
 
   reload(): ThemeLoadResult {

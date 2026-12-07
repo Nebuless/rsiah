@@ -14,7 +14,7 @@ export const THEME_ROLE_NAMES = [
 
 export type ThemeRoleName = (typeof THEME_ROLE_NAMES)[number];
 
-export type BuiltinThemeName = "harsi-midnight" | "harsi-daylight";
+export type BuiltinThemeName = "harsi-midnight" | "harsi-daylight" | "tokyo-dusk" | "catppuccin-mocha" | "gruvbox-dark" | "nord" | "rose-pine";
 
 export interface ThemeConfig {
   readonly $schema?: string;
@@ -90,7 +90,18 @@ export const HARSI_DAYLIGHT_THEME: ThemeConfig = {
   },
 };
 
+export const BUILTIN_THEME_NAMES = ["tokyo-dusk", "catppuccin-mocha", "gruvbox-dark", "nord", "rose-pine"] as const;
+
+const preset = (name: BuiltinThemeName, vars: Record<string, string>): ThemeConfig => ({
+  ...HARSI_MIDNIGHT_THEME, name, vars: { ...HARSI_MIDNIGHT_THEME.vars, ...vars },
+});
+
 export const BUILTIN_THEMES: Readonly<Record<BuiltinThemeName, ThemeConfig>> = {
+  "tokyo-dusk": preset("tokyo-dusk", {}),
+  "catppuccin-mocha": preset("catppuccin-mocha", { accent: "#89b4fa", accent2: "#cba6f7", text: "#cdd6f4", muted: "#a6adc8", dim: "#7f849c", ok: "#a6e3a1", warn: "#f9e2af", err: "#f38ba8", canvas: "#11111b", surface: "#1e1e2e", surfaceHi: "#313244", border: "#585b70", pillBg: "#313244" }),
+  "gruvbox-dark": preset("gruvbox-dark", { accent: "#83c5b3", accent2: "#d3869b", text: "#ebdbb2", muted: "#bdae93", dim: "#928374", ok: "#b8bb26", warn: "#fabd2f", err: "#fb4934", canvas: "#1d2021", surface: "#282828", surfaceHi: "#3c3836", border: "#665c54", pillBg: "#3c3836" }),
+  "nord": preset("nord", { accent: "#88c0d0", accent2: "#b48ead", text: "#eceff4", muted: "#d8dee9", dim: "#aebcd0", ok: "#a3be8c", warn: "#ebcb8b", err: "#bf616a", canvas: "#242933", surface: "#2e3440", surfaceHi: "#434c5e", border: "#697991", pillBg: "#434c5e" }),
+  "rose-pine": preset("rose-pine", { accent: "#c4a7e7", accent2: "#ebbcba", text: "#e0def4", muted: "#b5b1cb", dim: "#908caa", ok: "#9ccfd8", warn: "#f6c177", err: "#eb6f92", canvas: "#191724", surface: "#1f1d2e", surfaceHi: "#403d52", border: "#6e6a86", pillBg: "#403d52" }),
   "harsi-midnight": HARSI_MIDNIGHT_THEME,
   "harsi-daylight": HARSI_DAYLIGHT_THEME,
 };
@@ -105,8 +116,9 @@ export const THEME_JSON_SCHEMA = {
     name: { type: "string", minLength: 1 },
     base: {
       type: "string",
-      enum: ["harsi-midnight", "harsi-daylight"],
+      enum: [...BUILTIN_THEME_NAMES, "harsi-midnight", "harsi-daylight"],
     },
+    preset: { type: "string", enum: [...BUILTIN_THEME_NAMES, "harsi-midnight", "harsi-daylight"] },
     vars: {
       type: "object",
       additionalProperties: {
@@ -134,3 +146,7 @@ export const THEME_JSON_SCHEMA = {
     },
   },
 } as const;
+
+export function getBuiltinTheme(name: string): ThemeConfig | undefined {
+  return Object.hasOwn(BUILTIN_THEMES, name) ? BUILTIN_THEMES[name as BuiltinThemeName] : undefined;
+}

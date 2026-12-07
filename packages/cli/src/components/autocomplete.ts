@@ -1,3 +1,4 @@
+import { BUILTIN_THEME_NAMES } from "../theme/defaults.js";
 import type { AutocompleteIndex } from "@harsi/core";
 import type { TuiSlotRegistry } from "../slots/registry.js";
 import type {
@@ -73,10 +74,7 @@ const SKILLS_SUBCOMMAND_ARGS: readonly { readonly value: string; readonly descri
   { value: "remove", description: "[arg] Remove a harness skill" },
 ];
 
-const THEME_NAME_ARGS: readonly { readonly value: string; readonly description: string }[] = [
-  { value: "harsi-midnight", description: "[arg] Dark midnight theme" },
-  { value: "harsi-daylight", description: "[arg] Light daylight theme" },
-];
+const THEME_NAME_ARGS = BUILTIN_THEME_NAMES.map((value) => ({ value, description: "[arg] Color theme" }));
 
 const HARNESS_UNDO_ARGS: readonly { readonly value: string; readonly description: string }[] = [
   { value: "--log-to-sim", description: "[arg] Record reverted edit to SIM ledger" },
@@ -318,7 +316,7 @@ export class AutocompleteEngine implements AutocompleteProvider {
     const slash: IndexedEntry[] = [];
     const seenSlash = new Set<string>();
 
-    for (const rawCmd of ["/undo", ...this.index.commands]) {
+    for (const rawCmd of [...this.index.commands, "/undo", "/themes", "/theme", "/help", "/copy", "/export"]) {
       const normalized = rawCmd.startsWith("/") ? rawCmd : `/${rawCmd}`;
       if (seenSlash.has(normalized)) {
         continue;
