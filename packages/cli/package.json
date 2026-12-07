@@ -15,6 +15,7 @@
     }
   },
   "dependencies": {
+    "@earendil-works/pi-tui": "1.8.0",
     "@harsi/core": "0.1.0",
     "@harsi/guardrails": "0.1.0",
     "@harsi/memory": "0.1.0",
