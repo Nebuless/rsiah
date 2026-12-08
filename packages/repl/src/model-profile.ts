@@ -54,8 +54,8 @@ export interface ModelMetadataLike {
   readonly cost?: { readonly input?: number; readonly output?: number };
 }
 
-const FRONTIER_EXPLICIT_RE = /(opus|sonnet|gpt-5|gpt-4\.5|o1|o3|o4|gemini-2\.5-pro|gemini-3)/i;
-const SMALL_OPEN_WEIGHT_RE = /(qwen|llama|mistral|gemma|phi|deepseek-r1-distill|codellama)/i;
+const FRONTIER_EXPLICIT_RE = /(opus|sonnet|gpt-5|gpt-6|gpt-4\.5|gpt-oss-120b|o1|o3|o4|gemini-2\.5-pro|gemini-3|gemini-4|syn:large:|kimi-k3|glm-5|deepseek-v4)/i;
+const SMALL_OPEN_WEIGHT_RE = /(qwen|llama|mistral|gemma|phi|deepseek-r1-distill|codellama|syn:small:|infinite:small:|inkling-2-mini|glm-4\.7-flash)/i;
 const SMALL_PARAM_SIZE_RE = /(?:^|[:\-_/])([1-9]|[12]\d|3[0-2])b(?:$|[:\-_/])/i;
 
 function applyProfileOverrides(

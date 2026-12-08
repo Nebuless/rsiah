@@ -1,5 +1,10 @@
 import type { HarsiHostClient } from "@harsi/core";
-import type { CustomAuthMode, CustomProtocolApi } from "@harsi/providers";
+import {
+  SYNTHETIC_ENV_VAR,
+  SYNTHETIC_OPENAI_BASE_URL,
+  type CustomAuthMode,
+  type CustomProtocolApi,
+} from "@harsi/providers";
 import type { ResolvedTheme } from "../theme/loader.js";
 import { piMatchesKey, truncateToWidth } from "../tui-adapter.js";
 import {
@@ -342,7 +347,7 @@ export class CustomProviderDrawer implements OverlayLifecycleComponent {
     const footerHint =
       this.mode === "form"
         ? "↑/↓/Tab field · ←/→/Space cycle · Ctrl+S save · Esc back"
-        : "[A]dd · [E]dit · [D]iscover · [T]est · [S]ync · [X] delete · Esc close";
+        : "[A]dd · [Y] Synthetic · [E]dit · [D]iscover · [T]est · [S]ync · [X] delete · Esc close";
 
     return renderBoxedFrame({
       title: "Custom Providers [/custom-provider]",
@@ -576,6 +581,11 @@ export class CustomProviderDrawer implements OverlayLifecycleComponent {
       return;
     }
 
+    if (data === "y" || data === "Y") {
+      this.openSyntheticPresetForm();
+      return;
+    }
+
     if (isEnterKey(data) || data === "e" || data === "E") {
       const selected = this.getSelectedProvider();
       if (selected) {
@@ -773,6 +783,27 @@ export class CustomProviderDrawer implements OverlayLifecycleComponent {
     this.formModels = "";
     this.formCompat = {};
     this.statusMessage = "";
+    this.statusIsError = false;
+    this.invalidate();
+  }
+
+  private openSyntheticPresetForm(): void {
+    this.clearSecretBuffer();
+    this.mode = "form";
+    this.formIsEdit = false;
+    this.formFieldIndex = FORM_FIELDS.indexOf("apiKey");
+    this.formSlug = "synthetic";
+    this.formBaseUrl = SYNTHETIC_OPENAI_BASE_URL;
+    this.formProtocol = "openai-completions";
+    this.formAuthMode = "bearer";
+    this.formHadStoredSecret = false;
+    this.formEnvVar = SYNTHETIC_ENV_VAR;
+    this.formModels = "syn:large:text, syn:small:text, syn:large:vision, syn:small:vision";
+    this.formCompat = {
+      supportsStore: false,
+      supportsReasoningEffort: true,
+    };
+    this.statusMessage = "Loaded Synthetic.new preset — enter API key (or rely on SYNTHETIC_API_KEY) and Ctrl+S to save.";
     this.statusIsError = false;
     this.invalidate();
   }

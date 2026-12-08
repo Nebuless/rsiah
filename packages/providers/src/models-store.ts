@@ -28,9 +28,11 @@ import {
 } from "./atomic-fs.js";
 import {
   ensureCustomProviderModel,
+  readCustomProvidersAuth,
   syncCustomProvidersIntoModels,
 } from "./better-custom-bridge.js";
 import { FileCredentialStore } from "./credential-store.js";
+import { createBuiltinSyntheticProvider } from "./synthetic-compat.js";
 
 export type ModelsCacheRecord = Record<string, ModelsStoreEntry>;
 
@@ -173,6 +175,16 @@ export async function createHarsiModels(
     models.setProvider(googleProvider());
     models.setProvider(googleVertexProvider());
     models.setProvider(amazonBedrockProvider());
+    models.setProvider(
+      createBuiltinSyntheticProvider(async () => {
+        const cred = await credentials.read("synthetic");
+        if (cred?.type === "api_key" && cred.key) {
+          return cred.key;
+        }
+        const customAuth = await readCustomProvidersAuth(options.piHome);
+        return customAuth["custom.synthetic"]?.apiKey;
+      }),
+    );
   }
 
   await syncCustomProvidersIntoModels(models, options.piHome);

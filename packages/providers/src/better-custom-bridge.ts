@@ -23,6 +23,11 @@ import {
   withFileLock,
   writeFileAtomic,
 } from "./atomic-fs.js";
+import {
+  inferSyntheticOpenAICompat,
+  parseDiscoveredModelItem,
+  type ParsedDiscoveredModel,
+} from "./synthetic-compat.js";
 
 export type CustomProtocolApi =
   | "openai-completions"
@@ -392,7 +397,7 @@ function buildDiscoveryHeaders(
   return headers;
 }
 
-function extractDiscoveredIds(payload: unknown): string[] {
+function extractDiscoveredModels(payload: unknown): ParsedDiscoveredModel[] {
   if (typeof payload !== "object" || payload === null) {
     return [];
   }
@@ -406,22 +411,14 @@ function extractDiscoveredIds(payload: unknown): string[] {
       ? objPayload.models
       : [];
 
-  const ids: string[] = [];
+  const parsed: ParsedDiscoveredModel[] = [];
   for (const item of list) {
-    if (typeof item === "string") {
-      ids.push(item);
-      continue;
-    }
-    if (typeof item === "object" && item !== null) {
-      const record = item as { readonly id?: unknown; readonly name?: unknown };
-      if (typeof record.id === "string" && record.id.length > 0) {
-        ids.push(record.id);
-      } else if (typeof record.name === "string" && record.name.length > 0) {
-        ids.push(record.name.replace(/^models\//, ""));
-      }
+    const model = parseDiscoveredModelItem(item);
+    if (model) {
+      parsed.push(model);
     }
   }
-  return ids;
+  return parsed;
 }
 
 /**
@@ -513,7 +510,7 @@ export async function discoverCustomProviderModels(
   }
 
   const payload = (await response.json()) as unknown;
-  const ids = extractDiscoveredIds(payload);
+  const parsedItems = extractDiscoveredModels(payload);
   const catalog = await readModelsDevCatalogMap(piHome);
 
   const { syncPath } = getBetterCustomPaths(piHome);
@@ -526,14 +523,23 @@ export async function discoverCustomProviderModels(
         (prev?.discoveredModels ?? []).map((item) => [item.id, item]),
       );
       let matchedCount = 0;
-      const discoveredModels: CustomModelConfig[] = ids.map((id) => {
-        const base = prevById.get(id) ?? { id, name: id };
-        const meta = lookupCatalogMetadata(catalog, id);
-        if (meta) {
-          matchedCount += 1;
-        }
-        return applyCatalogMetadata(base, meta);
-      });
+      const discoveredModels: CustomModelConfig[] = parsedItems.map(
+        ({ model: discovered, catalogAliases }) => {
+          const prevItem = prevById.get(discovered.id);
+          const merged: CustomModelConfig = prevItem
+            ? { ...prevItem, ...stripUndefined(discovered) }
+            : discovered;
+          const meta = lookupCatalogMetadata(
+            catalog,
+            discovered.id,
+            catalogAliases,
+          );
+          if (meta) {
+            matchedCount += 1;
+          }
+          return applyCatalogMetadata(merged, meta);
+        },
+      );
       const nextEntry: CustomProviderSyncEntry = {
         syncedAt: Date.now(),
         discoveredModels,
@@ -767,23 +773,34 @@ function indexModelsDevCatalog(
 function lookupCatalogMetadata(
   catalog: ReadonlyMap<string, CustomModelConfig>,
   modelId: string,
+  extraAliases: readonly string[] = [],
 ): CustomModelConfig | undefined {
   if (catalog.size === 0) {
     return undefined;
   }
-  const candidates: string[] = [modelId];
-  const firstSlash = modelId.indexOf("/");
-  if (firstSlash !== -1) {
-    const afterFirst = modelId.slice(firstSlash + 1);
-    if (afterFirst) {
-      candidates.push(afterFirst);
+  const seeds: string[] = [modelId, ...extraAliases];
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const pushCandidate = (key: string) => {
+    if (key.length > 0 && !seen.has(key)) {
+      seen.add(key);
+      candidates.push(key);
     }
-  }
-  const lastSlash = modelId.lastIndexOf("/");
-  if (lastSlash > firstSlash) {
-    const afterLast = modelId.slice(lastSlash + 1);
-    if (afterLast) {
-      candidates.push(afterLast);
+  };
+  for (const seed of seeds) {
+    pushCandidate(seed);
+    if (seed.startsWith("hf:")) {
+      const withoutHf = seed.slice("hf:".length);
+      pushCandidate(withoutHf);
+    }
+    const normalizedSeed = seed.startsWith("hf:") ? seed.slice("hf:".length) : seed;
+    const firstSlash = normalizedSeed.indexOf("/");
+    if (firstSlash !== -1) {
+      pushCandidate(normalizedSeed.slice(firstSlash + 1));
+    }
+    const lastSlash = normalizedSeed.lastIndexOf("/");
+    if (lastSlash > firstSlash) {
+      pushCandidate(normalizedSeed.slice(lastSlash + 1));
     }
   }
 
@@ -1127,7 +1144,11 @@ function buildSingleCustomProvider(
     case "openai-completions": {
       const models: Model<"openai-completions">[] = mergedModels.map((m) => {
         const typed = m as CustomModelConfig<"openai-completions">;
-        const compat = mergeCompat(entry.compat, typed.compat);
+        const syntheticDefaults = inferSyntheticOpenAICompat(entry.baseUrl, typed);
+        const compat = mergeCompat(
+          syntheticDefaults,
+          mergeCompat(entry.compat, typed.compat),
+        );
         return {
           ...buildBaseModelFields(providerId, entry.baseUrl, entry.headers, typed),
           api: "openai-completions",
