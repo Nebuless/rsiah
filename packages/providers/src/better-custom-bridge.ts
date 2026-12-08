@@ -237,6 +237,7 @@ export async function upsertCustomProvider(
   piHome: string,
   config: CustomProviderConfig,
   secret?: CustomProviderSecret,
+  options: { readonly createOnly?: boolean } = {},
 ): Promise<CustomProviderConfig> {
   const slug = normalizeCustomSlug(config.slug);
   assertNoSecretFieldsInNonSecretConfig(config, `provider(${slug})`);
@@ -255,6 +256,9 @@ export async function upsertCustomProvider(
       const filtered = existing.providers.filter(
         (item) => normalizeCustomSlug(item.slug) !== slug,
       );
+      if (options.createOnly && filtered.length !== existing.providers.length) {
+        throw new Error(`Provider custom.${slug} already exists; existing configuration was not changed.`);
+      }
       const updated: CustomProvidersFile = {
         version: 1,
         providers: [...filtered, normalizedConfig],

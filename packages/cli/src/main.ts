@@ -2,10 +2,12 @@
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import {
+  isModelProfile,
   BACKGROUND_CONTEXT,
   MODEL_THINKING_LEVELS,
   type HostConversationUpdate,
   type ModelThinkingLevel,
+  type ModelProfileTier,
 } from "@harsi/core";
 import { HarsiTuiApp } from "./app.js";
 import { formatDoctorReport, runDoctor } from "./doctor.js";
@@ -14,6 +16,7 @@ import {
   type LiveHarsiHostOptions,
   type LiveHarsiHostRuntime,
 } from "./live-runtime.js";
+import { MODEL_USAGE, runModelsCommand } from "./model-commands.js";
 import { formatReplayReport, runReplay } from "./replay.js";
 import { ProcessTerminal, type Terminal } from "./tui-adapter.js";
 
@@ -26,6 +29,7 @@ export interface CliRunResult {
 export interface InteractiveCliOptions {
   readonly model?: string;
   readonly role?: string;
+  readonly modelProfile?: ModelProfileTier;
   readonly thinkingLevel?: ModelThinkingLevel;
   readonly piHome?: string;
   readonly workspaceDir?: string;
@@ -49,7 +53,8 @@ export interface CliRunHooks {
 
 export const CLI_USAGE_LINES = [
   "Usage:",
-  "  harsi [-r|--resume] [--model <id>] [--role <name>] [--reasoning <level>] [--pi-home <dir>] [--workspace <dir>] [--no-sandbox] [--prompt <text>] [--print] [--session-db <path>] [--engram-url <url>]",
+  "  harsi [-r|--resume] [--model <id>] [--role <name>] [--profile <small|frontier>] [--reasoning <level>] [--pi-home <dir>] [--workspace <dir>] [--no-sandbox] [--prompt <text>] [--print] [--session-db <path>] [--engram-url <url>]",
+  ...MODEL_USAGE,
   "  harsi doctor [--fix] [--json] [--pi-home <path>] [--no-sandbox] [--engram-url <url>]",
   "  harsi replay <convId> --from <entryId> [--model <alias>] [--role <role>] [--dry-run] [--pi-home <dir>] [--workspace <dir>] [--session-db <path>] [--prompt <text>] [--json]",
 ] as const;
@@ -92,6 +97,7 @@ export function parseInteractiveCliArgs(
 ): ParsedInteractiveCliArgs {
   let model: string | undefined;
   let role: string | undefined;
+  let modelProfile: ModelProfileTier | undefined;
   let thinkingLevel: ModelThinkingLevel | undefined;
   let piHome: string | undefined;
   let workspaceDir: string | undefined;
@@ -157,6 +163,12 @@ export function parseInteractiveCliArgs(
         return { ok: false, stderr: val.stderr };
       }
       role = val.value;
+      if (val.consumedNext) i += 1;
+    } else if (arg === "--profile") {
+      const val = takeValue(arg);
+      if (!val.ok) return { ok: false, stderr: val.stderr };
+      if (!isModelProfile(val.value)) return { ok: false, stderr: "Expected --profile small or frontier\n" };
+      modelProfile = val.value;
       if (val.consumedNext) i += 1;
     } else if (arg === "--reasoning" || arg === "--thinking") {
       const val = takeValue(arg);
@@ -228,6 +240,7 @@ export function parseInteractiveCliArgs(
     ok: true,
     help: false,
     options: {
+      ...(modelProfile !== undefined ? { modelProfile } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(role !== undefined ? { role } : {}),
       ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
@@ -245,6 +258,7 @@ export function parseInteractiveCliArgs(
 
 function toBootOptions(options: InteractiveCliOptions): LiveHarsiHostOptions {
   return {
+    ...(options.modelProfile ? { modelProfile: options.modelProfile } : {}),
     ...(options.model !== undefined ? { model: options.model } : {}),
     ...(options.role !== undefined ? { role: options.role } : {}),
     ...(options.thinkingLevel !== undefined
@@ -636,6 +650,7 @@ export async function runCli(
     };
   }
 
+  if (subcommand === "models") return runModelsCommand(rest);
   if (subcommand === "doctor") {
     return await runDoctorCommand(rest);
   }
