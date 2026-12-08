@@ -189,6 +189,7 @@ describe("createHarsiHostClient.watchTaskGraph production adapter", () => {
         agentId: "sub_1",
         convId: 77,
         role: "scout",
+        model: "custom.crtxi-1/gpt-6.2-sol",
         prompt: "Inspect authentication middleware",
         workspace: "/tmp/harsi-test-nonexistent",
         status: "running" as const,
@@ -210,7 +211,18 @@ describe("createHarsiHostClient.watchTaskGraph production adapter", () => {
       getTask: async () => undefined,
       watchTaskGraph: async () => ({
         start: (cb: (call: unknown, meta: unknown) => void) => {
-          void cb({ kind: "value", value: { tasks: {} } }, {});
+          void cb(
+            {
+              kind: "value",
+              value: {
+                tasks: {
+                  "2690": { id: 2690, kind: "pi.generation", state: { status: "running" } },
+                  "2691": { id: 2691, kind: "harsi.repl.auto_compact_check", state: { status: "running" } },
+                },
+              },
+            },
+            {},
+          );
         },
         stop: async () => {},
       }),
@@ -240,10 +252,15 @@ describe("createHarsiHostClient.watchTaskGraph production adapter", () => {
     const sub = client.watchTaskGraph((snap) => snapshots.push(snap));
     await new Promise((r) => setTimeout(r, 15));
 
+    // Internal pi.generation / harsi.repl.* tasks must NOT leak into the task graph or subagents list
+    expect(snapshots.at(-1)?.nodes.find((n) => n.id === "2690")).toBeUndefined();
+    expect(snapshots.at(-1)?.nodes.find((n) => n.id === "2691")).toBeUndefined();
+
     const initialSub = snapshots.at(-1)?.nodes.find((n) => n.id === "sub_1");
     expect(initialSub).toBeDefined();
     expect(initialSub?.kind).toBe("subagent");
     expect(initialSub?.metadata?.role).toBe("scout");
+    expect(initialSub?.metadata?.model).toBe("custom.crtxi-1/gpt-6.2-sol");
     expect(initialSub?.status).toBe("running");
 
     // Live transition via subscribeSubagents
@@ -251,6 +268,7 @@ describe("createHarsiHostClient.watchTaskGraph production adapter", () => {
       agentId: "sub_2",
       convId: 78,
       role: "reviewer",
+      model: "custom.crtxi-1/gpt-6.2-sol",
       prompt: "Audit SQLite queries",
       workspace: "/tmp/harsi-test-nonexistent",
       status: "running",

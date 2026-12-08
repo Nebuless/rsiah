@@ -958,44 +958,90 @@ export class WorkflowsEngine {
         input: digestInput,
         execute: async () => {
           const harness = this.requireHarness();
-          const res = await runWorkflowAgent<T>({
-            harness,
-            ctx: params.ctx,
-            piHome: this.piHome,
-            repoDir: this.repoDir,
-            ...(this.agentsHome !== undefined ? { agentsHome: this.agentsHome } : {}),
-            defaultCwd: options?.cwd ?? params.cwd,
-            defaultModel: this.defaultModel,
-            workflowResultTool: this.workflowResultTool,
-            sharedState: this.sharedState,
-            prompt,
-            ...(options !== undefined ? { options } : {}),
-            ...(params.parentCeiling !== undefined
-              ? { parentCeiling: params.parentCeiling }
-              : {}),
-            onConversationCreated: (convId) => {
-              params.onChildConversation?.(convId);
-              const roleProfile = this.sharedState.conversationRoles.get(convId);
-              if (roleProfile && this.roles) {
-                this.roles.setConversationRole(convId, roleProfile);
-              }
+          this.subagentSeq += 1;
+          const agentId = `wf_sub_${this.subagentSeq}`;
+          const startedAt = Date.now();
+          const defaultModelLabel = `${this.defaultModel.provider}/${this.defaultModel.modelId}`;
+          const wfEntry: InternalSubagentEntry = {
+            record: {
+              agentId,
+              role: options?.role ?? "scout",
+              model: options?.model ?? defaultModelLabel,
+              prompt,
+              workspace: "inherit",
+              status: "running",
+              createdAt: startedAt,
+              updatedAt: startedAt,
             },
-            onReplConfigure: async (convId, roleProfile: ResolvedRoleProfile) => {
-              if (this.repl) {
-                await this.repl.getSupervisor(convId, options?.cwd ?? params.cwd).configure({
-                  allowedNamespaces: roleProfile.allowedNamespaces,
-                  allowedTools: roleProfile.allowedReplTools,
-                  readOnly: roleProfile.workspaceReadOnly,
-                });
-              }
-            },
-          });
-          return {
-            value: res,
-            childConvId: res.convId,
-            costUsd: res.costUsd,
-            tokensUsed: res.tokensUsed,
           };
+          this.subagents.set(agentId, wfEntry);
+          this.notifySubagentListeners();
+          try {
+            const res = await runWorkflowAgent<T>({
+              harness,
+              ctx: params.ctx,
+              piHome: this.piHome,
+              repoDir: this.repoDir,
+              ...(this.agentsHome !== undefined ? { agentsHome: this.agentsHome } : {}),
+              defaultCwd: options?.cwd ?? params.cwd,
+              defaultModel: this.defaultModel,
+              workflowResultTool: this.workflowResultTool,
+              sharedState: this.sharedState,
+              prompt,
+              ...(options !== undefined ? { options } : {}),
+              ...(params.parentCeiling !== undefined
+                ? { parentCeiling: params.parentCeiling }
+                : {}),
+              onConversationCreated: (convId) => {
+                params.onChildConversation?.(convId);
+                const roleProfile = this.sharedState.conversationRoles.get(convId);
+                if (roleProfile && this.roles) {
+                  this.roles.setConversationRole(convId, roleProfile);
+                }
+                wfEntry.record = {
+                  ...wfEntry.record,
+                  convId,
+                  ...(roleProfile?.model ? { model: roleProfile.model } : {}),
+                  updatedAt: Date.now(),
+                };
+                this.notifySubagentListeners();
+              },
+              onReplConfigure: async (convId, roleProfile: ResolvedRoleProfile) => {
+                if (this.repl) {
+                  await this.repl.getSupervisor(convId, options?.cwd ?? params.cwd).configure({
+                    allowedNamespaces: roleProfile.allowedNamespaces,
+                    allowedTools: roleProfile.allowedReplTools,
+                    readOnly: roleProfile.workspaceReadOnly,
+                  });
+                }
+              },
+            });
+            wfEntry.record = {
+              ...wfEntry.record,
+              convId: res.convId,
+              status: "completed",
+              output: res.text,
+              costUsd: res.costUsd,
+              tokensUsed: res.tokensUsed,
+              updatedAt: Date.now(),
+            };
+            this.notifySubagentListeners();
+            return {
+              value: res,
+              childConvId: res.convId,
+              costUsd: res.costUsd,
+              tokensUsed: res.tokensUsed,
+            };
+          } catch (err) {
+            wfEntry.record = {
+              ...wfEntry.record,
+              status: "failed",
+              error: err instanceof Error ? err.message : String(err),
+              updatedAt: Date.now(),
+            };
+            this.notifySubagentListeners();
+            throw err;
+          }
         },
       });
       assertBudgetAfterStep(stepKey);
@@ -1694,9 +1740,14 @@ export class WorkflowsEngine {
               ? { existingConvId: toConvId(entry.record.convId) }
               : {}),
             onConversationCreated: (convId) => {
-              entry.record = { ...entry.record, convId };
-              this.notifySubagentListeners();
               const roleProfile = this.sharedState.conversationRoles.get(convId);
+              entry.record = {
+                ...entry.record,
+                convId,
+                ...(roleProfile?.model ? { model: roleProfile.model } : {}),
+                updatedAt: Date.now(),
+              };
+              this.notifySubagentListeners();
               if (roleProfile && this.roles) {
                 this.roles.setConversationRole(convId, roleProfile);
               }
@@ -1763,6 +1814,7 @@ export class WorkflowsEngine {
           record: {
             agentId,
             role: args.role,
+            model: `${this.defaultModel.provider}/${this.defaultModel.modelId}`,
             prompt: args.prompt,
             workspace: args.workspace ?? "inherit",
             status: "running",

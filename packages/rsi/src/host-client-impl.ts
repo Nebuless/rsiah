@@ -785,6 +785,7 @@ export function createHarsiHostClient(
         metadata: {
           agentId: sub.agentId,
           role: sub.role,
+          ...(sub.model !== undefined ? { model: sub.model } : {}),
           workspace: sub.workspace,
           prompt: sub.prompt,
           ...(sub.convId !== undefined ? { convId: sub.convId } : {}),
@@ -859,6 +860,7 @@ export function createHarsiHostClient(
         { readonly label: string; readonly startedAt: number }
       >();
       const settledRefineNodes = new Map<string, HostTaskGraphNode>();
+      const taskStartedAt = new Map<string, number>();
 
       const resolveCheckpointMetadata = (
         stepKey: string,
@@ -937,8 +939,22 @@ export function createHarsiHostClient(
         const nodes: HostTaskGraphNode[] = [];
 
         for (const taskRec of Object.values(call.value.tasks)) {
+          // Skip internal Pi Durable / REPL housekeeping tasks (e.g. pi.generation,
+          // pi.tool, pi.conversation, pi.compaction, harsi.repl.auto_compact_check)
+          // so the main conversation's own generation never masquerades as a subagent.
+          if (
+            taskRec.kind.startsWith("pi.") ||
+            taskRec.kind.startsWith("harsi.repl.")
+          ) {
+            continue;
+          }
+
           const id = String(taskRec.id);
           activeIds.add(id);
+          const startedAt = taskStartedAt.get(id) ?? now;
+          if (!taskStartedAt.has(id)) {
+            taskStartedAt.set(id, startedAt);
+          }
           const checkpointKey = extractCheckpointSignalKey(taskRec.state);
           const status = mapTaskGraphStatus(taskRec.state);
 
@@ -947,14 +963,14 @@ export function createHarsiHostClient(
               const prev = liveRefineTasks.get(id);
               settledRefineNodes.set(id, {
                 id,
-                kind: "subagent",
+                kind: "workflow",
                 label: taskRec.kind,
                 status,
-                startedAt: prev?.startedAt ?? now,
+                startedAt: prev?.startedAt ?? startedAt,
               });
               liveRefineTasks.delete(id);
             } else if (!liveRefineTasks.has(id)) {
-              liveRefineTasks.set(id, { label: taskRec.kind, startedAt: now });
+              liveRefineTasks.set(id, { label: taskRec.kind, startedAt });
             }
           }
 
@@ -965,7 +981,7 @@ export function createHarsiHostClient(
               kind: "checkpoint",
               label: cpMeta.label ?? taskRec.kind,
               status: "waiting_checkpoint",
-              startedAt: now,
+              startedAt,
               metadata: {
                 runId: cpMeta.runId,
                 stepKey: cpMeta.stepKey,
@@ -974,12 +990,16 @@ export function createHarsiHostClient(
               },
             });
           } else {
+            const kind: HostTaskGraphNode["kind"] =
+              taskRec.kind.includes("workflow") || taskRec.kind === REFINE_PLAN_TASK_KIND
+                ? "workflow"
+                : "subagent";
             nodes.push({
               id,
-              kind: taskRec.kind.includes("workflow") ? "workflow" : "subagent",
+              kind,
               label: taskRec.kind,
               status,
-              startedAt: now,
+              startedAt,
             });
           }
         }
@@ -1048,7 +1068,7 @@ export function createHarsiHostClient(
             }
             settledRefineNodes.set(id, {
               id,
-              kind: "subagent",
+              kind: "workflow",
               label: meta.label,
               status: terminalStatus,
               startedAt: meta.startedAt,

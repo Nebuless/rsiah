@@ -313,6 +313,7 @@ export interface SubagentRecord {
   readonly agentId: string;
   readonly convId?: ConversationId | string;
   readonly role: string;
+  readonly model?: string;
   readonly prompt: string;
   readonly workspace: "inherit" | "share" | "branch";
   readonly worktreePath?: string;
