@@ -196,9 +196,14 @@ export function guardToolPath(
       const tier3Files = new Set<string>([
         "prompt/core.md",
         "workflows/rsi-optimize.ts",
-        ...(configuredGatePaths ?? []).map((p) =>
-          p.replace(/\\/g, "/").replace(/^\.\//, ""),
-        ),
+        ...(configuredGatePaths ?? [])
+          .map((p) => {
+            const posix = path.posix
+              .normalize(p.replace(/\\/g, "/"))
+              .replace(/^\/+/, "");
+            return posix === "." ? "" : posix;
+          })
+          .filter((p) => p.length > 0 && !p.startsWith("..")),
       ]);
 
       if (
@@ -218,17 +223,10 @@ export function guardToolPath(
   }
 
   if (!isSubpathOrEqual(resolvedTarget, realWorkspace)) {
-    if (action !== "read") {
-      return {
-        allowed: false,
-        code: "OUTSIDE_WORKSPACE",
-        reason: `Cannot ${action} path outside workspace: '${targetPath}'`,
-      };
-    }
     return {
       allowed: false,
       code: "OUTSIDE_WORKSPACE",
-      reason: `Path '${targetPath}' resolves outside allowed workspace`,
+      reason: `Cannot ${action} path outside allowed workspace: '${targetPath}'`,
     };
   }
 
@@ -329,7 +327,7 @@ export function guardToolCommand(
 
   if (
     role !== "optimizer" &&
-    /(?:^|\s|\/)harness\/sim(?:\/|\s|$)/i.test(command)
+    /(?:^|[\s/"'=])harness\/sim(?:[/"'\s;|&)]|$)/i.test(command)
   ) {
     return {
       allowed: false,
