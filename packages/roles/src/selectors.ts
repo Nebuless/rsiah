@@ -129,27 +129,28 @@ export function deriveReplPermissions(
     : maxNamespaces;
 
   const allowedNamespaces = evaluateCapabilitySelectors(namespaceSelectors, effectiveCeiling);
-  const allowedReplTools: string[] = [];
+  const allowedReplToolSet = new Set<string>();
 
   if (allowedNamespaces.includes("fs")) {
     for (const toolName of allowedTools) {
       const replName = FS_TOOL_TO_REPL[toolName];
       if (replName) {
-        allowedReplTools.push(replName);
+        allowedReplToolSet.add(replName);
       }
     }
   }
   if (allowedNamespaces.includes("sh") && hasBash) {
-    allowedReplTools.push("sh.run", "sh.spawn_bg");
+    allowedReplToolSet.add("sh.run");
+    allowedReplToolSet.add("sh.spawn_bg");
   }
   for (const ns of allowedNamespaces) {
     if (ns !== "fs" && ns !== "sh") {
-      allowedReplTools.push(`${ns}.*`);
+      allowedReplToolSet.add(`${ns}.*`);
     }
   }
 
   return {
     allowedNamespaces,
-    allowedReplTools,
+    allowedReplTools: [...allowedReplToolSet],
   };
 }

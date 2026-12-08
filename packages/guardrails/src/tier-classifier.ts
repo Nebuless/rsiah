@@ -39,7 +39,7 @@ function normalizeRelPath(rawPath: string): {
   if (rawPath.includes("\0")) {
     return { valid: false, normalized: rawPath, reason: "Null byte in path" };
   }
-  const unix = rawPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  const unix = rawPath.replace(/\\/g, "/");
   if (unix.startsWith("/") || /^[A-Za-z]:/.test(unix)) {
     return {
       valid: false,
@@ -47,15 +47,28 @@ function normalizeRelPath(rawPath: string): {
       reason: `Absolute path is forbidden in harness diff: '${rawPath}'`,
     };
   }
-  const segments = unix.split("/");
-  if (segments.some((seg) => seg === "..")) {
+  const segments: string[] = [];
+  for (const seg of unix.split("/")) {
+    if (seg === "" || seg === ".") {
+      continue;
+    }
+    if (seg === "..") {
+      return {
+        valid: false,
+        normalized: unix,
+        reason: `Path traversal ('..') is forbidden in harness diff: '${rawPath}'`,
+      };
+    }
+    segments.push(seg);
+  }
+  if (segments.length === 0) {
     return {
       valid: false,
-      normalized: unix,
-      reason: `Path traversal ('..') is forbidden in harness diff: '${rawPath}'`,
+      normalized: rawPath,
+      reason: `Empty or root-relative path is forbidden in harness diff: '${rawPath}'`,
     };
   }
-  return { valid: true, normalized: unix };
+  return { valid: true, normalized: segments.join("/") };
 }
 
 function isHardRejectedPath(
@@ -156,26 +169,12 @@ function classifyRoleMarkdownEntry(
       };
     }
 
-    const prevNorm = JSON.stringify(prevParsed.frontmatter);
-    const nextNorm = JSON.stringify(nextParsed.frontmatter);
-    if (
-      prevParsed.frontmatterRaw !== nextParsed.frontmatterRaw &&
-      prevNorm !== nextNorm
-    ) {
-      return {
-        path: normalizedPath,
-        tier: 2,
-        allowed: true,
-        reason: "Role YAML frontmatter modified (Tier 2)",
-      };
-    }
-
     if (prevParsed.frontmatterRaw !== nextParsed.frontmatterRaw) {
       return {
         path: normalizedPath,
         tier: 2,
         allowed: true,
-        reason: "Role YAML frontmatter text modified (Tier 2)",
+        reason: "Role YAML frontmatter modified (Tier 2)",
       };
     }
 
@@ -319,11 +318,13 @@ function classifySingleEntry(
 export function classifyHarnessDiff(
   diff: HarnessDiffInput,
 ): HarnessDiffClassification {
-  const configuredGateSet = new Set(
-    (diff.configuredGatePaths ?? []).map((p) =>
-      p.replace(/\\/g, "/").replace(/^\.\//, ""),
-    ),
-  );
+  const configuredGateSet = new Set<string>();
+  for (const rawGatePath of diff.configuredGatePaths ?? []) {
+    const gateCheck = normalizeRelPath(rawGatePath);
+    if (gateCheck.valid) {
+      configuredGateSet.add(gateCheck.normalized);
+    }
+  }
 
   if (diff.entries.length === 0) {
     return {
