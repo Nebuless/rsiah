@@ -343,18 +343,6 @@ function sumUsageUsd(usage: UsageState): number {
   return total;
 }
 
-function sumUsageTokens(usage: UsageState): number {
-  let total = 0;
-  for (const item of Object.values(usage.models)) {
-    if (typeof item.totalTokens === "number" && Number.isFinite(item.totalTokens)) {
-      total += item.totalTokens;
-    } else {
-      total += (item.input ?? 0) + (item.output ?? 0);
-    }
-  }
-  return total;
-}
-
 function summarizeThinkingText(raw: string, maxChars = 96): string | undefined {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -568,12 +556,10 @@ export function createHarsiHostClient(
     }
     const sandboxMode: "enforced" | "disabled" = cachedSandboxMode;
     const preview = await previewContext(activeConvId);
-    const usageTokens = sumUsageTokens(usage);
-    const contextTokens = Math.max(
-      preview.totalTokens,
-      latestTurnContextTokens,
-      usageTokens,
-    );
+    const contextTokens =
+      latestTurnContextTokens > 0
+        ? latestTurnContextTokens
+        : preview.totalTokens;
 
     return {
       role: activeRole?.name ?? "developer",
@@ -685,16 +671,22 @@ export function createHarsiHostClient(
 
         let observedTokens = extractMessageTokens(genMsg);
         if (observedTokens === 0) {
-          for (let i = orderedEntries.length - 1; i >= 0; i -= 1) {
-            const msgTokens = extractMessageTokens(orderedEntries[i]?.model?.[0]);
-            if (msgTokens > 0) {
-              observedTokens = msgTokens;
-              break;
+          for (let i = orderedEntries.length - 1; i >= 0 && observedTokens === 0; i -= 1) {
+            const msgs = orderedEntries[i]?.model;
+            if (!Array.isArray(msgs)) {
+              continue;
+            }
+            for (let j = msgs.length - 1; j >= 0; j -= 1) {
+              const msgTokens = extractMessageTokens(msgs[j]);
+              if (msgTokens > 0) {
+                observedTokens = msgTokens;
+                break;
+              }
             }
           }
         }
-        if (observedTokens > 0) {
-          latestTurnContextTokens = Math.max(latestTurnContextTokens, observedTokens);
+        if (convId === activeConvId) {
+          latestTurnContextTokens = observedTokens;
         }
 
         const isWorking =

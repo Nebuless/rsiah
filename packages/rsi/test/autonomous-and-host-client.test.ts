@@ -474,4 +474,108 @@ describe("createHarsiHostClient() Section 10 Contract", () => {
       await workflows.close();
     }
   });
+
+  it("reports per-turn live contextTokens instead of cumulative harness usage and resets on new session", async () => {
+    const piHome = await makeTempDir("harsi-ctx-home-");
+    const repoDir = await makeTempDir("harsi-ctx-repo-");
+    await bootstrapHarsiHome(piHome);
+    await initGitRepo(repoDir);
+    const pin = await pinTier3Digests(path.join(piHome, "harness"));
+
+    const faux = fauxProvider({
+      models: [{ id: "faux-sonnet", name: "Faux Sonnet" }],
+    });
+    const models = createModels();
+    models.setProvider(faux.provider);
+
+    // Three turns with substantial text so cumulative harness usage >> single-turn context
+    const longReply = "alpha beta gamma delta ".repeat(200);
+    faux.setResponses([
+      fauxAssistantMessage([fauxText(`Turn 1: ${longReply}`)]),
+      fauxAssistantMessage([fauxText(`Turn 2: ${longReply}`)]),
+      fauxAssistantMessage([fauxText(`Turn 3: ${longReply}`)]),
+    ]);
+
+    const rolesResolver = createRolesResolver({ piHome, repoDir });
+    const simStore = new SimStore(piHome);
+    const canary = new CanaryMonitor({ piHome, simStore, tier3Pin: pin });
+    const registry = createRegistry();
+    registry.install(rolesResolver.extension);
+
+    const { harness, storage } = await openSqliteHarness(
+      path.join(piHome, "ctx-tokens.sqlite"),
+      {
+        models,
+        registry,
+        env: async (target) =>
+          new NodeExecutionEnv({ cwd: target.cwd ?? repoDir }),
+        settings: { extensions: [rolesResolver.extension] },
+      },
+      BACKGROUND_CONTEXT,
+    );
+
+    try {
+      const root = await harness.root(BACKGROUND_CONTEXT);
+      await root.configure(
+        {
+          model: { provider: faux.provider.id, modelId: "faux-sonnet" },
+          cwd: repoDir,
+        },
+        BACKGROUND_CONTEXT,
+      );
+
+      const client = createHarsiHostClient({
+        piHome,
+        workspaceDir: repoDir,
+        harness,
+        roles: rolesResolver,
+        simStore,
+        canary,
+        activeConversationId: root.id,
+      });
+
+      let latestSnap: { contextTokens: number } = { contextTokens: 0 };
+      const statusWatch = client.watchStatus((s) => {
+        latestSnap = s;
+      });
+      latestSnap = statusWatch.value;
+      const convWatch = client.watchConversation(root.id, () => undefined);
+
+      try {
+        await client.submitPrompt("First");
+        await harness.waitForIdle(BACKGROUND_CONTEXT);
+        await client.submitPrompt("Second");
+        await harness.waitForIdle(BACKGROUND_CONTEXT);
+        await client.submitPrompt("Third");
+        await harness.waitForIdle(BACKGROUND_CONTEXT);
+
+        // Give the conversation & status watchers a tick to flush
+        await new Promise((resolve) => setTimeout(resolve, 60));
+
+        // Trigger a fresh status emission via switchRole to inspect buildStatusSnapshot
+        await client.switchRole("developer");
+        const cumulativeUsage = await harness.usage(BACKGROUND_CONTEXT);
+        const cumulativeTokens = Object.values(cumulativeUsage.models).reduce(
+          (sum, item) => sum + (item.totalTokens ?? (item.input ?? 0) + (item.output ?? 0)),
+          0,
+        );
+        expect(cumulativeTokens).toBeGreaterThan(0);
+        // Single-turn context must be strictly less than 3-turn cumulative usage
+        expect(latestSnap.contextTokens).toBeGreaterThan(0);
+        expect(latestSnap.contextTokens).toBeLessThan(cumulativeTokens);
+
+        // Starting a fresh session resets contextTokens to the system prompt baseline (not cumulative)
+        const created = await client.createNewSession!();
+        const freshPreview = await client.previewContext(created.conversationId);
+        expect(latestSnap.contextTokens).toBe(freshPreview.totalTokens);
+        expect(latestSnap.contextTokens).toBeLessThan(cumulativeTokens);
+      } finally {
+        await convWatch.stop();
+        await statusWatch.stop();
+      }
+    } finally {
+      await harness.close(BACKGROUND_CONTEXT);
+      await storage.close(BACKGROUND_CONTEXT);
+    }
+  });
 });
