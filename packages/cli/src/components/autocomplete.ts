@@ -1,3 +1,4 @@
+import { BUILTIN_SLASH_COMMANDS } from "../commands/parser.js";
 import { BUILTIN_THEME_NAMES } from "../theme/defaults.js";
 import type { AutocompleteIndex } from "@harsi/core";
 import type { TuiSlotRegistry } from "../slots/registry.js";
@@ -50,7 +51,7 @@ interface IndexedEntry {
   readonly description?: string;
 }
 
-const DEFAULT_MAX_RESULTS = 12;
+const DEFAULT_MAX_RESULTS = 60;
 
 const DEFAULT_FALLBACK_MODELS: readonly string[] = [
   "claude-sonnet-4",
@@ -63,6 +64,11 @@ const DEFAULT_FALLBACK_MODELS: readonly string[] = [
 const HARNESS_SUBCOMMAND_ARGS: readonly { readonly value: string; readonly description: string }[] = [
   { value: "diff", description: "[arg] Inspect uncommitted harness diff" },
   { value: "undo", description: "[arg] Undo last harness edit" },
+];
+
+const QUEUE_SUBCOMMAND_ARGS: readonly { readonly value: string; readonly description: string }[] = [
+  { value: "list", description: "[arg] Show queued follow-up prompts" },
+  { value: "clear", description: "[arg] Withdraw all queued prompts" },
 ];
 
 const SKILLS_SUBCOMMAND_ARGS: readonly { readonly value: string; readonly description: string }[] = [
@@ -316,19 +322,33 @@ export class AutocompleteEngine implements AutocompleteProvider {
     const slash: IndexedEntry[] = [];
     const seenSlash = new Set<string>();
 
-    for (const rawCmd of ["/editor", ...this.index.commands, "/undo", "/themes", "/theme", "/help", "/copy", "/export"]) {
+    const builtinDescriptions = new Map<string, string>(
+      BUILTIN_SLASH_COMMANDS.filter((def) => def.name !== "/skill:<slug>").map((def) => [
+        def.name,
+        def.description,
+      ]),
+    );
+    const builtinCommandNames = BUILTIN_SLASH_COMMANDS.filter(
+      (def) => def.name !== "/skill:<slug>",
+    ).map((def) => def.name);
+
+    const commandSources =
+      this.index.commands.length > 0 ? this.index.commands : builtinCommandNames;
+
+    for (const rawCmd of commandSources) {
       const normalized = rawCmd.startsWith("/") ? rawCmd : `/${rawCmd}`;
       if (seenSlash.has(normalized)) {
         continue;
       }
       seenSlash.add(normalized);
+      const desc = builtinDescriptions.get(normalized);
       slash.push(
         buildIndexedEntry(
           normalized,
           "cmd",
           "cmd",
           normalized,
-          formatBadgeDescription("cmd"),
+          formatBadgeDescription("cmd", desc),
         ),
       );
     }
@@ -684,6 +704,16 @@ export class AutocompleteEngine implements AutocompleteProvider {
           ? { items, prefix: argPrefix, tokenStartCol, kind: "argument" }
           : null;
       }
+    }
+
+    if (cmdToken === "/queue" && tokens.length === 1) {
+      const queueEntries = QUEUE_SUBCOMMAND_ARGS.map((item) =>
+        buildIndexedEntry(item.value, "arg", "arg", item.value, item.description),
+      );
+      const items = this.searchEntries(queueEntries, argPrefix, limit);
+      return items.length > 0
+        ? { items, prefix: argPrefix, tokenStartCol, kind: "argument" }
+        : null;
     }
 
     if (cmdToken === "/harness") {

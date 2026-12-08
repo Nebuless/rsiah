@@ -237,6 +237,29 @@ export class TelemetryRailComponent implements Component {
       lines.push(frame(styleVar(this.theme, "dim", "⚑ 0 ckpt pending")));
     }
 
+    const subagents = this.taskGraph.nodes.filter((n) => n.kind === "subagent");
+    if (subagents.length > 0) {
+      lines.push(blank());
+      const activeSubs = subagents.filter((n) => n.status === "running" || n.status === "pending").length;
+      lines.push(sectionHeader(`SUBAGENTS (${activeSubs}/${subagents.length})`));
+      for (const sub of subagents.slice(0, 5)) {
+        const icon =
+          sub.status === "running" || sub.status === "pending"
+            ? styleVar(this.theme, "accent", "▶")
+            : sub.status === "completed"
+              ? styleVar(this.theme, "ok", "✓")
+              : sub.status === "failed"
+                ? styleVar(this.theme, "err", "✕")
+                : styleVar(this.theme, "warn", "■");
+        const maxLabel = Math.max(4, innerWidth - 2);
+        const label = truncateToWidth(sub.label, maxLabel, "…");
+        lines.push(frame(`${icon} ${styleVar(this.theme, "text", label)}`));
+      }
+      if (subagents.length > 5) {
+        lines.push(frame(styleVar(this.theme, "dim", `+${subagents.length - 5} more · /agents`)));
+      }
+    }
+
     lines.push(blank());
 
     // SKILLS

@@ -25,10 +25,12 @@ import {
   MODEL_THINKING_LEVELS,
   type ModelProfileTier,
   type ModelThinkingLevel,
+  type QueuedPromptSummary,
   RsiSessionHarnessDoc,
   type SimRecordSummary,
   type ShellEscapeResult,
   type SkillManagementCommand,
+  type SubmitPromptOptions,
   type UsageState,
   Watch,
   type WatchHandle,
@@ -122,17 +124,38 @@ function defaultAutocompleteCommands(): readonly string[] {
     "/undo",
     "/clear",
     "/sessions",
+    "/agents",
+    "/subagents",
+    "/workflow",
+    "/workflows",
+    "/wf",
+    "/steer",
+    "/queue",
+    "/model",
+    "/reasoning",
+    "/role",
+    "/skills",
+    "/custom-provider",
+    "/themes",
+    "/theme",
+    "/help",
+    "/editor",
+    "/copy",
+    "/export",
     "/goal",
     "/heartbeat",
     "/autonomous",
+    "/refine",
     "/harness diff",
     "/harness undo",
     "/rsi pause",
     "/rsi resume",
-    "/role",
-    "/model",
-    "/reasoning",
+    "/preview-context",
     "/context",
+    "/sim",
+    "/doctor",
+    "/login",
+    "/logout",
   ];
 }
 
@@ -482,6 +505,16 @@ export function createHarsiHostClient(
   let activeConvId: ConversationId =
     options.activeConversationId ?? (1 as ConversationId);
   let activeModel = options.initialModel ?? "default";
+  let queuedSeq = 0;
+  const queuedSubmissions = new Map<
+    string,
+    {
+      readonly id: string;
+      readonly text: string;
+      readonly queuedAt: number;
+      readonly abort: () => Promise<void>;
+    }
+  >();
   const activeModelProfile: ModelProfileTier =
     options.initialModelProfile ?? "frontier";
   let activeThinkingLevel: ModelThinkingLevel =
@@ -574,6 +607,7 @@ export function createHarsiHostClient(
       contextTokens,
       diagnostics: options.canary.isRsiPaused() ? ["RSI paused"] : [],
       modifiedFiles: await getModifiedFiles(),
+      queuedPromptCount: queuedSubmissions.size,
     };
   };
 
@@ -735,14 +769,45 @@ export function createHarsiHostClient(
   const watchTaskGraph = (
     onUpdate: (graph: HostTaskGraphSnapshot) => void,
   ): WatchHandle<HostTaskGraphSnapshot> => {
-    const initial: HostTaskGraphSnapshot = { nodes: [] };
+    const buildSubagentNodes = (): HostTaskGraphNode[] => {
+      const records = options.workflows?.listSubagents?.() ?? [];
+      return records.map((sub) => ({
+        id: sub.agentId,
+        kind: "subagent" as const,
+        label: `${sub.role} (${sub.agentId})`,
+        status: sub.status,
+        startedAt: sub.createdAt,
+        ...(sub.status === "completed" ||
+        sub.status === "failed" ||
+        sub.status === "stopped"
+          ? { finishedAt: sub.updatedAt }
+          : {}),
+        metadata: {
+          agentId: sub.agentId,
+          role: sub.role,
+          workspace: sub.workspace,
+          prompt: sub.prompt,
+          ...(sub.convId !== undefined ? { convId: sub.convId } : {}),
+          ...(sub.error !== undefined ? { error: sub.error } : {}),
+          ...(sub.output !== undefined ? { output: sub.output } : {}),
+        },
+      }));
+    };
+
+    const initial: HostTaskGraphSnapshot = { nodes: buildSubagentNodes() };
     let stopped = false;
     let rawWatch: WatchHandle<unknown> | null = null;
+    let unsubSubagents: (() => void) | null = null;
+    let lastTaskNodes: HostTaskGraphNode[] = [];
 
     const watch = new Watch<HostTaskGraphSnapshot>(
       initial,
       () => {
         stopped = true;
+        if (unsubSubagents) {
+          unsubSubagents();
+          unsubSubagents = null;
+        }
         if (rawWatch) {
           void rawWatch.stop();
           rawWatch = null;
@@ -751,11 +816,36 @@ export function createHarsiHostClient(
       () => undefined,
     );
 
+    const emitMerged = (emitCtx: Context): void => {
+      if (stopped) {
+        return;
+      }
+      const subNodes = buildSubagentNodes();
+      const seenIds = new Set(lastTaskNodes.map((n) => n.id));
+      const nodes: HostTaskGraphNode[] = [
+        ...lastTaskNodes,
+        ...subNodes.filter((n) => !seenIds.has(n.id)),
+      ];
+      watch.advance(
+        { kind: "value", value: { nodes }, ops: [], retired: false },
+        emitCtx,
+      );
+    };
+
     watch.start(async (call) => {
       if (call.kind === "value") {
         onUpdate(call.value);
       }
     });
+
+    if (options.workflows?.subscribeSubagents) {
+      unsubSubagents = options.workflows.subscribeSubagents(() => {
+        emitMerged(ctx);
+      });
+    }
+    if (initial.nodes.length > 0) {
+      emitMerged(ctx);
+    }
 
     void (async () => {
       const graphWatch = await options.harness.watchTaskGraph(ctx);
@@ -982,11 +1072,8 @@ export function createHarsiHostClient(
           }
         }
 
-        const snap: HostTaskGraphSnapshot = { nodes };
-        watch.advance(
-          { kind: "value", value: snap, ops: [], retired: false },
-          callCtx,
-        );
+        lastTaskNodes = nodes;
+        emitMerged(callCtx);
       });
     })();
 
@@ -1097,7 +1184,10 @@ export function createHarsiHostClient(
     return result;
   };
 
-  const submitPrompt = async (rawInput: string): Promise<void> => {
+  const submitPrompt = async (
+    rawInput: string,
+    submitOptions?: SubmitPromptOptions,
+  ): Promise<void> => {
     const trimmed = rawInput.trim();
     if (!trimmed) {
       return;
@@ -1158,6 +1248,16 @@ export function createHarsiHostClient(
       return;
     }
 
+    const mode = submitOptions?.mode ?? "auto";
+    if (mode === "steer") {
+      await steerActiveRun(trimmed);
+      return;
+    }
+    if (mode === "queue") {
+      await queuePrompt(trimmed);
+      return;
+    }
+
     const conv = await options.harness.conversation(activeConvId, ctx);
     if (!conv) {
       throw new Error(`Active conversation '${String(activeConvId)}' not found`);
@@ -1166,10 +1266,91 @@ export function createHarsiHostClient(
       {
         type: "input",
         content: [{ type: "text", text: trimmed }],
+        whenBusy: "followUp",
       },
       ctx,
     );
     await emitStatus();
+  };
+
+  const steerActiveRun = async (message: string): Promise<void> => {
+    const trimmed = message.trim();
+    if (!trimmed) {
+      throw new Error("Steer message cannot be empty.");
+    }
+    const conv = await options.harness.conversation(activeConvId, ctx);
+    if (!conv) {
+      throw new Error(`Active conversation '${String(activeConvId)}' not found`);
+    }
+    await conv.submit(
+      {
+        type: "input",
+        content: [{ type: "text", text: trimmed }],
+        whenBusy: "steer",
+      },
+      ctx,
+    );
+    await emitStatus();
+  };
+
+  const queuePrompt = async (
+    message: string,
+  ): Promise<{ readonly id: string; readonly position: number }> => {
+    const trimmed = message.trim();
+    if (!trimmed) {
+      throw new Error("Queued prompt cannot be empty.");
+    }
+    const conv = await options.harness.conversation(activeConvId, ctx);
+    if (!conv) {
+      throw new Error(`Active conversation '${String(activeConvId)}' not found`);
+    }
+    const submission = await conv.submit(
+      {
+        type: "input",
+        content: [{ type: "text", text: trimmed }],
+        whenBusy: "followUp",
+        onAbort: "withdraw",
+      },
+      ctx,
+    );
+    queuedSeq += 1;
+    const id = `q_${queuedSeq}`;
+    queuedSubmissions.set(id, {
+      id,
+      text: trimmed,
+      queuedAt: Date.now(),
+      abort: async () => {
+        await submission.abort(ctx).catch(() => undefined);
+      },
+    });
+    const position = queuedSubmissions.size;
+    // Automatically prune from the pending queue once the submission settles
+    void submission
+      .wait(ctx)
+      .catch(() => undefined)
+      .finally(() => {
+        if (queuedSubmissions.delete(id)) {
+          void emitStatus().catch(() => undefined);
+        }
+      });
+    await emitStatus();
+    return { id, position };
+  };
+
+  const listQueuedPrompts = (): readonly QueuedPromptSummary[] => {
+    return [...queuedSubmissions.values()].map(({ id, text, queuedAt }) => ({
+      id,
+      text,
+      queuedAt,
+    }));
+  };
+
+  const clearQueuedPrompts = async (): Promise<number> => {
+    const pending = [...queuedSubmissions.values()];
+    queuedSubmissions.clear();
+    await Promise.all(pending.map((item) => item.abort()));
+    await emitStatus();
+    return pending.length;
   };
 
   const listSessions = async (): Promise<readonly HostSessionSummary[]> => {
@@ -1348,8 +1529,21 @@ export function createHarsiHostClient(
     await emitStatus();
   };
 
+  const resolveSubagentConvId = (id: string): ConversationId | undefined => {
+    const managed = options.workflows?.getSubagent?.(id);
+    if (managed?.convId !== undefined) {
+      return Number(managed.convId) as ConversationId;
+    }
+    const parsed = Number(id);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed as ConversationId;
+    }
+    return undefined;
+  };
+
   const steerSubagent = async (id: string, msg: string): Promise<void> => {
-    const conv = await options.harness.conversation(Number(id) as ConversationId, ctx);
+    const convId = resolveSubagentConvId(id);
+    const conv = convId !== undefined ? await options.harness.conversation(convId, ctx) : null;
     if (!conv) {
       throw new Error(`Subagent conversation '${id}' not found`);
     }
@@ -1357,20 +1551,23 @@ export function createHarsiHostClient(
       {
         type: "input",
         content: [{ type: "text", text: msg }],
+        whenBusy: "steer",
       },
       ctx,
     );
   };
 
   const stopSubagent = async (id: string): Promise<void> => {
-    const conv = await options.harness.conversation(Number(id) as ConversationId, ctx);
+    const convId = resolveSubagentConvId(id);
+    const conv = convId !== undefined ? await options.harness.conversation(convId, ctx) : null;
     if (conv) {
       await conv.abort(ctx);
     }
   };
 
   const retrySubagent = async (id: string): Promise<void> => {
-    const conv = await options.harness.conversation(Number(id) as ConversationId, ctx);
+    const convId = resolveSubagentConvId(id);
+    const conv = convId !== undefined ? await options.harness.conversation(convId, ctx) : null;
     if (!conv) {
       throw new Error(`Subagent conversation '${id}' not found`);
     }
@@ -1378,6 +1575,7 @@ export function createHarsiHostClient(
       {
         type: "input",
         content: [{ type: "text", text: "Retry previous step." }],
+        whenBusy: "followUp",
       },
       ctx,
     );
@@ -1653,6 +1851,10 @@ export function createHarsiHostClient(
     watchTaskGraph,
     watchStatus,
     submitPrompt,
+    steerActiveRun,
+    queuePrompt,
+    listQueuedPrompts,
+    clearQueuedPrompts,
     runShellEscape,
     abortActiveRun,
     switchModel,

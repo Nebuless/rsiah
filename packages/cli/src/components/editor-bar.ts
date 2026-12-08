@@ -46,6 +46,8 @@ export interface EditorBarDockState {
   readonly checkpointCount: number;
   readonly railExpanded: boolean;
   readonly thinkingLevel?: ModelThinkingLevel;
+  readonly queuedPromptCount?: number;
+  readonly isWorking?: boolean;
 }
 
 const DEFAULT_MAX_VISIBLE_SUGGESTIONS = 6;
@@ -508,6 +510,16 @@ export class EditorBar implements Component, Focusable {
       leftPills.push(stylePill(this.theme, "accent", "! shell · 0 tokens"));
     }
 
+    if ((this.dockState.queuedPromptCount ?? 0) > 0) {
+      leftPills.push(
+        stylePill(
+          this.theme,
+          "warn",
+          `[queue ${this.dockState.queuedPromptCount}]`,
+        ),
+      );
+    }
+
     if (stageCount >= 2) {
       leftPills.push(
         this.theme.fg("badgeFrontier", `Pipeline: ${stageCount} stages`, {
@@ -555,7 +567,9 @@ export class EditorBar implements Component, Focusable {
     const railAction = this.dockState.railExpanded
       ? `${styleVar(this.theme, "accent", "^B")} ${styleVar(this.theme, "muted", "Hide Rail ◂")}`
       : `${styleVar(this.theme, "accent", "^B")} ${styleVar(this.theme, "muted", "Rail ▸")}`;
-    const enterHint = styleVar(this.theme, "dim", "Enter ↵");
+    const enterHint = this.dockState.isWorking
+      ? styleVar(this.theme, "warn", "Enter queue · /steer")
+      : styleVar(this.theme, "dim", "Enter ↵");
 
     const rightCandidates = [`${railAction}  ${enterHint}`, railAction, ""];
     let rightText = rightCandidates[0] ?? "";

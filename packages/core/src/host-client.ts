@@ -27,6 +27,7 @@ export interface HostStatusSnapshot {
   readonly contextTokens: number;
   readonly diagnostics: readonly string[];
   readonly modifiedFiles?: readonly HostModifiedFile[];
+  readonly queuedPromptCount?: number;
 }
 
 export interface HostTaskGraphNode {
@@ -140,6 +141,22 @@ export interface UndoTurnResult {
   forkedFromEntryId?: number;
 }
 
+export interface SubmitPromptOptions {
+  /**
+   * Delivery mode when the active conversation is busy:
+   * - `"auto"` (default): deliver immediately when idle, queue as follow-up when busy
+   * - `"steer"`: inject mid-run steer via Pi Durable `whenBusy: "steer"`
+   * - `"queue"`: enqueue as follow-up via Pi Durable `whenBusy: "followUp"`
+   */
+  readonly mode?: "auto" | "steer" | "queue";
+}
+
+export interface QueuedPromptSummary {
+  readonly id: string;
+  readonly text: string;
+  readonly queuedAt: number;
+}
+
 export interface HarsiHostClient {
   undoLastTurn?(): Promise<UndoTurnResult | null>;
   listSessions?(): Promise<readonly HostSessionSummary[]>;
@@ -156,7 +173,11 @@ export interface HarsiHostClient {
     onUpdate: (status: HostStatusSnapshot) => void,
   ): WatchHandle<HostStatusSnapshot>;
 
-  submitPrompt(rawInput: string): Promise<void>;
+  submitPrompt(rawInput: string, options?: SubmitPromptOptions): Promise<void>;
+  steerActiveRun?(message: string): Promise<void>;
+  queuePrompt?(message: string): Promise<{ readonly id: string; readonly position: number }>;
+  listQueuedPrompts?(): readonly QueuedPromptSummary[];
+  clearQueuedPrompts?(): Promise<number>;
   runShellEscape?(command: string): Promise<ShellEscapeResult>;
   abortActiveRun?(): Promise<void>;
   switchModel(id: string): Promise<void>;

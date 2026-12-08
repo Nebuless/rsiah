@@ -28,7 +28,7 @@ import {
 } from "./commands/handlers.js";
 import { AutocompleteEngine, type SkillScope } from "./components/autocomplete.js";
 import { EditorBar } from "./components/editor-bar.js";
-import { parseCommandInput } from "./commands/parser.js";
+import { BUILTIN_SLASH_COMMANDS, parseCommandInput } from "./commands/parser.js";
 import { launchExternalEditor } from "./utils/external-editor.js";
 import { loadPromptHistory, promptHistoryPath, savePromptHistory } from "./utils/prompt-history.js";
 import {
@@ -1010,7 +1010,13 @@ export class HarsiTuiApp {
               ? "S"
               : "G";
       }
-      this.autocomplete.setIndex(index, { skillScopes });
+      const mergedCommands = Array.from(
+        new Set([
+          ...index.commands,
+          ...BUILTIN_SLASH_COMMANDS.filter((c) => c.name !== "/skill:<slug>").map((c) => c.name),
+        ]),
+      );
+      this.autocomplete.setIndex({ ...index, commands: mergedCommands }, { skillScopes });
       this.telemetryRail.setSkills(this.getTelemetrySkills());
       this.renderNow();
     } catch {
@@ -1104,6 +1110,46 @@ export class HarsiTuiApp {
       this.renderNow();
       return result;
     }
+    // Hermes-style mid-run queueing: when the agent is actively working and the
+    // user submits a plain prompt (not a slash command or `!` shell escape),
+    // queue it as a follow-up instead of colliding with the running turn.
+    if (
+      input.length > 0 &&
+      !input.startsWith("/") &&
+      !input.startsWith("!") &&
+      this.conversation?.isWorking === true &&
+      this.hostClient?.queuePrompt
+    ) {
+      try {
+        const queued = await this.hostClient.queuePrompt(input);
+        const preview = input.slice(0, 72) + (input.length > 72 ? "…" : "");
+        const message = `Queued (#${queued.position}): ${preview} · /steer <msg> to interrupt · /queue clear to cancel`;
+        this.transcript.addNotice(message);
+        const queuedResult: CommandDispatchResult = {
+          ok: true,
+          kind: "prompt",
+          message,
+          data: queued,
+          parsed: parseCommandInput(rawInput),
+        };
+        this.onCommandResult?.(queuedResult);
+        this.renderNow();
+        return queuedResult;
+      } catch (error) {
+        const message = `Failed to queue prompt: ${error instanceof Error ? error.message : String(error)}`;
+        this.transcript.addNotice(message);
+        const failedResult: CommandDispatchResult = {
+          ok: false,
+          kind: "prompt",
+          message,
+          parsed: parseCommandInput(rawInput),
+        };
+        this.onCommandResult?.(failedResult);
+        this.renderNow();
+        return failedResult;
+      }
+    }
+
     const result = await this.commandDispatcher.dispatch(rawInput);
     this.onCommandResult?.(result);
     if (!result.ok && result.message) {
@@ -1157,6 +1203,8 @@ export class HarsiTuiApp {
         (cmd.canonicalName === "/undo" ||
           cmd.canonicalName === "/copy" ||
           cmd.canonicalName === "/export" ||
+          cmd.canonicalName === "/steer" ||
+          cmd.canonicalName === "/queue" ||
           cmd.canonicalName === "/reasoning" ||
           (cmd.canonicalName === "/model" && cmd.args.length > 0) ||
           (cmd.canonicalName === "/role" && cmd.args.length > 0) ||
@@ -1959,6 +2007,10 @@ export class HarsiTuiApp {
       ...(this.status.thinkingLevel !== undefined
         ? { thinkingLevel: this.status.thinkingLevel }
         : {}),
+      ...(this.status.queuedPromptCount !== undefined
+        ? { queuedPromptCount: this.status.queuedPromptCount }
+        : {}),
+      isWorking: this.conversation?.isWorking === true,
     });
   }
 

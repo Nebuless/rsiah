@@ -231,7 +231,36 @@ export class WorkflowsEngine {
   >();
   private readonly wokenRuns = new Set<string>();
   private readonly subagents = new Map<string, InternalSubagentEntry>();
+  private readonly subagentListeners = new Set<() => void>();
   private subagentSeq = 0;
+
+  private notifySubagentListeners(): void {
+    for (const listener of this.subagentListeners) {
+      try {
+        listener();
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
+  }
+
+  /** List all managed subagents tracked by this engine. */
+  listSubagents(): readonly SubagentRecord[] {
+    return [...this.subagents.values()].map((e) => e.record);
+  }
+
+  /** Look up a single managed subagent by agentId (e.g. `sub_1`). */
+  getSubagent(agentId: string): SubagentRecord | undefined {
+    return this.subagents.get(agentId)?.record;
+  }
+
+  /** Subscribe to subagent lifecycle transitions (spawn, update, finish, stop, steer, retry). */
+  subscribeSubagents(listener: () => void): () => void {
+    this.subagentListeners.add(listener);
+    return () => {
+      this.subagentListeners.delete(listener);
+    };
+  }
 
   constructor(options: WorkflowsEngineOptions) {
     this.piHome = path.resolve(options.piHome);
@@ -1666,6 +1695,7 @@ export class WorkflowsEngine {
               : {}),
             onConversationCreated: (convId) => {
               entry.record = { ...entry.record, convId };
+              this.notifySubagentListeners();
               const roleProfile = this.sharedState.conversationRoles.get(convId);
               if (roleProfile && this.roles) {
                 this.roles.setConversationRole(convId, roleProfile);
@@ -1695,6 +1725,7 @@ export class WorkflowsEngine {
               tokensUsed: res.tokensUsed,
               updatedAt: Date.now(),
             };
+            this.notifySubagentListeners();
           }
         } catch (err) {
           if (!createdSettled) {
@@ -1708,6 +1739,7 @@ export class WorkflowsEngine {
               error: err instanceof Error ? err.message : String(err),
               updatedAt: Date.now(),
             };
+            this.notifySubagentListeners();
           }
         }
       })();
@@ -1739,6 +1771,7 @@ export class WorkflowsEngine {
           },
         };
         this.subagents.set(agentId, entry);
+        this.notifySubagentListeners();
         await launchSubagent(entry, args.prompt, ctx);
         const payload = toJsonValue(entry.record) as JsonObject;
         return {
@@ -1815,6 +1848,7 @@ export class WorkflowsEngine {
           status: "running",
           updatedAt: Date.now(),
         };
+        this.notifySubagentListeners();
         if (previousStatus !== "running") {
           entry.promise = (async () => {
             try {
@@ -1848,6 +1882,7 @@ export class WorkflowsEngine {
                   output: latestText,
                   updatedAt: Date.now(),
                 };
+                this.notifySubagentListeners();
               }
             } catch (err) {
               if (entry.record.status !== "stopped") {
@@ -1857,6 +1892,7 @@ export class WorkflowsEngine {
                   error: err instanceof Error ? err.message : String(err),
                   updatedAt: Date.now(),
                 };
+                this.notifySubagentListeners();
               }
             }
           })();
@@ -1888,6 +1924,7 @@ export class WorkflowsEngine {
           status: "stopped",
           updatedAt: Date.now(),
         };
+        this.notifySubagentListeners();
         if (entry.record.convId && this.harness) {
           const conv = await this.harness.conversation(
             toConvId(entry.record.convId),
@@ -1928,6 +1965,7 @@ export class WorkflowsEngine {
           status: "running",
           updatedAt: Date.now(),
         };
+        this.notifySubagentListeners();
         await launchSubagent(entry, entry.record.prompt, ctx);
         const payload = {
           agentId: args.agentId,

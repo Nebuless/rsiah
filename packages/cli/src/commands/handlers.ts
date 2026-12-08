@@ -253,7 +253,9 @@ export class CommandDispatcher {
         await this.viewHooks.openOverlay?.({ view: "sessions", title: "Sessions", rawInput: cmd.rawInput });
         return { ok: true, kind: "command", parsed: cmd };
       }
-      case "/workflow": {
+      case "/workflow":
+      case "/workflows":
+      case "/wf": {
         await this.viewHooks.openDashboard?.({
           view: "workflow",
           title: "Workflow Inspector",
@@ -264,6 +266,81 @@ export class CommandDispatcher {
           ok: true,
           kind: "command",
           message: "Opened workflow inspector",
+          parsed: cmd,
+        };
+      }
+
+      case "/steer": {
+        const check = requireHostClient(this.hostClient, "/steer", cmd);
+        if (!check.ok) return check.result;
+        const message = cmd.rawArgs.trim();
+        if (!message) {
+          return errorResult("Usage: /steer <message>", cmd);
+        }
+        if (check.client.steerActiveRun) {
+          await check.client.steerActiveRun(message);
+        } else {
+          await check.client.submitPrompt(message, { mode: "steer" });
+        }
+        return {
+          ok: true,
+          kind: "command",
+          message: `Steered active run: ${message.slice(0, 80)}${message.length > 80 ? "…" : ""}`,
+          parsed: cmd,
+        };
+      }
+
+      case "/queue": {
+        const check = requireHostClient(this.hostClient, "/queue", cmd);
+        if (!check.ok) return check.result;
+        const raw = cmd.rawArgs.trim();
+        if (!raw || raw === "list") {
+          const items = check.client.listQueuedPrompts?.() ?? [];
+          if (items.length === 0) {
+            return {
+              ok: true,
+              kind: "command",
+              message: "Queue is empty. Use /queue <message> or type while the agent is running.",
+              parsed: cmd,
+            };
+          }
+          const summary = items
+            .map((item, idx) => `${idx + 1}. ${item.text.slice(0, 72)}${item.text.length > 72 ? "…" : ""}`)
+            .join("\n");
+          return {
+            ok: true,
+            kind: "command",
+            message: `Queued prompts (${items.length}):\n${summary}`,
+            data: items,
+            parsed: cmd,
+          };
+        }
+        if (raw === "clear") {
+          const cleared = check.client.clearQueuedPrompts
+            ? await check.client.clearQueuedPrompts()
+            : 0;
+          return {
+            ok: true,
+            kind: "command",
+            message: cleared > 0 ? `Cleared ${cleared} queued prompt${cleared === 1 ? "" : "s"}.` : "Queue was already empty.",
+            parsed: cmd,
+          };
+        }
+        if (check.client.queuePrompt) {
+          const queued = await check.client.queuePrompt(raw);
+          return {
+            ok: true,
+            kind: "command",
+            message: `Queued (#${queued.position}): ${raw.slice(0, 80)}${raw.length > 80 ? "…" : ""}`,
+            data: queued,
+            parsed: cmd,
+          };
+        }
+        await check.client.submitPrompt(raw, { mode: "queue" });
+        return {
+          ok: true,
+          kind: "command",
+          message: `Queued: ${raw.slice(0, 80)}${raw.length > 80 ? "…" : ""}`,
           parsed: cmd,
         };
       }

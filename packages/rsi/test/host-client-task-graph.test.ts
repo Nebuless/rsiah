@@ -181,4 +181,99 @@ describe("createHarsiHostClient.watchTaskGraph production adapter", () => {
 
     sub.stop();
   });
+
+  it("merges managed workflows subagents into watchTaskGraph and updates live via subscribeSubagents", async () => {
+    let subagentListener: (() => void) | undefined;
+    const managedSubagents = [
+      {
+        agentId: "sub_1",
+        convId: 77,
+        role: "scout",
+        prompt: "Inspect authentication middleware",
+        workspace: "/tmp/harsi-test-nonexistent",
+        status: "running" as const,
+        createdAt: Date.now() - 1500,
+        updatedAt: Date.now() - 1500,
+      },
+    ];
+    const steeredMessages: Array<{ convId: number; input: unknown }> = [];
+    const fakeHarness = {
+      root: () => ({ id: 1, submit: async () => ({ id: 1, wait: async () => ({}), abort: async () => "aborted" }) }),
+      conversation: async (id: number) => ({
+        id,
+        submit: async (input: unknown) => {
+          steeredMessages.push({ convId: id, input });
+          return { id: 9, wait: async () => ({}), abort: async () => "aborted" };
+        },
+        abort: async () => {},
+      }),
+      getTask: async () => undefined,
+      watchTaskGraph: async () => ({
+        start: (cb: (call: unknown, meta: unknown) => void) => {
+          void cb({ kind: "value", value: { tasks: {} } }, {});
+        },
+        stop: async () => {},
+      }),
+    };
+    const fakeWorkflows = {
+      journal: { listRuns: () => [], listSteps: () => [] },
+      listSubagents: () => [...managedSubagents],
+      getSubagent: (id: string) => managedSubagents.find((s) => s.agentId === id),
+      subscribeSubagents: (fn: () => void) => {
+        subagentListener = fn;
+        return () => {
+          subagentListener = undefined;
+        };
+      },
+    };
+
+    const client = createHarsiHostClient({
+      harness: fakeHarness as never,
+      piHome: "/tmp/harsi-test-nonexistent",
+      workspaceDir: "/tmp/harsi-test-nonexistent",
+      workflows: fakeWorkflows as never,
+      simStore: {} as never,
+      canary: {} as never,
+    });
+
+    const snapshots: HostTaskGraphSnapshot[] = [];
+    const sub = client.watchTaskGraph((snap) => snapshots.push(snap));
+    await new Promise((r) => setTimeout(r, 15));
+
+    const initialSub = snapshots.at(-1)?.nodes.find((n) => n.id === "sub_1");
+    expect(initialSub).toBeDefined();
+    expect(initialSub?.kind).toBe("subagent");
+    expect(initialSub?.metadata?.role).toBe("scout");
+    expect(initialSub?.status).toBe("running");
+
+    // Live transition via subscribeSubagents
+    managedSubagents.push({
+      agentId: "sub_2",
+      convId: 78,
+      role: "reviewer",
+      prompt: "Audit SQLite queries",
+      workspace: "/tmp/harsi-test-nonexistent",
+      status: "running",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    subagentListener?.();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(snapshots.at(-1)?.nodes.filter((n) => n.kind === "subagent")).toHaveLength(2);
+
+    // Steering sub_1 resolves to conversationId 77 with whenBusy: "steer"
+    await client.steerSubagent("sub_1", "also check CORS");
+    expect(steeredMessages).toEqual([
+      {
+        convId: 77,
+        input: {
+          type: "input",
+          content: [{ type: "text", text: "also check CORS" }],
+          whenBusy: "steer",
+        },
+      },
+    ]);
+
+    sub.stop();
+  });
 });
