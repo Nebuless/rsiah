@@ -174,6 +174,8 @@ function mapHostToolToRoleCapability(toolName: string): string | undefined {
     case "write":
     case "edit":
     case "bash":
+    case "sh_exec":
+      return "bash";
     case "glob":
     case "find":
     case "grep":

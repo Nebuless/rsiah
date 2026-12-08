@@ -42,6 +42,7 @@ import {
 import {
   CanaryMonitor,
   createContinualRsiExtension,
+  type MeasuredRsiOptions,
   createHarsiHostClient,
   SimStore,
 } from "@harsi/rsi";
@@ -63,6 +64,7 @@ export interface LiveHarsiHostOptions {
   readonly resume?: boolean;
   readonly engramUrl?: string;
   readonly autoInstallVenv?: boolean;
+  readonly measuredRsi?: MeasuredRsiOptions;
   readonly onOAuthLogin?: (providerId: string) => Promise<void>;
 }
 
@@ -334,7 +336,10 @@ export async function bootLiveHarsiHost(
     repl,
     roles: rolesResolver,
   });
-  rsiExt.registerWorkflows(workflows);
+  rsiExt.registerWorkflows(workflows, options.measuredRsi ? {
+    tier3ExpectedPin: tier3Pin,
+    ...(manifest.rsiGatePaths ? { tier3ExtraGatePaths: manifest.rsiGatePaths } : {}),
+  } : undefined, options.measuredRsi);
 
   const extensions = [
     repl.extension,
@@ -474,7 +479,7 @@ export async function bootLiveHarsiHost(
           agent: {
             model: effectiveModelRef,
             cwd: workspaceDir,
-            modelTools: [repl.replExecTool],
+            modelTools: [repl.replExecTool, repl.bashTool],
             ...(effectiveThinkingLevel
               ? { thinkingLevel: effectiveThinkingLevel }
               : {}),
@@ -487,7 +492,7 @@ export async function bootLiveHarsiHost(
         {
           model: effectiveModelRef,
           cwd: workspaceDir,
-          modelTools: [repl.replExecTool],
+          modelTools: [repl.replExecTool, repl.bashTool],
           ...(effectiveThinkingLevel
             ? { thinkingLevel: effectiveThinkingLevel }
             : {}),

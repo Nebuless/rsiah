@@ -253,16 +253,17 @@ describe("AC 1 & AC 2: harsi_kernel, Unix socket HMAC auth, 11 namespaces, Exten
     const root = await bundle.harness.root(bundle.ctx);
     const agent = await root.agent(bundle.ctx);
 
-    // AC 2: sole model tool is repl_exec; ExtendedCodingTools are callable only by tools.
+    // Dual model tools: repl_exec + FreeHand bash; ExtendedCodingTools are callable only by tools.
     expect(agent.tools.map((t) => t.name)).toEqual(["repl_exec"]);
     const callableNames = agent.callable.map((t) => t.name);
     expect(callableNames).toEqual(
-      expect.arrayContaining(["read", "write", "edit", "bash", "glob", "find", "grep", "ls"]),
+      expect.arrayContaining(["read", "write", "edit", "sh_exec", "glob", "find", "grep", "ls"]),
     );
     for (const codingTool of bundle.controller.codingTools) {
       expect(codingTool.callers).toEqual(["tools"]);
     }
     expect(bundle.controller.replExecTool.callers).toEqual(["model"]);
+    expect(bundle.controller.bashTool.callers).toEqual(["model"]);
 
     // Verify concurrent write/edit serialization on ExtendedCodingTools directly.
     const editTool = bundle.controller.codingTools.find((t) => t.name === "edit")!;

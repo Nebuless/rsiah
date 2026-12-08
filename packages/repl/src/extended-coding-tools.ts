@@ -683,8 +683,8 @@ export function createExtendedCodingTools(
   });
 
   const bashTool = defineTool({
-    name: "bash",
-    description: "Execute a shell command in the workspace subject to command guardrails.",
+    name: "sh_exec",
+    description: "Execute a shell command in the workspace subject to command guardrails (internal REPL sh.* host tool).",
     parameters: bashParams,
     callers: ["tools"],
     replay: "unsafe",

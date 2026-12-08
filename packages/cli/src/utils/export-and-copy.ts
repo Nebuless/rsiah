@@ -46,10 +46,16 @@ export function formatTranscriptMarkdown(entries: Entries, meta: { workspace: st
           const args = part.arguments as Record<string, unknown>;
           const summary = typeof args.description === "string" ? args.description : typeof args.code === "string" ? args.code : "executed";
           lines.push(`> REPL step: ${summary.replace(/\s+/g, " ").trim().slice(0, 200)}`, "");
+        } else if (part.type === "toolCall" && part.name === "bash") {
+          const args = part.arguments as Record<string, unknown>;
+          const cmd = typeof args.command === "string" ? args.command : "executed";
+          lines.push(`> Bash: ${cmd.replace(/\s+/g, " ").trim().slice(0, 200)}`, "");
         }
       }
     } else if (message.role === "toolResult" && message.toolName === "repl_exec") {
       lines.push(`> REPL result: ${message.isError ? "error" : "completed"}`, "");
+    } else if (message.role === "toolResult" && message.toolName === "bash") {
+      lines.push(`> Bash result: ${message.isError ? "error" : "completed"}`, "");
     }
   }
   return `${lines.join("\n").trimEnd()}\n`;

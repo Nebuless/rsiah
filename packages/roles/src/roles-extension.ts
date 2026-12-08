@@ -272,10 +272,11 @@ export function createRolesResolver(
         return undefined;
       }
 
-      if (HOST_CODING_TOOLS.has(call.name)) {
-        if (!role.allowedTools.includes(call.name)) {
+      const effectiveToolName = call.name === "sh_exec" ? "bash" : call.name;
+      if (HOST_CODING_TOOLS.has(effectiveToolName)) {
+        if (!role.allowedTools.includes(effectiveToolName)) {
           return {
-            block: `Tool '${call.name}' is not permitted for role '${role.name}'.`,
+            block: `Tool '${effectiveToolName}' is not permitted for role '${role.name}'.`,
           };
         }
         return undefined;

@@ -263,7 +263,7 @@ function isCollapsibleCompletedReplCard(
   }
   const data = item.card.getData();
   return (
-    data.toolName === "repl_exec" &&
+    (data.toolName === "repl_exec" || data.toolName === "bash") &&
     data.status === "ok" &&
     !data.isError &&
     item.card.getMode() === "collapsed" &&
@@ -747,10 +747,18 @@ export class TranscriptView implements Component {
         statusDetail = ` · ${conv.thinkingSummary}`;
       } else if (activeCard) {
         const d = activeCard.getData();
-        statusLabel = activeNested ? `Running ${activeNested.name}` : "Running REPL";
-        const desc = d.description ?? (d.cell !== undefined ? `cell #${d.cell}` : "");
-        if (desc) {
-          statusDetail = ` · ${desc}`;
+        if (d.toolName === "bash") {
+          statusLabel = "Running bash";
+          const cmd = asString(asRecord(d.args)?.command)?.replace(/\s+/g, " ").trim();
+          if (cmd) {
+            statusDetail = ` · ${cmd.length > 80 ? `${cmd.slice(0, 79)}…` : cmd}`;
+          }
+        } else {
+          statusLabel = activeNested ? `Running ${activeNested.name}` : "Running REPL";
+          const desc = d.description ?? (d.cell !== undefined ? `cell #${d.cell}` : "");
+          if (desc) {
+            statusDetail = ` · ${desc}`;
+          }
         }
       } else if (conv.streamingText && conv.streamingText.length > 0) {
         statusLabel = "Responding…";

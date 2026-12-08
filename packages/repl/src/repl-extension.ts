@@ -33,6 +33,7 @@ import {
   type Tx,
 } from "@harsi/core";
 import { createExtendedCodingTools } from "./extended-coding-tools.js";
+import { createFreehandBashTool } from "./freehand-bash.js";
 import { McpBridge, StdioMcpAdapter, type McpToolAdapter } from "./mcp-bridge.js";
 import { seedToolGuidance } from "./guidance.js";
 import {
@@ -59,8 +60,8 @@ const HOST_TOOL_MAP: Readonly<Record<string, string>> = {
   "fs.glob": "glob",
   "fs.grep": "grep",
   "fs.ls": "ls",
-  "sh.run": "bash",
-  "sh.spawn_bg": "bash",
+  "sh.run": "sh_exec",
+  "sh.spawn_bg": "sh_exec",
 };
 
 export interface AutoCompactTriggerEvent {
@@ -119,6 +120,7 @@ export interface ReplExtensionOptions {
 export interface ReplExtensionController {
   readonly extension: Extension;
   readonly replExecTool: ToolRegistration;
+  readonly bashTool: ToolRegistration;
   readonly codingTools: readonly ToolRegistration[];
   readonly getSupervisor: (
     conversationId: ConversationId | string,
@@ -1008,9 +1010,15 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
     },
   });
 
+  const bashTool = createFreehandBashTool({
+    piHome: options.piHome,
+    workspaceDir: options.workspaceDir,
+    ...(options.role !== undefined ? { role: options.role } : {}),
+  });
+
   const extension = defineExtension({
     name: "harsi-repl",
-    tools: [replExecTool, ...codingTools, ...mcpTools],
+    tools: [replExecTool, bashTool, ...codingTools, ...mcpTools],
     sections: promptSections,
     hooks: [generationHook],
     tasks: [replSnapshotTask, replAutoCompactCheckTask],
@@ -1019,6 +1027,7 @@ export function createReplExtension(options: ReplExtensionOptions): ReplExtensio
   return {
     extension,
     replExecTool,
+    bashTool,
     codingTools,
     getSupervisor,
     hasSupervisor: (id) => supervisors.has(String(id)),

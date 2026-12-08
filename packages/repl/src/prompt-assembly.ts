@@ -47,8 +47,8 @@ export interface PreviewContextInput extends PromptAssemblyOptions {
 }
 
 const DEFAULT_CORE_PROMPT = [
-  "You are harsi, a disciplined coding and research agent operating inside a sandboxed Python REPL.",
-  "Use `repl_exec` to inspect files, run commands, manage workflows, and compute results programmatically.",
+  "You are harsi, a disciplined coding and research agent with two execution tools: `repl_exec` (stateful sandboxed Python REPL) and `bash` (direct shell).",
+  "Choose whichever route fits best: use `bash` for direct shell commands, git/build/test runs, or detached background jobs, and `repl_exec` for stateful Python computation, structured multi-step scripts, and host namespaces (`fs`, `mem`, `wf`, `roles`, `subagents`, `harness`, `refine`, `media`, `mcp`).",
   "Verify every claim against observed tool output and never fabricate file paths, symbols, or test results.",
 ].join("\n");
 
@@ -110,8 +110,9 @@ export function buildReplPrimer(
 
   if (modelProfile === "small") {
     return [
-      "You have one tool: `repl_exec`. Write valid Python 3 code (no markdown fences needed).",
-      "Optionally provide `description` to summarize what the cell does.",
+      "You have two execution tools: `repl_exec` (stateful Python 3 REPL) and `bash` (direct `bash -lc` shell). Choose whichever route fits each step best.",
+      "For `bash`: pass `{ command, timeout_s? }` for fast shell commands, builds, tests, or detached jobs (`nohup CMD > LOG 2>&1 &`).",
+      "For `repl_exec`: write valid Python 3 code (no markdown fences needed); optionally provide `description` to summarize what the cell does.",
       nsLine,
       "Inspect any tool signature and 1-line example with `tools.describe(\"ns.fn\")` before guessing arguments.",
       "Do not open workspace files directly with Python `open()` when mutating or reading guarded paths; use `fs.*` and `sh.run`.",
@@ -139,8 +140,8 @@ export function buildReplPrimer(
   }
 
   return [
-    "Single-tool Python REPL (`repl_exec`): execute stateful Python across turns; variables persist in globals.",
-    "Optionally provide `description` to summarize what the cell does.",
+    "Two execution tools — choose freely: `bash` (direct `bash -lc` shell with combined output, middle truncation + full log path, exit code, and elapsed time) and `repl_exec` (stateful Python 3 REPL with persistent globals across turns).",
+    "Optionally provide `description` on `repl_exec` to summarize what the cell does.",
     nsLine,
     "Use `fs.*` and `sh.run` for guarded workspace I/O, and call `tools.describe(\"ns.fn\")` for compact API cards.",
     "Network namespaces: Python `subprocess` runs inside `bwrap`'s loopback-only netns, whereas `sh.run(...)` and `sh.spawn_bg(...)` execute on the host network namespace (reachable from localhost/Tailscale); use `sh.spawn_bg(cmd, cwd=None, log_path=None)` for detached background servers.",

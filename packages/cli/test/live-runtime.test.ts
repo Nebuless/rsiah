@@ -398,7 +398,7 @@ describe("Live Interactive Harsi Runtime E2E", () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("The computed result is 42.");
     expect(server.receivedModels()).toContain("hf:thinkingmachines/Inkling-2-Mini");
-    expect(server.prompts.join("\n")).toContain("Single-tool Python REPL");
+    expect(server.prompts.join("\n")).toContain("Two execution tools — choose freely:");
     expect(server.prompts.join("\n")).not.toContain("Few-shot idioms:");
   }, 25_000);
 
