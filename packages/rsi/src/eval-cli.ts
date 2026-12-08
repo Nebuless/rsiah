@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { isModelProfile, type ModelProfileTier } from "@harsi/core";
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import {
@@ -18,7 +19,7 @@ export type ParsedEvalRsiCliArgs =
 
 export const EVAL_RSI_USAGE = [
   "Usage:",
-  "  eval-rsi [--dir <path>] [--run <runId>] [--faux] [--model <alias|id>] [--pi-home <dir>] [--duplicate-threshold <0..1>] [--no-sandbox] [--ablate] [--json] [--help]",
+  "  eval-rsi [--dir <path>] [--run <runId>] [--faux] [--model <alias|id>] [--profile <small|frontier>] [--pi-home <dir>] [--duplicate-threshold <0..1>] [--no-sandbox] [--ablate] [--json] [--help]",
 ].join("\n");
 
 function readFlagValue(
@@ -39,6 +40,7 @@ export function parseEvalRsiArgs(
   let harnessDir: string | undefined;
   let runFilter: string | undefined;
   let model: string | undefined;
+  let modelProfile: ModelProfileTier | undefined;
   let piHome: string | undefined;
   let duplicateThreshold: number | undefined;
   let forceFaux = false;
@@ -90,6 +92,14 @@ export function parseEvalRsiArgs(
       i += 1;
       continue;
     }
+    if (arg === "--profile") {
+      const val = readFlagValue(argv, i, arg);
+      if (!val.ok) return val;
+      if (!isModelProfile(val.value)) return { ok: false, stderr: "Expected --profile small or frontier\n" };
+      modelProfile = val.value;
+      i += 1;
+      continue;
+    }
     if (arg === "--pi-home") {
       const val = readFlagValue(argv, i, arg);
       if (!val.ok) return val;
@@ -120,6 +130,7 @@ export function parseEvalRsiArgs(
       ...(harnessDir ? { harnessDir } : {}),
       ...(runFilter ? { runFilter } : {}),
       ...(model ? { model } : {}),
+      ...(modelProfile ? { modelProfile } : {}),
       ...(piHome ? { piHome } : {}),
       ...(duplicateThreshold !== undefined ? { duplicateThreshold } : {}),
       ...(noSandbox ? { noSandbox } : {}),

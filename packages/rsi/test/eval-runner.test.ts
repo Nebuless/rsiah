@@ -191,11 +191,14 @@ describe("eval-rsi runner", () => {
   }, 30_000);
 
   it("reports deterministic efficiency and an executed minimal ablation arm", async () => {
-    const args = ["--dir", EXAMPLES_HARNESS_DIR, "--run", "run-02-luna-vs-deepseek-v4-flash", "--faux", "--ablate", "--json"];
+    const args = ["--dir", EXAMPLES_HARNESS_DIR, "--run", "run-02-luna-vs-deepseek-v4-flash", "--faux", "--ablate", "--profile", "small", "--json"];
     const first = await runEvalRsiCli(args);
     const second = await runEvalRsiCli(args);
     expect(first.exitCode).toBe(0);
     const report = JSON.parse(first.stdout) as EvalRsiReport;
+    expect(report.modelProfile).toBe("small");
+    expect(formatEvalRsiMarkdown(report)).toContain("**Forced REPL profile:** `small`");
+    expect(parseEvalRsiArgs(["--profile", "invalid"]).ok).toBe(false);
     const again = JSON.parse(second.stdout) as EvalRsiReport;
     const run = report.runs[0]!;
     expect(run.minimal?.arm).toBe("minimal");

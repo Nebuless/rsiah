@@ -41,12 +41,14 @@ interface MockOpenAiServer {
   baseUrl: string;
   requestCount: () => number;
   receivedModels: () => string[];
+  prompts: string[];
   close: () => Promise<void>;
 }
 
 async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
   let requests = 0;
   const modelsSeen: string[] = [];
+  const prompts: string[] = [];
 
   const server = http.createServer(async (req, res) => {
     if (req.method !== "POST" || !req.url?.endsWith("/chat/completions")) {
@@ -69,6 +71,7 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
     }
 
     const messages = Array.isArray(body.messages) ? body.messages : [];
+    prompts.push(...messages.filter(m => m.role === "system" || m.role === "developer").map(m => JSON.stringify(m.content)));
     const hasToolResult = messages.some((m) => m.role === "tool");
 
     res.statusCode = 200;
@@ -174,6 +177,7 @@ async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
     baseUrl: `http://127.0.0.1:${addr.port}/v1`,
     requestCount: () => requests,
     receivedModels: () => [...modelsSeen],
+    prompts,
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));
@@ -382,6 +386,8 @@ describe("Live Interactive Harsi Runtime E2E", () => {
       workspaceDir,
       "--model",
       "custom.test-live/hf:thinkingmachines/Inkling-2-Mini",
+      "--profile",
+      "frontier",
       "--no-sandbox",
       "--prompt",
       "Compute 21 * 2",
@@ -392,6 +398,8 @@ describe("Live Interactive Harsi Runtime E2E", () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("The computed result is 42.");
     expect(server.receivedModels()).toContain("hf:thinkingmachines/Inkling-2-Mini");
+    expect(server.prompts.join("\n")).toContain("Single-tool Python REPL");
+    expect(server.prompts.join("\n")).not.toContain("Few-shot idioms:");
   }, 25_000);
 
   it("discovers project and global .agents/skills through bootLiveHarsiHost, autocomplete, and /skills drawer", async () => {

@@ -25,6 +25,7 @@ import {
   fauxToolCall,
   loadHarnessManifest,
   type ModelRef,
+  type ModelProfileTier,
   NodeExecutionEnv,
   openSqliteHarness,
 } from "@harsi/core";
@@ -55,6 +56,7 @@ const execFileAsync = promisify(execFile);
 export type EvalProviderMode = "faux" | "live";
 
 export interface EvalRsiOptions {
+  readonly modelProfile?: ModelProfileTier;
   readonly harnessDir?: string;
   readonly mode?: EvalProviderMode;
   readonly model?: string;
@@ -186,6 +188,7 @@ export interface RunComparisonResult extends EfficiencyDeltas {
 }
 
 export interface EvalRsiReport {
+  readonly modelProfile?: ModelProfileTier;
   readonly ok: boolean;
   readonly mode: EvalProviderMode;
   readonly model: string;
@@ -1145,6 +1148,7 @@ async function hydrateEvolvedWorkspace(
 }
 
 interface ArmExecutionConfig {
+  readonly modelProfile?: ModelProfileTier;
   readonly run: DiscoveredHarnessRun;
   readonly taskSpec: RunTaskSpec;
   readonly arm: "minimal" | "baseline" | "evolved";
@@ -1287,6 +1291,7 @@ async function runArmEvaluation(
     repl = createReplExtension({
       piHome,
       workspaceDir,
+      ...(config.modelProfile ? { modelProfile: config.modelProfile } : {}),
       minimalPrompt: config.arm === "minimal",
       onHostRpc: () => { hostRpcCalls += 1; },
       pythonBin: config.pythonBin,
@@ -1707,36 +1712,17 @@ export async function runRsiEval(
         continue;
       }
 
-      const baselineExec = await runArmEvaluation({
-        run,
-        taskSpec,
-        arm: "baseline",
-        mode,
-        ...(options.model ? { modelOption: options.model } : {}),
-        ...(options.piHome ? { livePiHome: options.piHome } : {}),
+      // Only the arm varies; all three must use identical model and worker settings.
+      const settings = {
+        run, taskSpec, mode, noSandbox, skillResults, toolResults,
         pythonBin: replBinResolution.pythonBin,
-        noSandbox,
-        skillResults,
-        toolResults,
-      });
-      const minimalExec = options.ablate ? await runArmEvaluation({
-        run, taskSpec, arm: "minimal", mode,
         ...(options.model ? { modelOption: options.model } : {}),
+        ...(options.modelProfile ? { modelProfile: options.modelProfile } : {}),
         ...(options.piHome ? { livePiHome: options.piHome } : {}),
-        pythonBin: replBinResolution.pythonBin, noSandbox, skillResults, toolResults,
-      }) : undefined;
-      const evolvedExec = await runArmEvaluation({
-        run,
-        taskSpec,
-        arm: "evolved",
-        mode,
-        ...(options.model ? { modelOption: options.model } : {}),
-        ...(options.piHome ? { livePiHome: options.piHome } : {}),
-        pythonBin: replBinResolution.pythonBin,
-        noSandbox,
-        skillResults,
-        toolResults,
-      });
+      };
+      const baselineExec = await runArmEvaluation({ ...settings, arm: "baseline" });
+      const minimalExec = options.ablate ? await runArmEvaluation({ ...settings, arm: "minimal" }) : undefined;
+      const evolvedExec = await runArmEvaluation({ ...settings, arm: "evolved" });
       modelLabel = evolvedExec.modelLabel;
 
       const deltas = computeEvalMetricDeltas(
@@ -1797,6 +1783,7 @@ export async function runRsiEval(
     ok,
     mode,
     model: modelLabel,
+    ...(options.modelProfile ? { modelProfile: options.modelProfile } : {}),
     harnessDir,
     duplicateThreshold,
     generatedAt: new Date().toISOString(),
@@ -1836,6 +1823,7 @@ export function formatEvalRsiMarkdown(report: EvalRsiReport): string {
     "",
     `- **Status:** ${report.ok ? "PASS" : "FAIL"}`,
     `- **Provider:** \`${report.mode}\` (\`${report.model}\`)`,
+    ...(report.modelProfile ? [`- **Forced REPL profile:** \`${report.modelProfile}\``] : []),
     `- **Harness:** \`${report.harnessDir}\``,
     `- **Runs:** ${report.summary.runsPassed}/${report.summary.runsTotal} passed | **Skills:** ${report.summary.skillsPassed}/${report.summary.skillsTotal} passed | **Tools:** ${report.summary.toolsPassed}/${report.summary.toolsTotal} passed`,
     `- **Composite ΔS:** \`${formatSigned(report.summary.deltaS)}\` (${report.durationMs}ms)`,

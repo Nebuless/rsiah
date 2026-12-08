@@ -15,6 +15,10 @@ import {
 
 export type ModelProfileTier = "small" | "frontier";
 
+export function isModelProfile(value: string): value is ModelProfileTier {
+  return value === "small" || value === "frontier";
+}
+
 const ModelProfileEntrySchema = obj({
   pattern: str({ minLength: 1 }),
   tier: oneOf(["small", "frontier"]),

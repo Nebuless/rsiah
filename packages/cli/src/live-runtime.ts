@@ -16,6 +16,7 @@ import {
   type Harness,
   type HarsiHostClient,
   type ModelRef,
+  type ModelProfileTier,
   type ModelThinkingLevel,
   type MutableModels,
 } from "@harsi/core";
@@ -52,6 +53,7 @@ export interface LiveHarsiHostOptions {
   readonly agentsHome?: string;
   readonly model?: string;
   readonly role?: string;
+  readonly modelProfile?: ModelProfileTier;
   readonly thinkingLevel?: ModelThinkingLevel;
   readonly noSandbox?: boolean;
   readonly networkAccess?: boolean;
@@ -257,8 +259,6 @@ export async function bootLiveHarsiHost(
     provider: initialAlias.providerId,
     modelId: initialAlias.modelId,
   };
-  const initialModelName = `${modelRef.provider}/${modelRef.modelId}`;
-  const modelProfile = resolveModelProfile(modelRef.modelId, manifest).profile;
 
   let resolvedPythonBin = options.pythonBin;
   if (!resolvedPythonBin) {
@@ -301,6 +301,7 @@ export async function bootLiveHarsiHost(
     workspaceDir,
     manifest,
     modelId: modelRef.modelId,
+    ...(options.modelProfile ? { modelProfile: options.modelProfile } : {}),
     role: requestedRole,
     roleBody: roleResolution.role.body,
     readOnly: roleResolution.role.workspaceReadOnly,
@@ -452,7 +453,7 @@ export async function bootLiveHarsiHost(
     }
 
     const effectiveModelName = `${effectiveModelRef.provider}/${effectiveModelRef.modelId}`;
-    const effectiveModelProfile = resolveModelProfile(
+    const effectiveModelProfile = options.modelProfile ?? resolveModelProfile(
       effectiveModelRef.modelId,
       manifest,
     ).profile;
