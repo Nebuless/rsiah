@@ -25,6 +25,7 @@ import {
   registerRsiOptimizeWorkflow,
   type RsiOptimizeInput,
 } from "./rsi-optimize.js";
+import { createMeasuredRsiWorkflow, type MeasuredRsiOptions } from "./measured-workflow.js";
 import { SimStore } from "./sim-store.js";
 
 export type RecordFrictionTaskInput = {
@@ -85,6 +86,7 @@ export interface ContinualRsiBundle {
   readonly registerWorkflows: (
     engine: WorkflowsEngine,
     defaults?: Partial<RsiOptimizeInput>,
+    measured?: MeasuredRsiOptions,
   ) => void;
   readonly recordUserTurnCorrection: (
     harness: Harness,
@@ -297,14 +299,23 @@ export function createContinualRsiExtension(
     fastLoop,
     namespaceHandlers: fastLoop.namespaceHandlers,
     tools: fastLoop.tools,
-    registerWorkflows: (engine, defaults) => {
-      registerRsiOptimizeWorkflow(engine, {
+    registerWorkflows: (engine, defaults, measured) => {
+      const config = {
         piHome: options.piHome,
         workspaceDir: options.workspaceDir,
         simStore,
         canary,
         ...defaults,
-      });
+      };
+      if (measured) {
+        if (defaults?.baseline || defaults?.evaluator || defaults?.regressionSuite || defaults?.beforePromotion) {
+          throw new Error("Configure measured trials instead of overriding the measured workflow's evidence hooks");
+        }
+        const workflow = createMeasuredRsiWorkflow(config, measured);
+        for (const name of [workflow.name, "rsiOptimize", "rsi_optimize"]) {
+          engine.defineWorkflowFunction({ ...workflow, name });
+        }
+      } else registerRsiOptimizeWorkflow(engine, config);
     },
     recordUserTurnCorrection,
   };

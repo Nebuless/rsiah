@@ -98,6 +98,8 @@ export interface ProbeContext {
 }
 
 export interface ProbeEvalResult {
+  /** Optional host attestation consumed at the mutation boundary. */
+  readonly evidenceKey?: string;
   readonly candidate: EvalScorecard;
   readonly regressionPassed: number;
   readonly regressionTotal: number;
@@ -128,6 +130,7 @@ export interface RsiOptimizeInput {
     diagnosis: DiagnosisResult,
     variantIndex: number,
   ) => Promise<RsiProposal> | RsiProposal;
+  readonly beforePromotion?: (proposal: RsiProposal, evidence: ProbeEvalResult) => Promise<void>;
   readonly evaluator?: (ctx: ProbeContext) => Promise<ProbeEvalResult> | ProbeEvalResult;
 }
 
@@ -690,7 +693,7 @@ export async function executeRsiOptimize(
           candidate,
           regressionPassed: passed,
           regressionTotal: total,
-          observedOutcome: `Probed in worktree (${sandboxBackend}): gatePass=${gatePass.toFixed(2)}`,
+          observedOutcome: `Fallback estimate (${sandboxBackend}): regression cases ${passed}/${total}; gatePass=${gatePass.toFixed(2)}. No model turns, cost, or REPL error rate measured.`,
           ...(forkedConvId !== undefined ? { forkedConvId } : {}),
         };
       } finally {
@@ -1010,6 +1013,7 @@ export async function executeRsiOptimize(
     "commit_and_log",
     { targetPath: selected.proposal.targetPath, tier: selected.tier },
     async () => {
+      await input.beforePromotion?.(selected.proposal, selected.evalResult);
       const normalizedTarget = selected.proposal.targetPath.replace(/\\/g, "/").replace(/^\.\//, "");
       const overlay = normalizedTarget.startsWith("session-overlay/");
       if (overlay) {

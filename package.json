@@ -18,7 +18,8 @@
     "test": "vitest run",
     "test:oracles": "vitest run --config vitest.oracle.config.ts",
     "doctor": "node ./packages/cli/dist/main.js doctor",
-    "eval:rsi": "node ./packages/rsi/dist/eval-cli.js"
+    "eval:rsi": "node ./packages/rsi/dist/eval-cli.js",
+    "eval:rsi:compare": "node ./packages/rsi/dist/compare-cli.js"
   },
   "devDependencies": {
     "@tanstack/oracles": "^0.0.1",

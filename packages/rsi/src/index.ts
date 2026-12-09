@@ -14,3 +14,4 @@ import { HARSI_CORE_DOCS } from "@harsi/core";
 import { RsiFastLoopDoc } from "./fast-loop.js";
 
 export const HARSI_RSI_DOCS = [...HARSI_CORE_DOCS, RsiFastLoopDoc] as const;
+export * from "./measured-workflow.js";

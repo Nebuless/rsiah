@@ -74,3 +74,7 @@ The evaluation report records the requested profile. Compare gate pass rate and 
 | `packages/cli` | Live host composition, terminal UI, headless commands, diagnostics, and replay |
 
 See [the agent specification](specs/harsi-agent-SPEC.md) for the design and [the evaluation fixtures](examples/rsi-harness/README.md) for the archived tasks. Run `npm run typecheck` and `npm test` for regular verification. Oracle-owned behavior has a separate [gap-check workflow](AGENTS.md).
+
+## Measuring recursive improvement
+
+See the [RSI evidence study](specs/rsi-evidence-study.md) for the promotion audit, reproducible negative controls, and the opt-in measured workflow. It compares the same cases on the same deployment before and after a proposed edit, rather than crediting unobserved changes in model behavior. Use `npm run --silent eval:rsi:compare -- reference.json candidate.json` to inspect saved trial batches without inference or promotion.
