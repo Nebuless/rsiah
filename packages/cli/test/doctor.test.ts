@@ -24,7 +24,7 @@ describe("harsi doctor [--fix]", () => {
     const initialReport = await runDoctor({ piHome });
     expect(initialReport.exitCode).toBe(1);
     expect(initialReport.ok).toBe(false);
-    expect(initialReport.checks).toHaveLength(8);
+    expect(initialReport.checks).toHaveLength(9);
     expect(
       initialReport.checks.find((c) => c.id === "harness_git")?.status,
     ).toBe("fail");
@@ -50,7 +50,7 @@ describe("harsi doctor [--fix]", () => {
     expect(fixedParsed.ok).toBe(true);
     expect(fixedParsed.exitCode).toBe(0);
     expect(fixedParsed.fixApplied).toBe(true);
-    expect(fixedParsed.checks).toHaveLength(8);
+    expect(fixedParsed.checks).toHaveLength(9);
     expect(
       fixedParsed.checks.find((c) => c.id === "os_sandbox")?.status,
     ).toBe("pass");
