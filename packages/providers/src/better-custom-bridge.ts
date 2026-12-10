@@ -388,7 +388,9 @@ function buildDiscoveryHeaders(
   const apiKey =
     secret?.apiKey ?? (entry.envVar ? process.env[entry.envVar] : undefined);
   if (apiKey && entry.authMode !== "none") {
-    if (entry.protocol === "anthropic-messages" || entry.authMode === "x-api-key") {
+    if (entry.protocol === "google-generative-ai") {
+      headers["x-goog-api-key"] = apiKey;
+    } else if (entry.protocol === "anthropic-messages" || entry.authMode === "x-api-key") {
       headers["x-api-key"] = apiKey;
     } else {
       headers["authorization"] = `Bearer ${apiKey}`;

@@ -19,7 +19,11 @@ import type {
 export const SYNTHETIC_OPENAI_BASE_URL = "https://api.synthetic.new/openai/v1";
 export const SYNTHETIC_ANTHROPIC_BASE_URL = "https://api.synthetic.new/anthropic";
 export const SYNTHETIC_MODELS_ENDPOINT = "https://api.synthetic.new/openai/v1/models";
+export const SYNTHETIC_QUOTAS_ENDPOINT = "https://api.synthetic.new/v2/quotas";
 export const SYNTHETIC_ENV_VAR = "SYNTHETIC_API_KEY";
+export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+export const OPENROUTER_MODELS_ENDPOINT = "https://openrouter.ai/api/v1/models";
+export const OPENROUTER_ROUTING_SUFFIXES = [":nitro", ":floor", ":free", ":exacto", ":online"] as const;
 
 const ACTIVE_THINKING_LADDER: readonly Exclude<ModelThinkingLevel, "off">[] = [
   "minimal",
@@ -57,6 +61,13 @@ export function isSyntheticModelId(modelId: string | undefined): boolean {
     normalized.startsWith("hf:") ||
     normalized.startsWith("infinite:")
   );
+}
+
+/**
+ * Return true when a Synthetic model ID uses `infinite:` mode (which requires streaming).
+ */
+export function isSyntheticInfiniteModel(modelId: string | undefined): boolean {
+  return typeof modelId === "string" && modelId.trim().toLowerCase().startsWith("infinite:");
 }
 
 /**
@@ -198,33 +209,62 @@ export function parseDiscoveredModelItem(
   const displayName =
     typeof rec.display_name === "string" && rec.display_name.trim().length > 0
       ? rec.display_name.trim()
-      : typeof rec.name === "string" && rec.name.trim().length > 0
-        ? rec.name.trim()
-        : rawId;
+      : typeof rec.displayName === "string" && rec.displayName.trim().length > 0
+        ? rec.displayName.trim()
+        : typeof rec.name === "string" && rec.name.trim().length > 0
+          ? rec.name.trim()
+          : rawId;
+
+  const topProvider =
+    typeof rec.top_provider === "object" &&
+    rec.top_provider !== null &&
+    !Array.isArray(rec.top_provider)
+      ? (rec.top_provider as Record<string, unknown>)
+      : undefined;
 
   const contextWindow =
     typeof rec.context_length === "number" && Number.isFinite(rec.context_length) && rec.context_length > 0
       ? rec.context_length
       : typeof rec.contextWindow === "number" && Number.isFinite(rec.contextWindow) && rec.contextWindow > 0
         ? rec.contextWindow
-        : undefined;
+        : typeof rec.inputTokenLimit === "number" && Number.isFinite(rec.inputTokenLimit) && rec.inputTokenLimit > 0
+          ? rec.inputTokenLimit
+          : typeof topProvider?.context_length === "number" && Number.isFinite(topProvider.context_length) && topProvider.context_length > 0
+            ? topProvider.context_length
+            : undefined;
 
   const maxTokens =
     typeof rec.max_output_length === "number" && Number.isFinite(rec.max_output_length) && rec.max_output_length > 0
       ? rec.max_output_length
-      : typeof rec.max_tokens === "number" && Number.isFinite(rec.max_tokens) && rec.max_tokens > 0
-        ? rec.max_tokens
-        : typeof rec.maxTokens === "number" && Number.isFinite(rec.maxTokens) && rec.maxTokens > 0
-          ? rec.maxTokens
-          : undefined;
+      : typeof rec.outputTokenLimit === "number" && Number.isFinite(rec.outputTokenLimit) && rec.outputTokenLimit > 0
+        ? rec.outputTokenLimit
+        : typeof topProvider?.max_completion_tokens === "number" && Number.isFinite(topProvider.max_completion_tokens) && topProvider.max_completion_tokens > 0
+          ? topProvider.max_completion_tokens
+          : typeof rec.max_tokens === "number" && Number.isFinite(rec.max_tokens) && rec.max_tokens > 0
+            ? rec.max_tokens
+            : typeof rec.maxTokens === "number" && Number.isFinite(rec.maxTokens) && rec.maxTokens > 0
+              ? rec.maxTokens
+              : undefined;
+
+  const architecture =
+    typeof rec.architecture === "object" &&
+    rec.architecture !== null &&
+    !Array.isArray(rec.architecture)
+      ? (rec.architecture as Record<string, unknown>)
+      : undefined;
+  const rawInputModalities = Array.isArray(rec.input_modalities)
+    ? rec.input_modalities
+    : Array.isArray(architecture?.input_modalities)
+      ? architecture.input_modalities
+      : undefined;
 
   let input: ModelInputModality[] | undefined;
-  if (Array.isArray(rec.input_modalities)) {
+  if (Array.isArray(rawInputModalities)) {
     const mods: ModelInputModality[] = [];
-    if (rec.input_modalities.includes("text")) {
+    if (rawInputModalities.includes("text")) {
       mods.push("text");
     }
-    if (rec.input_modalities.includes("image")) {
+    if (rawInputModalities.includes("image")) {
       mods.push("image");
     }
     if (mods.length > 0) {
@@ -245,10 +285,16 @@ export function parseDiscoveredModelItem(
   const supportedFeatures = Array.isArray(rec.supported_features)
     ? rec.supported_features.filter((f): f is string => typeof f === "string")
     : [];
+  const supportedParameters = Array.isArray(rec.supported_parameters)
+    ? rec.supported_parameters.filter((p): p is string => typeof p === "string")
+    : [];
   const reasoning =
     typeof rec.reasoning === "boolean"
       ? rec.reasoning
-      : supportedFeatures.includes("reasoning") || thinkingLevelMap !== undefined
+      : supportedFeatures.includes("reasoning") ||
+          supportedParameters.includes("reasoning") ||
+          supportedParameters.includes("include_reasoning") ||
+          thinkingLevelMap !== undefined
         ? true
         : undefined;
 
@@ -554,8 +600,85 @@ export const SYNTHETIC_ANTHROPIC_PROVIDER_PRESET: CustomProviderConfig<"anthropi
  * (or stored `synthetic` credential) so users can immediately select
  * `synthetic/syn:large:text`, `synthetic/hf:moonshotai/Kimi-K3.1-Pro`, etc.
  */
+export function toSyntheticModelDescriptor(
+  m: CustomModelConfig,
+): Model<"openai-completions"> {
+  return {
+    id: m.id,
+    name: m.name ?? m.id,
+    api: "openai-completions",
+    provider: "synthetic",
+    baseUrl: SYNTHETIC_OPENAI_BASE_URL,
+    input: m.input ? [...m.input] : ["text"],
+    cost: m.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    reasoning: m.reasoning ?? true,
+    ...(m.thinkingLevelMap ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
+    contextWindow: m.contextWindow ?? 128_000,
+    maxTokens: m.maxTokens ?? 65_536,
+    compat: inferSyntheticOpenAICompat(SYNTHETIC_OPENAI_BASE_URL, m),
+  };
+}
+
+export interface SyntheticQuotaStatus {
+  readonly ok: boolean;
+  readonly httpStatus?: number;
+  readonly subscription?: Readonly<Record<string, unknown>>;
+  readonly raw?: unknown;
+  readonly error?: string;
+}
+
+/**
+ * Query Synthetic's `/quotas` endpoint to inspect subscription usage/headroom.
+ */
+export async function fetchSyntheticQuotas(
+  apiKey: string,
+  options: {
+    readonly fetchImpl?: (input: string | URL, init?: RequestInit) => Promise<Response>;
+    readonly signal?: AbortSignal;
+    readonly endpoint?: string;
+  } = {},
+): Promise<SyntheticQuotaStatus> {
+  const fetchFn = options.fetchImpl ?? fetch;
+  const endpoint = options.endpoint ?? SYNTHETIC_QUOTAS_ENDPOINT;
+  try {
+    const resp = await fetchFn(endpoint, {
+      method: "GET",
+      headers: { authorization: `Bearer ${apiKey}` },
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    if (!resp.ok) {
+      return {
+        ok: false,
+        httpStatus: resp.status,
+        error: `Synthetic quotas request failed (${resp.status} ${resp.statusText})`,
+      };
+    }
+    const raw = (await resp.json()) as unknown;
+    const subscription =
+      typeof raw === "object" &&
+      raw !== null &&
+      !Array.isArray(raw) &&
+      typeof (raw as Record<string, unknown>).subscription === "object" &&
+      (raw as Record<string, unknown>).subscription !== null
+        ? ((raw as Record<string, unknown>).subscription as Record<string, unknown>)
+        : undefined;
+    return {
+      ok: true,
+      httpStatus: resp.status,
+      ...(subscription ? { subscription } : {}),
+      raw,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export function createBuiltinSyntheticProvider(
   resolveStoredApiKey?: () => Promise<string | undefined>,
+  extraModels: readonly CustomModelConfig[] = [],
 ): Provider<"openai-completions"> {
   const auth: ProviderAuth = {
     apiKey: {
@@ -575,20 +698,18 @@ export function createBuiltinSyntheticProvider(
     },
   };
 
-  const models: Model<"openai-completions">[] = SYNTHETIC_DEFAULT_MODELS.map((m) => ({
-    id: m.id,
-    name: m.name ?? m.id,
-    api: "openai-completions",
-    provider: "synthetic",
-    baseUrl: SYNTHETIC_OPENAI_BASE_URL,
-    input: m.input ? [...m.input] : ["text"],
-    cost: m.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    reasoning: m.reasoning ?? true,
-    ...(m.thinkingLevelMap ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
-    contextWindow: m.contextWindow ?? 128_000,
-    maxTokens: m.maxTokens ?? 65_536,
-    compat: inferSyntheticOpenAICompat(SYNTHETIC_OPENAI_BASE_URL, m),
-  }));
+  const mergedById = new Map<string, CustomModelConfig>();
+  for (const m of SYNTHETIC_DEFAULT_MODELS) {
+    mergedById.set(m.id, m);
+  }
+  for (const m of extraModels) {
+    const prev = mergedById.get(m.id);
+    mergedById.set(m.id, prev ? { ...prev, ...m } : m);
+  }
+
+  const models: Model<"openai-completions">[] = [...mergedById.values()].map((m) =>
+    toSyntheticModelDescriptor(m),
+  );
 
   return createProvider({
     id: "synthetic",
