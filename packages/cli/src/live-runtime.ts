@@ -458,8 +458,12 @@ export async function bootLiveHarsiHost(
     }
 
     const effectiveModelName = `${effectiveModelRef.provider}/${effectiveModelRef.modelId}`;
-    const effectiveModelProfile = options.modelProfile ?? resolveModelProfile(
+    const resolvedEffectiveModel = models.getModel(
+      effectiveModelRef.provider,
       effectiveModelRef.modelId,
+    );
+    const effectiveModelProfile = options.modelProfile ?? resolveModelProfile(
+      resolvedEffectiveModel ?? effectiveModelRef.modelId,
       manifest,
     ).profile;
     const effectiveThinkingLevel =

@@ -32,6 +32,7 @@ export const BUILTIN_PROVIDER_ENV_VARS = {
   "github-copilot": ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
   openrouter: ["OPENROUTER_API_KEY"],
   google: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+  synthetic: ["SYNTHETIC_API_KEY"],
   "amazon-bedrock": [
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
@@ -39,6 +40,65 @@ export const BUILTIN_PROVIDER_ENV_VARS = {
     "AWS_PROFILE",
   ],
 } as const;
+
+export type BuiltinProviderId = keyof typeof BUILTIN_PROVIDER_ENV_VARS;
+
+export interface ProviderCredentialStatus {
+  readonly providerId: BuiltinProviderId;
+  readonly configured: boolean;
+  readonly source: "stored" | "env" | "none";
+  readonly detail: string;
+}
+
+export async function inspectBuiltinProviderCredentials(
+  credentials: Pick<CredentialStore, "list">,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<readonly ProviderCredentialStatus[]> {
+  let storedMap = new Map<string, string>();
+  try {
+    const listed = await credentials.list();
+    storedMap = new Map(listed.map((item) => [item.providerId, item.type]));
+  } catch {
+    // Treat unreadable/uninitialized store as empty
+  }
+
+  const results: ProviderCredentialStatus[] = [];
+  for (const [providerId, envVars] of Object.entries(BUILTIN_PROVIDER_ENV_VARS) as [
+    BuiltinProviderId,
+    readonly string[],
+  ][]) {
+    const storedType = storedMap.get(providerId);
+    if (storedType) {
+      results.push({
+        providerId,
+        configured: true,
+        source: "stored",
+        detail: `credentials (${storedType})`,
+      });
+      continue;
+    }
+    const matchedEnv = envVars.find((name) => {
+      const val = env[name];
+      return typeof val === "string" && val.trim().length > 0;
+    });
+    if (matchedEnv) {
+      results.push({
+        providerId,
+        configured: true,
+        source: "env",
+        detail: matchedEnv,
+      });
+      continue;
+    }
+    results.push({
+      providerId,
+      configured: false,
+      source: "none",
+      detail: `missing (${envVars.join(" or ")})`,
+    });
+  }
+  return results;
+}
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
