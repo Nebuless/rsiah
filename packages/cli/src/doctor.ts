@@ -20,9 +20,13 @@ import {
 } from "@harsi/guardrails";
 import { EngramClient, MIN_ENGRAM_VERSION } from "@harsi/memory";
 import {
+  FileCredentialStore,
   getBetterCustomPaths,
+  inspectBuiltinProviderCredentials,
+  readCustomProvidersAuth,
   readCustomProvidersConfig,
   readCustomProviderSyncFile,
+  toCustomProviderId,
 } from "@harsi/providers";
 import { ensureKernelVenv } from "@harsi/repl";
 
@@ -39,7 +43,8 @@ export interface DoctorCheckResult {
     | "credentials_split"
     | "harness_git"
     | "tier3_integrity"
-    | "roles_lint";
+    | "roles_lint"
+    | "provider_auth";
   readonly title: string;
   readonly status: DoctorCheckStatus;
   readonly fixed: boolean;
@@ -611,6 +616,51 @@ async function checkRolesFrontmatter(piHome: string): Promise<DoctorCheckResult>
   };
 }
 
+
+async function checkProviderReadiness(piHome: string): Promise<DoctorCheckResult> {
+  const credentials = new FileCredentialStore(piHome);
+  const statuses = await inspectBuiltinProviderCredentials(credentials);
+  const readyLabels = statuses
+    .filter((s) => s.configured)
+    .map((s) => `${s.providerId} (${s.detail})`);
+
+  try {
+    const customCfg = await readCustomProvidersConfig(piHome);
+    const customAuth = await readCustomProvidersAuth(piHome);
+    for (const entry of customCfg.providers) {
+      const pid = toCustomProviderId(entry.slug);
+      const hasSecret = Boolean(customAuth[pid]?.apiKey);
+      const hasEnv = Boolean(entry.envVar && process.env[entry.envVar]?.trim());
+      if (entry.authMode === "none" || hasSecret || hasEnv) {
+        readyLabels.push(
+          `${pid} (${entry.authMode === "none" ? "keyless" : hasSecret ? "stored" : entry.envVar})`,
+        );
+      }
+    }
+  } catch {
+    // Ignore malformed custom provider files here (reported by credentials_split)
+  }
+
+  if (readyLabels.length === 0) {
+    return {
+      id: "provider_auth",
+      title: "Provider credentials readiness",
+      status: "warn",
+      fixed: false,
+      message:
+        "No LLM provider credentials detected; set SYNTHETIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, or ANTHROPIC_API_KEY",
+    };
+  }
+
+  return {
+    id: "provider_auth",
+    title: "Provider credentials readiness",
+    status: "pass",
+    fixed: false,
+    message: `Ready: ${readyLabels.join(", ")}`,
+  };
+}
+
 /**
  * Run all 8 Harsi preflight checks against `piHome` (optionally repairing
  * missing harness/venv/permissions when `fix: true`).
@@ -646,6 +696,7 @@ export async function runDoctor(
     options.expectedTier3Pin,
   );
   const rolesCheck = await checkRolesFrontmatter(piHome);
+  const providerAuthCheck = await checkProviderReadiness(piHome);
 
   const checks: readonly DoctorCheckResult[] = [
     nodeCheck,
@@ -656,6 +707,7 @@ export async function runDoctor(
     harnessCheck,
     tier3Check,
     rolesCheck,
+    providerAuthCheck,
   ];
 
   const hasFailures = checks.some((check) => check.status === "fail");

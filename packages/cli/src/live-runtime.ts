@@ -27,6 +27,7 @@ import {
   FileModelsStore,
   resolveModelAlias,
   resolveOrRegisterModel,
+  selectAvailableDefaultModel,
   syncCustomProvidersIntoModels,
 } from "@harsi/providers";
 import {
@@ -56,6 +57,7 @@ export interface LiveHarsiHostOptions {
   readonly role?: string;
   readonly modelProfile?: ModelProfileTier;
   readonly thinkingLevel?: ModelThinkingLevel;
+  readonly maxTurns?: number;
   readonly noSandbox?: boolean;
   readonly networkAccess?: boolean;
   readonly pythonBin?: string;
@@ -239,10 +241,25 @@ export async function bootLiveHarsiHost(
     repoDir: workspaceDir,
   });
 
+  let fallbackDefaultTarget: string | undefined;
+  if (!options.model && !roleResolution.role.model) {
+    const selected = await selectAvailableDefaultModel({
+      models,
+      credentials,
+      manifest,
+    });
+    if (selected.fallbackApplied) {
+      fallbackDefaultTarget = selected.target;
+    }
+  }
+
   const initialAlias = resolveModelAlias({
     ...(options.model ? { perCallModel: options.model } : {}),
     ...(roleResolution.role.model
       ? { roleFrontmatterModel: roleResolution.role.model }
+      : {}),
+    ...(!options.model && !roleResolution.role.model && fallbackDefaultTarget
+      ? { conversationModel: fallbackDefaultTarget }
       : {}),
     manifest,
     models,
@@ -487,6 +504,9 @@ export async function bootLiveHarsiHost(
             ...(effectiveThinkingLevel
               ? { thinkingLevel: effectiveThinkingLevel }
               : {}),
+            ...(options.maxTurns !== undefined
+              ? { maxTurns: options.maxTurns }
+              : {}),
           },
         },
         BACKGROUND_CONTEXT,
@@ -499,6 +519,9 @@ export async function bootLiveHarsiHost(
           modelTools: [repl.replExecTool, repl.bashTool],
           ...(effectiveThinkingLevel
             ? { thinkingLevel: effectiveThinkingLevel }
+            : {}),
+          ...(options.maxTurns !== undefined
+            ? { maxTurns: options.maxTurns }
             : {}),
         },
         BACKGROUND_CONTEXT,

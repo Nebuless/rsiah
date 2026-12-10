@@ -12,7 +12,15 @@ import {
 import { HarsiTuiApp } from "./app.js";
 import { formatDoctorReport, runDoctor } from "./doctor.js";
 import {
+  FileCredentialStore,
+  inspectBuiltinProviderCredentials,
+  readCustomProvidersAuth,
+  readCustomProvidersConfig,
+  toCustomProviderId,
+} from "@harsi/providers";
+import {
   bootLiveHarsiHost,
+  resolveDefaultPiHome,
   type LiveHarsiHostOptions,
   type LiveHarsiHostRuntime,
 } from "./live-runtime.js";
@@ -37,12 +45,16 @@ export interface InteractiveCliOptions {
   readonly resume: boolean;
   readonly prompt?: string;
   readonly print: boolean;
+  readonly json?: boolean;
+  readonly streamJson?: boolean;
+  readonly maxTurns?: number;
   readonly sessionDbPath?: string;
   readonly engramUrl?: string;
 }
 
 export interface CliRunHooks {
   readonly terminal?: Terminal;
+  readonly stdinText?: string;
   readonly bootRuntime?: (
     options: LiveHarsiHostOptions,
   ) => Promise<Pick<
@@ -53,8 +65,9 @@ export interface CliRunHooks {
 
 export const CLI_USAGE_LINES = [
   "Usage:",
-  "  harsi [-r|--resume] [--model <id>] [--role <name>] [--profile <small|frontier>] [--reasoning <level>] [--pi-home <dir>] [--workspace <dir>] [--no-sandbox] [--prompt <text>] [--print] [--session-db <path>] [--engram-url <url>]",
+  "  harsi [-r|--resume] [--model <id>] [--role <name>] [--profile <small|frontier>] [--reasoning <level>] [--pi-home <dir>] [--workspace <dir>] [--no-sandbox] [--prompt <text|->] [--print] [--json|--stream-json] [--max-turns <n>] [--session-db <path>] [--engram-url <url>]",
   ...MODEL_USAGE,
+  "  harsi auth status [--pi-home <dir>] [--json]",
   "  harsi doctor [--fix] [--json] [--pi-home <path>] [--no-sandbox] [--engram-url <url>]",
   "  harsi replay <convId> --from <entryId> [--model <alias>] [--role <role>] [--dry-run] [--pi-home <dir>] [--workspace <dir>] [--session-db <path>] [--prompt <text>] [--json]",
 ] as const;
@@ -105,6 +118,9 @@ export function parseInteractiveCliArgs(
   let resume = false;
   let prompt: string | undefined;
   let print = false;
+  let json = false;
+  let streamJson = false;
+  let maxTurns: number | undefined;
   let sessionDbPath: string | undefined;
   let engramUrl: string | undefined;
 
@@ -150,6 +166,23 @@ export function parseInteractiveCliArgs(
       resume = true;
     } else if (arg === "--print" && inlineValue === undefined) {
       print = true;
+    } else if (arg === "--json" && inlineValue === undefined) {
+      json = true;
+    } else if (arg === "--stream-json" && inlineValue === undefined) {
+      streamJson = true;
+    } else if (arg === "--max-turns") {
+      const val = takeValue("--max-turns");
+      if (!val.ok) {
+        return { ok: false, stderr: val.stderr };
+      }
+      if (!/^[1-9]\d*$/.test(val.value)) {
+        return {
+          ok: false,
+          stderr: `Invalid value for --max-turns: '${val.value}'. Expected a positive integer.\n`,
+        };
+      }
+      maxTurns = Number(val.value);
+      if (val.consumedNext) i += 1;
     } else if (arg === "--model") {
       const val = takeValue("--model");
       if (!val.ok) {
@@ -250,6 +283,9 @@ export function parseInteractiveCliArgs(
       resume,
       ...(prompt !== undefined ? { prompt } : {}),
       print,
+      ...(json ? { json } : {}),
+      ...(streamJson ? { streamJson } : {}),
+      ...(maxTurns !== undefined ? { maxTurns } : {}),
       ...(sessionDbPath !== undefined ? { sessionDbPath } : {}),
       ...(engramUrl !== undefined ? { engramUrl } : {}),
     },
@@ -264,6 +300,7 @@ function toBootOptions(options: InteractiveCliOptions): LiveHarsiHostOptions {
     ...(options.thinkingLevel !== undefined
       ? { thinkingLevel: options.thinkingLevel }
       : {}),
+    ...(options.maxTurns !== undefined ? { maxTurns: options.maxTurns } : {}),
     ...(options.piHome !== undefined ? { piHome: options.piHome } : {}),
     ...(options.workspaceDir !== undefined
       ? { workspaceDir: options.workspaceDir }
@@ -316,11 +353,35 @@ function extractLatestAssistantReply(
   };
 }
 
+async function readAllStdin(): Promise<string> {
+  if (process.stdin.isTTY) {
+    return "";
+  }
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8").trim();
+}
+
 async function runHeadlessPrompt(
   options: InteractiveCliOptions,
   hooks?: CliRunHooks,
 ): Promise<CliRunResult> {
-  const promptText = options.prompt ?? "";
+  let promptText = options.prompt ?? "";
+  if (promptText.trim() === "-") {
+    promptText =
+      hooks?.stdinText !== undefined
+        ? hooks.stdinText.trim()
+        : await readAllStdin();
+    if (!promptText) {
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: "--prompt - received empty stdin\n",
+      };
+    }
+  }
   const boot = hooks?.bootRuntime ?? bootLiveHarsiHost;
   const runtime = await boot(toBootOptions(options));
   let latestUpdate: HostConversationUpdate = {
@@ -330,6 +391,8 @@ async function runHeadlessPrompt(
   };
   let initialCountSet = false;
   let baselineCount = 0;
+  const streamEvents: string[] = [];
+  let emittedEntries = 0;
 
   const watch = runtime.hostClient.watchConversation(
     runtime.conversationId,
@@ -337,7 +400,22 @@ async function runHeadlessPrompt(
       latestUpdate = update;
       if (!initialCountSet) {
         baselineCount = update.entries.length;
+        emittedEntries = update.entries.length;
         initialCountSet = true;
+      }
+      if (options.streamJson && update.entries.length > emittedEntries) {
+        const newEntries = update.entries.slice(emittedEntries);
+        emittedEntries = update.entries.length;
+        for (const entry of newEntries) {
+          streamEvents.push(
+            JSON.stringify({
+              type: "entry",
+              conversationId: runtime.conversationId,
+              role: entry.message?.role ?? "unknown",
+              entryId: entry.id,
+            }),
+          );
+        }
       }
     },
   );
@@ -361,6 +439,40 @@ async function runHeadlessPrompt(
     await new Promise((resolve) => setTimeout(resolve, 25));
 
     const reply = extractLatestAssistantReply(latestUpdate, baselineCount);
+    const ok = !reply.errorMessage;
+    if (options.streamJson) {
+      streamEvents.push(
+        JSON.stringify({
+          type: "result",
+          ok,
+          conversationId: runtime.conversationId,
+          text: reply.text,
+          ...(reply.errorMessage ? { error: reply.errorMessage } : {}),
+          nestedToolsCount: latestUpdate.nestedTools.length,
+        }),
+      );
+      return {
+        exitCode: ok ? 0 : 1,
+        stdout: `${streamEvents.join("\n")}\n`,
+        stderr: "",
+      };
+    }
+
+    if (options.json) {
+      const payload = {
+        ok,
+        conversationId: runtime.conversationId,
+        text: reply.text,
+        ...(reply.errorMessage ? { error: reply.errorMessage } : {}),
+        nestedToolsCount: latestUpdate.nestedTools.length,
+      };
+      return {
+        exitCode: ok ? 0 : 1,
+        stdout: `${JSON.stringify(payload, null, 2)}\n`,
+        stderr: "",
+      };
+    }
+
     if (reply.errorMessage && reply.text.length === 0) {
       return {
         exitCode: 1,
@@ -633,6 +745,104 @@ async function runReplayCommand(rest: readonly string[]): Promise<CliRunResult> 
   }
 }
 
+
+async function runAuthCommand(rest: readonly string[]): Promise<CliRunResult> {
+  const [action, ...flags] = rest;
+  if (action !== "status") {
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: "Usage: harsi auth status [--pi-home <dir>] [--json]\n",
+    };
+  }
+  let piHome: string | undefined;
+  let json = false;
+  for (let i = 0; i < flags.length; i += 1) {
+    const arg = flags[i];
+    if (arg === "--json") {
+      json = true;
+    } else if (arg === "--pi-home") {
+      const val = readNextFlagValue(flags, i, "--pi-home");
+      if (!val.ok) {
+        return { exitCode: 1, stdout: "", stderr: val.stderr };
+      }
+      piHome = val.value;
+      i += 1;
+    } else {
+      return {
+        exitCode: 1,
+        stdout: "",
+        stderr: `Unknown option for auth status: '${arg}'\n`,
+      };
+    }
+  }
+
+  const resolvedPiHome = resolveDefaultPiHome(piHome);
+  const credentials = new FileCredentialStore(resolvedPiHome);
+  const builtin = await inspectBuiltinProviderCredentials(credentials);
+  const custom: {
+    readonly providerId: string;
+    readonly configured: boolean;
+    readonly source: string;
+    readonly detail: string;
+  }[] = [];
+  try {
+    const cfg = await readCustomProvidersConfig(resolvedPiHome);
+    const authMap = await readCustomProvidersAuth(resolvedPiHome);
+    for (const entry of cfg.providers) {
+      const providerId = toCustomProviderId(entry.slug);
+      const hasSecret = Boolean(authMap[providerId]?.apiKey);
+      const hasEnv = Boolean(entry.envVar && process.env[entry.envVar]?.trim());
+      const configured = entry.authMode === "none" || hasSecret || hasEnv;
+      custom.push({
+        providerId,
+        configured,
+        source:
+          entry.authMode === "none"
+            ? "keyless"
+            : hasSecret
+              ? "stored"
+              : hasEnv
+                ? "env"
+                : "none",
+        detail:
+          entry.authMode === "none"
+            ? "keyless"
+            : hasSecret
+              ? "custom-providers-auth.json"
+              : hasEnv
+                ? entry.envVar!
+                : `missing (${entry.envVar ?? "apiKey"})`,
+      });
+    }
+  } catch {
+    // Best-effort custom provider listing
+  }
+
+  const report = { piHome: resolvedPiHome, builtin, custom };
+  if (json) {
+    return {
+      exitCode: 0,
+      stdout: `${JSON.stringify(report, null, 2)}\n`,
+      stderr: "",
+    };
+  }
+  const lines = [
+    `Provider Auth Status (${resolvedPiHome})`,
+    ...builtin.map(
+      (b) => `  [${b.configured ? "READY" : "MISSING"}] ${b.providerId}: ${b.detail}`,
+    ),
+    ...custom.map(
+      (c) => `  [${c.configured ? "READY" : "MISSING"}] ${c.providerId}: ${c.detail}`,
+    ),
+  ];
+  return {
+    exitCode: 0,
+    stdout: `${lines.join("\n")}\n`,
+    stderr: "",
+  };
+}
+
 export async function runCli(
   argv: readonly string[],
   hooks?: CliRunHooks,
@@ -651,6 +861,7 @@ export async function runCli(
   }
 
   if (subcommand === "models") return runModelsCommand(rest);
+  if (subcommand === "auth") return await runAuthCommand(rest);
   if (subcommand === "doctor") {
     return await runDoctorCommand(rest);
   }
