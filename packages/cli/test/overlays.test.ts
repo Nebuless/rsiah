@@ -265,6 +265,46 @@ describe("ModelSwitcherOverlay", () => {
     switcher.flushPendingInput();
     expect(onClose).toHaveBeenCalledTimes(2);
   });
+
+  it("includes discovered models from syncState alongside configured provider models", async () => {
+    const theme = compileTheme(BUILTIN_THEMES["harsi-midnight"], "truecolor");
+    const spy = createSpyHostClient();
+    spy.client.manageCustomProviders = async () => ({
+      config: {
+        version: 1,
+        providers: [
+          {
+            slug: "ollama-box",
+            protocol: "openai-completions",
+            baseUrl: "http://127.0.0.1:11434/v1",
+            authMode: "none",
+            models: [],
+          },
+        ],
+      },
+      syncState: {
+        version: 1,
+        providers: {
+          "custom.ollama-box": {
+            syncedAt: Date.now(),
+            discoveredModels: [
+              { id: "qwen3-32b", contextWindow: 32768, cost: { input: 0.2, output: 0.6 } },
+            ],
+          },
+        },
+      },
+    });
+
+    const switcher = new ModelSwitcherOverlay({
+      theme,
+      hostClient: spy.client,
+    });
+    await switcher.refreshFromHost();
+    const match = switcher.getEntries().find((e) => e.id === "custom.ollama-box/qwen3-32b");
+    expect(match).toBeDefined();
+    expect(match?.contextWindow).toBe(32768);
+    expect(match?.costInput).toBe(0.2);
+  });
 });
 
 describe("RoleSwitcherOverlay", () => {

@@ -372,6 +372,91 @@ describe("CustomProviderDrawer", () => {
     expect(spy.providerCommands.some((c) => c.action === "remove" && c.slug === "local-proxy")).toBe(true);
     expect(drawer.getProviders().map((p) => p.slug)).not.toContain("local-proxy");
   });
+
+  it("auto-discovers accessible models on save, retains syncState models across drawer close/reopen, and handles discovery failure gracefully", async () => {
+    const theme = compileTheme(BUILTIN_THEMES["harsi-midnight"], "truecolor");
+    const spy = createDrawerSpyHostClient();
+    const syncProviders: Record<string, { discoveredModels: Array<{ id: string }> }> = {};
+    const baseManage = spy.client.manageCustomProviders.bind(spy.client);
+    let failNextDiscover = false;
+
+    spy.client.manageCustomProviders = async (command) => {
+      if (command.action === "list") {
+        const res = await baseManage(command);
+        return {
+          ...res,
+          config: { version: 1, providers: res.providers },
+          syncState: { version: 1, providers: syncProviders },
+        };
+      }
+      if (command.action === "discover" && command.slug) {
+        spy.providerCommands.push(command);
+        if (failNextDiscover) {
+          throw new Error("ECONNREFUSED");
+        }
+        const discovered = [{ id: "qwen3-32b" }, { id: "llama3.3-70b" }];
+        syncProviders[`custom.${command.slug}`] = { discoveredModels: discovered };
+        return { ok: true, slug: command.slug, models: discovered, count: discovered.length };
+      }
+      return baseManage(command);
+    };
+
+    const onProvidersChanged = vi.fn(async () => {});
+    const drawer = new CustomProviderDrawer({
+      theme,
+      hostClient: spy.client,
+      onProvidersChanged,
+    });
+    await drawer.refreshFromHost();
+
+    // Add provider with empty Models field; Ctrl+S should upsert AND auto-discover
+    drawer.handleInput("a");
+    for (const ch of "ollama-box") drawer.handleInput(ch);
+    drawer.handleInput("\t"); // baseUrl
+    for (const ch of "http://127.0.0.1:11434/v1") drawer.handleInput(ch);
+    drawer.handleInput("\x13"); // Ctrl+S
+    await flushMicrotasks();
+
+    expect(
+      spy.providerCommands.some((c) => c.action === "discover" && c.slug === "ollama-box"),
+    ).toBe(true);
+    expect(onProvidersChanged).toHaveBeenCalled();
+    expect(drawer.getMode()).toBe("list");
+    expect(drawer.getSelectedProvider()?.models).toEqual(["qwen3-32b", "llama3.3-70b"]);
+    const firstRender = drawer.render(110).join("\n");
+    expect(firstRender).toContain("(2 models)");
+    expect(firstRender).toContain("qwen3-32b, llama3.3-70b");
+
+    // Simulate closing the drawer and reopening a fresh drawer instance from host list payload
+    drawer.dispose();
+    const reopenedListPayload = await spy.client.manageCustomProviders({ action: "list" });
+    const reopened = new CustomProviderDrawer({
+      theme,
+      hostClient: spy.client,
+      initialData: reopenedListPayload,
+    });
+    // Move selection away and back
+    reopened.handleInput("j");
+    expect(reopened.getSelectedProvider()?.slug).toBe("ollama-box");
+    expect(reopened.getSelectedProvider()?.models).toEqual(["qwen3-32b", "llama3.3-70b"]);
+    const reopenedRender = reopened.render(110).join("\n");
+    expect(reopenedRender).toContain("(2 models)");
+    expect(reopenedRender).toContain("qwen3-32b, llama3.3-70b");
+
+    // Discovery failure after save still keeps provider saved in list mode
+    failNextDiscover = true;
+    reopened.handleInput("a");
+    for (const ch of "offline-gw") reopened.handleInput(ch);
+    reopened.handleInput("\t");
+    for (const ch of "http://127.0.0.1:19999/v1") reopened.handleInput(ch);
+    reopened.handleInput("\x13");
+    await flushMicrotasks();
+
+    expect(reopened.getMode()).toBe("list");
+    expect(reopened.getProviders().map((p) => p.slug)).toContain("offline-gw");
+    expect(reopened.getStatusMessage()).toContain("Saved custom.offline-gw");
+    expect(reopened.getStatusMessage()).toContain("discovery failed");
+  });
 });
 
 describe("SkillsDrawer", () => {

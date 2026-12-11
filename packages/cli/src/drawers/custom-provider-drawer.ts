@@ -51,6 +51,7 @@ export interface CustomProviderDrawerItem {
   readonly envVar?: string;
   readonly hasSecret: boolean;
   readonly models: readonly string[];
+  readonly configuredModels?: readonly string[];
   readonly compat: Readonly<Partial<Record<CustomCompatFlagKey, boolean>>>;
 }
 
@@ -138,6 +139,42 @@ function parseCompatFlags(
   return out;
 }
 
+function extractModelIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  return raw
+    .map((m) =>
+      typeof m === "string"
+        ? m
+        : typeof m === "object" && m !== null && typeof (m as { id?: unknown }).id === "string"
+          ? String((m as { id?: unknown }).id)
+          : "",
+    )
+    .filter((id) => id.length > 0);
+}
+
+function mergeUniqueStrings(
+  first: readonly string[],
+  second: readonly string[],
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of first) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  for (const item of second) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
 export function parseCustomProvidersListPayload(
   data: Readonly<Record<string, unknown>> | undefined,
 ): CustomProviderDrawerItem[] {
@@ -152,6 +189,14 @@ export function parseCustomProvidersListPayload(
     typeof data.config === "object" && data.config !== null
       ? (data.config as { readonly providers?: readonly unknown[] })
       : undefined;
+  const syncState =
+    typeof data.syncState === "object" && data.syncState !== null
+      ? (data.syncState as { readonly providers?: unknown })
+      : undefined;
+  const syncProviders =
+    typeof syncState?.providers === "object" && syncState.providers !== null
+      ? (syncState.providers as Readonly<Record<string, unknown>>)
+      : {};
   const rawProviders = Array.isArray(config?.providers)
     ? config.providers
     : Array.isArray(data.providers)
@@ -168,16 +213,15 @@ export function parseCustomProvidersListPayload(
     if (!slug) {
       continue;
     }
-    const rawModels = Array.isArray(obj.models) ? obj.models : [];
-    const models = rawModels
-      .map((m) =>
-        typeof m === "string"
-          ? m
-          : typeof m === "object" && m !== null && typeof (m as { id?: unknown }).id === "string"
-            ? String((m as { id?: unknown }).id)
-            : "",
-      )
-      .filter((id) => id.length > 0);
+    const providerId = slug.startsWith("custom.") ? slug : `custom.${slug}`;
+    const syncEntry = (syncProviders[providerId] ?? syncProviders[slug]) as
+      | { readonly discoveredModels?: unknown }
+      | undefined;
+    const configuredModels = extractModelIds(obj.models);
+    const discoveredModels = extractModelIds(
+      syncEntry?.discoveredModels ?? obj.discoveredModels,
+    );
+    const models = mergeUniqueStrings(configuredModels, discoveredModels);
     items.push({
       slug,
       name: typeof obj.name === "string" && obj.name.length > 0 ? obj.name : slug,
@@ -189,6 +233,7 @@ export function parseCustomProvidersListPayload(
         : {}),
       hasSecret: Boolean(hasSecretBySlug[slug]),
       models,
+      configuredModels,
       compat: parseCompatFlags(obj.compat),
     });
   }
@@ -309,6 +354,9 @@ export class CustomProviderDrawer implements OverlayLifecycleComponent {
       const data = await this.hostClient.manageCustomProviders({
         action: "list",
       });
+      if (typeof data.syncState === "object" && data.syncState !== null) {
+        this.discoveredBySlug.clear();
+      }
       this.providers = parseCustomProvidersListPayload(data);
       if (this.selectedIndex >= this.providers.length) {
         this.selectedIndex = Math.max(0, this.providers.length - 1);
@@ -422,9 +470,13 @@ export class CustomProviderDrawer implements OverlayLifecycleComponent {
         const title = selected
           ? this.theme.fg("replCardAccent", `custom.${p.slug}`, { bold: true })
           : `custom.${p.slug}`;
+        const rowModels = mergeUniqueStrings(
+          p.models,
+          this.discoveredBySlug.get(p.slug) ?? [],
+        );
         const modelCount = this.theme.fg(
           "footerText",
-          ` (${p.models.length} model${p.models.length === 1 ? "" : "s"})`,
+          ` (${rowModels.length} model${rowModels.length === 1 ? "" : "s"})`,
         );
         lines.push(
           truncateToWidth(
@@ -460,9 +512,10 @@ export class CustomProviderDrawer implements OverlayLifecycleComponent {
             innerWidth,
           ),
         );
-        const discovered = this.discoveredBySlug.get(active.slug);
-        const shownModels =
-          discovered && discovered.length > 0 ? discovered : active.models;
+        const shownModels = mergeUniqueStrings(
+          active.models,
+          this.discoveredBySlug.get(active.slug) ?? [],
+        );
         lines.push(
           truncateToWidth(
             `  ${this.theme.fg("footerText", "Models:")} ${shownModels.length > 0 ? shownModels.join(", ") : "(none)"}`,
@@ -839,7 +892,7 @@ export class CustomProviderDrawer implements OverlayLifecycleComponent {
     this.formAuthMode = item.authMode;
     this.formHadStoredSecret = item.hasSecret;
     this.formEnvVar = item.envVar ?? "";
-    this.formModels = item.models.join(", ");
+    this.formModels = (item.configuredModels ?? item.models).join(", ");
     this.formCompat = { ...item.compat };
     this.statusMessage = "";
     this.statusIsError = false;
@@ -882,19 +935,43 @@ export class CustomProviderDrawer implements OverlayLifecycleComponent {
     }
 
     try {
-      await this.hostClient.manageCustomProviders({
+      const upsertRes = await this.hostClient.manageCustomProviders({
         action: "upsert",
         slug,
         payload,
       });
+      const effectiveSlug =
+        typeof upsertRes.slug === "string" && upsertRes.slug.trim().length > 0
+          ? upsertRes.slug.trim()
+          : slug;
       this.mode = "list";
+
+      let discoverNote = "";
+      let discoverFailed = false;
+      try {
+        const discoverRes = await this.hostClient.manageCustomProviders({
+          action: "discover",
+          slug: effectiveSlug,
+        });
+        const ids = extractModelIds(
+          Array.isArray(discoverRes.models)
+            ? discoverRes.models
+            : discoverRes.discoveredModels,
+        );
+        this.discoveredBySlug.set(effectiveSlug, ids);
+        discoverNote = ` (discovered ${ids.length} model${ids.length === 1 ? "" : "s"})`;
+      } catch (error) {
+        discoverFailed = true;
+        discoverNote = ` (discovery failed: ${error instanceof Error ? error.message : String(error)})`;
+      }
+
       await this.refreshFromHost();
-      const idx = this.providers.findIndex((p) => p.slug === slug);
+      const idx = this.providers.findIndex((p) => p.slug === effectiveSlug);
       if (idx >= 0) {
         this.selectedIndex = idx;
       }
       await this.onProvidersChanged?.();
-      this.setStatus(`Saved custom.${slug}`, false);
+      this.setStatus(`Saved custom.${effectiveSlug}${discoverNote}`, discoverFailed);
     } catch (error) {
       this.setStatus(
         error instanceof Error ? error.message : String(error),
@@ -912,21 +989,12 @@ export class CustomProviderDrawer implements OverlayLifecycleComponent {
         action: "discover",
         slug,
       });
-      const rawModels = Array.isArray(res.models)
-        ? res.models
-        : Array.isArray(res.discoveredModels)
-          ? res.discoveredModels
-          : [];
-      const ids = rawModels
-        .map((m) =>
-          typeof m === "string"
-            ? m
-            : typeof m === "object" && m !== null && typeof (m as { id?: unknown }).id === "string"
-              ? String((m as { id?: unknown }).id)
-              : "",
-        )
-        .filter((id) => id.length > 0);
+      const ids = extractModelIds(
+        Array.isArray(res.models) ? res.models : res.discoveredModels,
+      );
       this.discoveredBySlug.set(slug, ids);
+      await this.refreshFromHost();
+      await this.onProvidersChanged?.();
       this.setStatus(
         `Discovered ${ids.length} model(s) for custom.${slug}`,
         false,

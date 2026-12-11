@@ -157,28 +157,26 @@ export function extractCustomModelsFromHostPayload(
     typeof data.config === "object" && data.config !== null
       ? (data.config as { readonly providers?: readonly unknown[] })
       : undefined;
+  const syncState =
+    typeof data.syncState === "object" && data.syncState !== null
+      ? (data.syncState as { readonly providers?: unknown })
+      : undefined;
+  const syncProviders =
+    typeof syncState?.providers === "object" && syncState.providers !== null
+      ? (syncState.providers as Readonly<Record<string, unknown>>)
+      : {};
   const rawProviders = Array.isArray(config?.providers)
     ? config.providers
     : Array.isArray(data.providers)
       ? data.providers
       : [];
-  const entries: ModelSwitcherEntry[] = [];
+  const byId = new Map<string, ModelSwitcherEntry>();
 
-  for (const rawProv of rawProviders) {
-    if (typeof rawProv !== "object" || rawProv === null) {
-      continue;
+  const upsertModelList = (providerId: string, rawList: unknown): void => {
+    if (!Array.isArray(rawList)) {
+      return;
     }
-    const prov = rawProv as {
-      readonly slug?: unknown;
-      readonly models?: readonly unknown[];
-    };
-    const slug = typeof prov.slug === "string" ? prov.slug : "";
-    if (!slug) {
-      continue;
-    }
-    const providerId = slug.startsWith("custom.") ? slug : `custom.${slug}`;
-    const models = Array.isArray(prov.models) ? prov.models : [];
-    for (const rawModel of models) {
+    for (const rawModel of rawList) {
       const m =
         typeof rawModel === "string"
           ? { id: rawModel }
@@ -194,13 +192,16 @@ export function extractCustomModelsFromHostPayload(
       const fullId = modelId.startsWith(`${providerId}/`)
         ? modelId
         : `${providerId}/${modelId}`;
+      const prev = byId.get(fullId);
       const contextWindow =
-        typeof m.contextWindow === "number" ? m.contextWindow : undefined;
+        typeof m.contextWindow === "number"
+          ? m.contextWindow
+          : prev?.contextWindow;
       const costInput =
-        typeof m.cost?.input === "number" ? m.cost.input : undefined;
+        typeof m.cost?.input === "number" ? m.cost.input : prev?.costInput;
       const costOutput =
-        typeof m.cost?.output === "number" ? m.cost.output : undefined;
-      entries.push({
+        typeof m.cost?.output === "number" ? m.cost.output : prev?.costOutput;
+      byId.set(fullId, {
         id: fullId,
         provider: providerId,
         profile: classifyModelProfile(fullId, DEFAULT_HARNESS_MANIFEST),
@@ -210,8 +211,29 @@ export function extractCustomModelsFromHostPayload(
         isCustom: true,
       });
     }
+  };
+
+  for (const rawProv of rawProviders) {
+    if (typeof rawProv !== "object" || rawProv === null) {
+      continue;
+    }
+    const prov = rawProv as {
+      readonly slug?: unknown;
+      readonly models?: readonly unknown[];
+      readonly discoveredModels?: readonly unknown[];
+    };
+    const slug = typeof prov.slug === "string" ? prov.slug : "";
+    if (!slug) {
+      continue;
+    }
+    const providerId = slug.startsWith("custom.") ? slug : `custom.${slug}`;
+    const syncEntry = (syncProviders[providerId] ?? syncProviders[slug]) as
+      | { readonly discoveredModels?: unknown }
+      | undefined;
+    upsertModelList(providerId, syncEntry?.discoveredModels ?? prov.discoveredModels);
+    upsertModelList(providerId, prov.models);
   }
-  return entries;
+  return [...byId.values()];
 }
 
 /**
