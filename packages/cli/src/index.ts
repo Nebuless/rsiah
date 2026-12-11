@@ -35,3 +35,7 @@ export * from "./tui-adapter.js";
 
 export * from "./overlays/theme-picker.js";
 export * from "./overlays/help-overlay.js";
+export * from "./acp/protocol.js";
+export * from "./acp/server.js";
+export * from "./acp/host-adapter.js";
+export * from "./acp/t3code-integration.js";
