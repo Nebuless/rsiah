@@ -15,6 +15,7 @@ Owns the single live agent tool (`repl_exec`): prompt assembly and model profile
 - `SECTION_4_1_ORDER`, `PromptSectionName`, and `buildReplPrimer` define prompt shape. Section order and names are observable via `previewContext`; changing them is a contract change (profiles, evals, cache behavior).
 - Profiles `small`/`frontier` change primer and REPL ergonomics only — never permissions.
 - Host RPC handlers are the only place Python namespaces can reach the filesystem, guardrails, memory, workflows, or subagents; every handler keeps the guard decision it was given.
+- `configure` carries `wfResults` and `subagentResults` maps; both are merged incrementally (patch wins) and re-sent whenever either is present. `subagents.run|wait|diff|cleanup` guidance cards in `guidance.ts` must match the Python signatures exactly.
 - System paths (`/`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`) stay protected by `isSystemPrefix`.
 - `ensureKernelVenv` prefers `uv`, falls back to `python3 -m venv` + `pip`, and keys the venv on `computeKernelSourceHash`.
 

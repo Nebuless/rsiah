@@ -10,7 +10,8 @@ Builds the live host from the other packages, renders the terminal UI on `@earen
 
 ## Local Contracts
 
-- Flags: `--help`, `--prompt`, `--print` (requires `--prompt`), `--model`, `--role`, `--profile`, `--reasoning|--thinking`, `--pi-home`, `--workspace`, `--session-db`, `--engram-url`, `--resume|--continue`, `--no-sandbox`. Doctor adds `--fix`, `--json`; both accept `--pi-home`/`--engram-url`.
+- Flags: `--help`, `--prompt` (`-` reads stdin), `--print` (requires `--prompt`), `--json`, `--stream-json`, `--max-turns <n>` (positive integer), `--model`, `--role`, `--profile`, `--reasoning|--thinking`, `--pi-home`, `--workspace`, `--session-db`, `--engram-url`, `--resume|--continue`, `--no-sandbox`. Doctor adds `--fix`, `--json`; both accept `--pi-home`/`--engram-url`.
+- Subcommands: `auth status` (credential presence per built-in provider, from `inspectBuiltinProviderCredentials`) and `models list|inspect|check|sync|set-default` (`sync [synthetic|openrouter|all]` writes the registry; `set-default <alias|provider/model>` selects the default). Positional counts are validated per action — keep parser and handler in sync.
 - pi-tui 1.8.0 constraints: main-screen rendering is differential and **throws** if any line exceeds `terminal.columns` — every component must `truncateToWidth`. Suspend/resume uses `stop({ preserveScreen: true })` plus `captureRenderState`/`restoreRenderState`.
 - No business logic here: guardrails, providers, memory, workflows, and RSI behavior belong to their packages. The CLI only wires and renders.
 - Headless paths must stay non-interactive and exit with `CliRunResult.exitCode`.

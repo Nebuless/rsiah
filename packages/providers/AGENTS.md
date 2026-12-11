@@ -13,6 +13,7 @@ Resolves model references to live providers, stores credentials and model regist
 - Secrets live in the credentials dir under `piHome`, never in `harness/providers/` and never in a committed file. Env fallbacks come from `BUILTIN_PROVIDER_ENV_VARS` (e.g. `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `COPILOT_GITHUB_TOKEN`).
 - `add-local` registers a provider only when the slug is unused, never contacts the endpoint, and never persists the key; `--key-env NAME` selects the env var.
 - All registry/credential writes go through `writeFileAtomic` + `withFileLock`; concurrent refresh uses `RefreshWithLockOptions { expiryLeewayMs, now }`.
+- Built-in provider readiness: `inspectBuiltinProviderCredentials` reports presence/source only, `syncBuiltinProviderModels` writes discovered models to the registry, `selectAvailableDefaultModel` picks a default from available credentials. `BuiltinProviderId` is derived from `BUILTIN_PROVIDER_ENV_VARS` — add the env var mapping and the surface together.
 - `tool-call-check` sends a fixed synthetic prompt with one inert tool declaration and a 60s abort. It must never include generated code, workspace content, or session data.
 
 ## Work Guidance

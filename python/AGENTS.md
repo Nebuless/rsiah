@@ -15,6 +15,7 @@ Namespaces: `fs`, `sh`, `mem`, `harness`, `roles`, `wf`, `subagents`, `goal`, `c
 - Protocol: 4-byte big-endian length prefix + JSON (`MAX_FRAME_BYTES` capped at 64 MiB), JSON-RPC 2.0 over the host-bound Unix socket. Keep framing and error handling compatible with the TypeScript REPL bridge. The HMAC session token arrives on **stdin**, never argv/env.
 - The worker never reaches the network, credentials, or paths outside its mounts on its own: every capability is a host RPC call, and a host denial is final.
 - `tools` namespace: permission-filtered catalog plus `<= 8`-line guidance cards; unknown tools return fuzzy suggestions (`get_close_matches`), never a guessed call.
+- `subagents` namespace: `run(role, prompt, workspace="inherit", model, thinking_level, max_turns, max_cost_usd, timeout_ms, schema, wake_parent)` plus `wait(agent_ids, mode="all"|"any", timeout_ms)`, `diff`, `cleanup`, steer/stop/retry. `thinking_level` is `off|minimal|low|medium|high|xhigh`; budgets are `ge` bounded in the `StrictArgsModel` and forwarded to the host, which enforces them. Prefer `wait` over polling loops.
 - Dependencies are pinned in `pyproject.toml`: `ipython >= 8.29`, `cloudpickle >= 3.1`, `pydantic >= 2.10`, `zstandard` only for Python < 3.14 (`compression.zstd` otherwise).
 - `harsi_kernel.egg-info` / `__pycache__` are generated; never commit them.
 
