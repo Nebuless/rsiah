@@ -1,3 +1,8 @@
+import {
+  formatCompactStatusMessage,
+  isProgramStatusDisabled,
+  reportLegacyHerdrSocket,
+} from "./herdr/status.js";
 import { ThemePickerOverlay } from "./overlays/theme-picker.js";
 import { HelpOverlay } from "./overlays/help-overlay.js";
 import { compileTheme, saveThemeSelection } from "./theme/loader.js";
@@ -615,6 +620,7 @@ export class HarsiTuiApp {
   private activeOverlay: ActiveOverlayState | undefined;
   private activeDashboard: DashboardComponent | undefined;
   private lastProgramStatusKey: string | undefined;
+  private wasWorkingForStatus = false;
   private readonly notifiedRefineTaskIds = new Set<string>();
   private activeWaitingCheckpointKeys = new Set<string>();
   private nextCheckpointNoticeSeq = 0;
@@ -2079,27 +2085,40 @@ export class HarsiTuiApp {
     readonly kind?: "permission" | "question" | "auth";
     readonly message?: string;
   }): void {
+    if (isProgramStatusDisabled()) {
+      return;
+    }
     const key = `${status.state}:${status.kind ?? ""}:${status.message ?? ""}`;
     if (key === this.lastProgramStatusKey) {
       return;
     }
     this.lastProgramStatusKey = key;
     this.terminal.setProgramStatus?.(status);
+    void reportLegacyHerdrSocket(status);
   }
 
   private syncProgramStatus(): void {
     if (!this.running) {
       return;
     }
+    const pendingCheckpoint = this.taskGraph.nodes.find((n) => n.status === "waiting_checkpoint");
     const hasPendingCheckpoint =
-      this.activeOverlay?.kind === "checkpoint-modal" ||
-      this.taskGraph.nodes.some((n) => n.status === "waiting_checkpoint");
+      this.activeOverlay?.kind === "checkpoint-modal" || Boolean(pendingCheckpoint);
     if (hasPendingCheckpoint) {
       this.emitProgramStatus({
         state: "blocked",
         app: "harsi",
         kind: "permission",
-        message: "Awaiting checkpoint approval",
+        message: pendingCheckpoint?.label ?? "Awaiting checkpoint approval",
+      });
+      return;
+    }
+    if (this.conversation?.turnError) {
+      this.wasWorkingForStatus = false;
+      this.emitProgramStatus({
+        state: "error",
+        app: "harsi",
+        message: this.conversation.turnError.split(/\r?\n/, 1)[0] ?? "Turn error",
       });
       return;
     }
@@ -2108,13 +2127,34 @@ export class HarsiTuiApp {
       Boolean(this.conversation?.streamingText) ||
       (this.conversation?.nestedTools.some((t) => t.status === "running") ?? false);
     if (isWorking) {
+      this.wasWorkingForStatus = true;
       this.emitProgramStatus({
         state: "working",
         app: "harsi",
-        message: `${this.status.role} · ${this.status.model}`,
+        message: formatCompactStatusMessage({
+          role: this.status.role,
+          model: this.status.model,
+          contextTokens: this.status.contextTokens,
+          usageUsd: this.status.usageUsd,
+        }),
       });
       return;
     }
+    if (this.wasWorkingForStatus && (this.conversation?.entries.length ?? 0) > 0) {
+      this.wasWorkingForStatus = false;
+      this.emitProgramStatus({
+        state: "done",
+        app: "harsi",
+        message: formatCompactStatusMessage({
+          role: this.status.role,
+          model: this.status.model,
+          contextTokens: this.status.contextTokens,
+          usageUsd: this.status.usageUsd,
+        }),
+      });
+      return;
+    }
+    this.wasWorkingForStatus = false;
     this.emitProgramStatus({
       state: "idle",
       app: "harsi",
