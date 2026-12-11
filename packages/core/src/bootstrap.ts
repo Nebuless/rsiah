@@ -4,6 +4,7 @@ import { chmod, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { DEFAULT_HARNESS_MANIFEST } from "./manifest.js";
+import { BUILTIN_ORCHESTRATION_SKILLS } from "./orchestration-skills.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -215,6 +216,13 @@ export async function bootstrapHarsiHome(
     DEFAULT_ROLE_MD,
     createdFiles,
   );
+  for (const skill of BUILTIN_ORCHESTRATION_SKILLS) {
+    await ensureSeedFile(
+      path.join(harnessDir, "skills", skill.slug, skill.filename),
+      skill.content,
+      createdFiles,
+    );
+  }
 
   let gitInitialized = false;
   if (!existsSync(path.join(harnessDir, ".git"))) {
