@@ -52,7 +52,6 @@ import {
 import { TranscriptView } from "./components/transcript.js";
 import { AgentsDashboard } from "./dashboards/agents-dashboard.js";
 import { ContextInspectorDashboard } from "./dashboards/context-inspector.js";
-import type { DashboardComponent } from "./dashboards/shared.js";
 import { SimInspectorDashboard } from "./dashboards/sim-inspector.js";
 import { WorkflowDashboard } from "./dashboards/workflow-dashboard.js";
 import {
@@ -80,6 +79,12 @@ import {
   type ModelSwitcherEntry,
 } from "./overlays/model-switcher.js";
 import {
+  AppInputLifecycleController,
+  type ActiveOverlayKind,
+  type AltScreenViewOptions,
+  type TuiScreenMode,
+} from "./app-input-lifecycle.js";
+import {
   isEscapeKey,
   type OverlayLifecycleComponent,
 } from "./overlays/overlay-frame.js";
@@ -98,14 +103,12 @@ import {
   ProcessTerminal,
   TuiAltScreen,
   TuiMainScreen,
-  piMatchesKey,
   truncateToWidth,
   type Component,
   type OverlayHandle,
   type OverlayOptions,
   type Terminal,
   type TerminalColorMode,
-  type TuiMainScreenRenderState,
 } from "./tui-adapter.js";
 
 function isRefineTaskNode(node: HostTaskGraphNode): boolean {
@@ -158,25 +161,7 @@ function extractRefineFailureReason(node: HostTaskGraphNode): string | undefined
   return undefined;
 }
 
-export type TuiScreenMode = "main" | "alt";
-
-export type ActiveOverlayKind =
-  | "theme-picker"
-  | "help"
-  | "command-palette"
-  | "model-switcher"
-  | "role-switcher"
-  | "sessions"
-  | "checkpoint-modal"
-  | "custom-provider"
-  | "skills"
-  | "custom";
-
-interface ActiveOverlayState {
-  readonly kind: ActiveOverlayKind;
-  readonly component: OverlayLifecycleComponent;
-  readonly handle: OverlayHandle;
-}
+export type { ActiveOverlayKind, AltScreenViewOptions, TuiScreenMode };
 
 function asRecord(
   data: unknown,
@@ -185,27 +170,6 @@ function asRecord(
     return data as Readonly<Record<string, unknown>>;
   }
   return undefined;
-}
-
-function isCtrlM(data: string): boolean {
-  // Legacy terminals encode Enter as '\r' (0x0d), which piMatchesKey also matches as ctrl+m.
-  return data !== "\r" && data !== "\n" && piMatchesKey(data, "ctrl+m");
-}
-
-function isCtrlR(data: string): boolean {
-  return data === "\x12" || piMatchesKey(data, "ctrl+r");
-}
-
-function isCtrlW(data: string): boolean {
-  return data === "\x17" || piMatchesKey(data, "ctrl+w");
-}
-
-function isCtrlA(data: string): boolean {
-  return data === "\x01" || piMatchesKey(data, "ctrl+a");
-}
-
-function isCtrlC(data: string): boolean {
-  return data === "\x03" || piMatchesKey(data, "ctrl+c");
 }
 
 function formatWorkspaceLabel(workspaceRoot: string | undefined): string | undefined {
@@ -319,12 +283,6 @@ class MainWorkspaceLayout implements Component {
   }
 }
 
-function isDashboardComponent(
-  component: Component,
-): component is DashboardComponent {
-  return "capturesViewportInput" in component;
-}
-
 function createNoopWatch<T>(initial: T): WatchHandle<T> {
   const watch = new Watch<T>(initial, () => undefined, () => undefined);
   watch.start(async () => undefined);
@@ -386,12 +344,6 @@ function createFallbackHostClient(
     manageSkills: async () => ({}),
     runOAuthLogin: async () => undefined,
   };
-}
-
-export interface AltScreenViewOptions {
-  readonly title?: string;
-  readonly root?: Component;
-  readonly lines?: readonly string[];
 }
 
 export interface KeyActionEvent {
@@ -610,15 +562,12 @@ export class HarsiTuiApp {
   private readonly telemetryRail: TelemetryRailComponent;
   private readonly altDashboard: AltScreenDashboard;
   private readonly mainLayout: MainWorkspaceLayout;
+  private readonly inputLifecycle: AppInputLifecycleController;
 
-  private mode: TuiScreenMode = "main";
   private mainScope: KeyScope = "editor";
   private railOpen = false;
   private running = false;
   private isRendering = false;
-  private savedMainRenderState: TuiMainScreenRenderState | undefined;
-  private activeOverlay: ActiveOverlayState | undefined;
-  private activeDashboard: DashboardComponent | undefined;
   private lastProgramStatusKey: string | undefined;
   private wasWorkingForStatus = false;
   private readonly notifiedRefineTaskIds = new Set<string>();
@@ -640,8 +589,6 @@ export class HarsiTuiApp {
   private unsubSlots: (() => void) | undefined;
   private unsubTheme: (() => void) | undefined;
   private unsubKeymap: (() => void) | undefined;
-  private unsubMainInput: (() => void) | undefined;
-  private unsubAltInput: (() => void) | undefined;
 
   constructor(options: HarsiTuiAppOptions = {}) {
     this.piHome = options.piHome ?? process.env["HARSI_HOME"] ?? path.join(os.homedir(), ".harsi");
@@ -880,6 +827,47 @@ export class HarsiTuiApp {
     this.mainScreen.addChild(this.mainLayout);
     this.mainScreen.setFocus(this.editorBar);
     this.altScreen.setLayoutRoot(this.altDashboard);
+    this.inputLifecycle = new AppInputLifecycleController({
+      isRunning: () => this.running,
+      getMainScope: () => this.mainScope,
+      mainScreen: this.mainScreen,
+      altScreen: this.altScreen,
+      altDashboard: this.altDashboard,
+      editor: this.editorBar,
+      renderNow: () => this.renderNow(),
+      resolveAction: (data, scope) =>
+        this.keymapManager.resolveAction(data, scope),
+      ...(this.onExitCallback ? { onExit: this.onExitCallback } : {}),
+      onAction: (event) => this.onAction?.(event),
+      onPreScopeKey: (_data, action) =>
+        this.handlePreScopeDomainKey(action),
+      onReplCardKey: (data, action) =>
+        this.handleReplCardDomainKey(data, action),
+      onEditorKey: (data) => this.handleEditorDomainKey(data),
+      toggleTelemetryRail: () => this.toggleTelemetryRail(),
+      focusEditor: () => this.focusEditor(),
+      openHelp: () => {
+        this.openHelp();
+      },
+      openCommandPalette: () => {
+        this.openCommandPalette();
+      },
+      openCheckpointModal: () => {
+        this.openCheckpointModal();
+      },
+      openModelSwitcher: () => {
+        this.openModelSwitcher();
+      },
+      openRoleSwitcher: () => {
+        this.openRoleSwitcher();
+      },
+      openWorkflowDashboard: () => {
+        this.openWorkflowDashboard();
+      },
+      openAgentsDashboard: () => {
+        this.openAgentsDashboard();
+      },
+    });
 
     this.lastAccountedOverlayCount = this.status.sessionOverlayCount;
     this.seedBaselineTaskGraph(this.taskGraph);
@@ -890,7 +878,7 @@ export class HarsiTuiApp {
   }
 
   getMode(): TuiScreenMode {
-    return this.mode;
+    return this.inputLifecycle.getMode();
   }
 
   getTheme(): ResolvedTheme {
@@ -1067,7 +1055,7 @@ export class HarsiTuiApp {
     if (input === "/editor") {
       const current = this.editorBar.getText();
       const draft = current.trim() === "/editor" ? "" : current;
-      const resume = this.running && this.mode === "main";
+      const resume = this.running && this.inputLifecycle.getMode() === "main";
       if (resume) this.mainScreen.stop({ preserveScreen: true });
       let edited: string | null = null;
       let failed = false;
@@ -1228,11 +1216,12 @@ export class HarsiTuiApp {
     if (this.running) {
       return;
     }
+    this.inputLifecycle.exitAltScreen();
     this.running = true;
 
     this.attachHostWatches();
     this.attachConfigListeners();
-    this.attachInputListeners();
+    this.inputLifecycle.attachInputListeners();
 
     if (this.watchConfig) {
       this.themeManager.startWatching(this.themeDebounceMs);
@@ -1240,7 +1229,6 @@ export class HarsiTuiApp {
     }
 
     this.syncComponents();
-    this.mode = "main";
     this.mainScreen.start();
     this.mainScreen.renderNow(true);
   }
@@ -1250,10 +1238,6 @@ export class HarsiTuiApp {
       return;
     }
     this.running = false;
-
-    if (this.activeOverlay || this.mainScreen.hasOverlay()) {
-      this.hideOverlay();
-    }
 
     this.themeManager.stopWatching();
     this.keymapManager.stopWatching();
@@ -1271,83 +1255,16 @@ export class HarsiTuiApp {
     this.unsubTheme = undefined;
     this.unsubKeymap?.();
     this.unsubKeymap = undefined;
-    this.unsubMainInput?.();
-    this.unsubMainInput = undefined;
-    this.unsubAltInput?.();
-    this.unsubAltInput = undefined;
-
-    if (this.mode === "alt") {
-      this.activeDashboard?.dispose?.();
-      this.activeDashboard = undefined;
-      this.altScreen.setFocus(null);
-      this.altScreen.stop({ preserveScreen: true });
-      this.mode = "main";
-    } else {
-      this.mainScreen.stop({ preserveScreen: true });
-    }
+    this.inputLifecycle.stop();
     this.emitProgramStatus({ state: "clear" });
   }
 
   enterAltScreen(options: AltScreenViewOptions = {}): void {
-    this.activeDashboard?.dispose?.();
-    this.activeDashboard = undefined;
-
-    if (options.root) {
-      if (isDashboardComponent(options.root)) {
-        this.activeDashboard = options.root;
-      }
-      this.altScreen.setLayoutRoot(options.root);
-      this.altScreen.setFocus(options.root);
-    } else {
-      this.altDashboard.configure(options);
-      this.altScreen.setLayoutRoot(this.altDashboard);
-      this.altScreen.setFocus(null);
-    }
-
-    if (this.mode === "alt") {
-      if (this.running) {
-        this.altScreen.invalidate();
-        this.altScreen.renderNow(true);
-      }
-      return;
-    }
-
-    if (this.running) {
-      this.savedMainRenderState = this.mainScreen.captureRenderState();
-      this.mainScreen.stop({ preserveScreen: true });
-    }
-
-    this.mode = "alt";
-    if (this.running) {
-      this.altScreen.start();
-      this.altScreen.renderNow(true);
-    }
+    this.inputLifecycle.enterAltScreen(options);
   }
 
   exitAltScreen(): void {
-    if (this.mode !== "alt") {
-      return;
-    }
-
-    this.activeDashboard?.dispose?.();
-    this.activeDashboard = undefined;
-    this.altScreen.setFocus(null);
-
-    if (this.running) {
-      this.altScreen.stop({ preserveScreen: true });
-    }
-
-    this.mode = "main";
-
-    if (this.running) {
-      if (this.savedMainRenderState) {
-        this.mainScreen.restoreRenderState(this.savedMainRenderState);
-        this.savedMainRenderState = undefined;
-      }
-      this.mainScreen.start();
-      this.mainScreen.invalidate();
-      this.mainScreen.renderNow();
-    }
+    this.inputLifecycle.exitAltScreen();
   }
 
   private getEffectiveHostClient(): HarsiHostClient {
@@ -1449,11 +1366,11 @@ export class HarsiTuiApp {
   }
 
   getActiveOverlayKind(): ActiveOverlayKind | undefined {
-    return this.activeOverlay?.kind;
+    return this.inputLifecycle.getActiveOverlay()?.kind;
   }
 
   getActiveOverlayComponent(): OverlayLifecycleComponent | undefined {
-    return this.activeOverlay?.component;
+    return this.inputLifecycle.getActiveOverlay()?.component;
   }
 
   openThemePicker(): ThemePickerOverlay {
@@ -1484,7 +1401,7 @@ export class HarsiTuiApp {
         void this.submitInput(item.executeValue);
       },
       onClose: () => {
-        if (this.activeOverlay?.component === overlay) {
+        if (this.inputLifecycle.getActiveOverlay()?.component === overlay) {
           this.hideOverlay();
         }
       },
@@ -1494,7 +1411,7 @@ export class HarsiTuiApp {
     });
     if (this.hostClient) {
       void this.refreshCustomModels().then(() => {
-        if (this.activeOverlay?.component !== overlay) {
+        if (this.inputLifecycle.getActiveOverlay()?.component !== overlay) {
           return;
         }
         const nextModelIds = this.getPaletteModelIds();
@@ -1721,31 +1638,7 @@ export class HarsiTuiApp {
     component: T,
     options?: OverlayOptions,
   ): T {
-    if (this.activeOverlay || this.mainScreen.hasOverlay()) {
-      this.closeOverlayInternal(false);
-    }
-    const handle = this.mainScreen.showOverlay(component, options);
-    this.activeOverlay = {
-      kind,
-      component,
-      handle,
-    };
-    if (this.running && this.mode === "main") {
-      this.mainScreen.renderNow();
-    }
-    return component;
-  }
-
-  private closeOverlayInternal(shouldRender: boolean): void {
-    const current = this.activeOverlay;
-    this.activeOverlay = undefined;
-    current?.component.dispose?.();
-    if (this.mainScreen.hasOverlay()) {
-      this.mainScreen.hideOverlay();
-    }
-    if (shouldRender && this.running && this.mode === "main") {
-      this.mainScreen.renderNow();
-    }
+    return this.inputLifecycle.openManagedOverlay(kind, component, options);
   }
 
   showOverlay(
@@ -1757,11 +1650,11 @@ export class HarsiTuiApp {
       component as OverlayLifecycleComponent,
       options,
     );
-    return this.activeOverlay!.handle;
+    return this.inputLifecycle.getActiveOverlay()!.handle;
   }
 
   hideOverlay(): void {
-    this.closeOverlayInternal(true);
+    this.inputLifecycle.closeOverlayInternal(true);
   }
 
   updateStatus(nextStatus: HostStatusSnapshot): void {
@@ -1800,7 +1693,7 @@ export class HarsiTuiApp {
     }
     this.isRendering = true;
     try {
-      if (this.mode === "alt") {
+      if (this.inputLifecycle.getMode() === "alt") {
         this.altScreen.invalidate();
         this.altScreen.renderNow(force);
       } else {
@@ -2061,18 +1954,20 @@ export class HarsiTuiApp {
       taskGraph: this.taskGraph,
       theme,
     });
-    if (this.activeDashboard) {
-      this.activeDashboard.setTheme?.(theme);
-      this.activeDashboard.updateStatus?.(this.status);
-      this.activeDashboard.updateTaskGraph?.(this.taskGraph);
+    const activeDashboard = this.inputLifecycle.getActiveDashboard();
+    if (activeDashboard) {
+      activeDashboard.setTheme?.(theme);
+      activeDashboard.updateStatus?.(this.status);
+      activeDashboard.updateTaskGraph?.(this.taskGraph);
     }
-    if (this.activeOverlay) {
-      this.activeOverlay.component.setTheme?.(theme);
+    const activeOverlay = this.inputLifecycle.getActiveOverlay();
+    if (activeOverlay) {
+      activeOverlay.component.setTheme?.(theme);
       if (
-        this.activeOverlay.kind === "checkpoint-modal" &&
-        this.activeOverlay.component instanceof CheckpointModal
+        activeOverlay.kind === "checkpoint-modal" &&
+        activeOverlay.component instanceof CheckpointModal
       ) {
-        this.activeOverlay.component.updateFromTaskGraph(this.taskGraph);
+        activeOverlay.component.updateFromTaskGraph(this.taskGraph);
       }
     }
 
@@ -2103,7 +1998,7 @@ export class HarsiTuiApp {
     }
     const pendingCheckpoint = this.taskGraph.nodes.find((n) => n.status === "waiting_checkpoint");
     const hasPendingCheckpoint =
-      this.activeOverlay?.kind === "checkpoint-modal" || Boolean(pendingCheckpoint);
+      this.inputLifecycle.getActiveOverlay()?.kind === "checkpoint-modal" || Boolean(pendingCheckpoint);
     if (hasPendingCheckpoint) {
       this.emitProgramStatus({
         state: "blocked",
@@ -2219,260 +2114,84 @@ export class HarsiTuiApp {
     });
   }
 
-  private attachInputListeners(): void {
-    this.unsubMainInput = this.mainScreen.addInputListener((data) => {
-      const scope: KeyScope = this.mainScreen.hasOverlay()
-        ? "overlay"
-        : this.mainScope;
-      if (isCtrlC(data) && this.onExitCallback) {
-        this.onExitCallback();
-        return { consume: true };
-      }
-      const action = this.keymapManager.resolveAction(data, scope);
+  flushPendingInput(): void {
+    this.inputLifecycle.flushPendingInput();
+  }
 
-      if (scope === "overlay") {
-        if (action === "overlay.dismiss" || isEscapeKey(data)) {
-          if (this.activeOverlay?.component.handleEscape?.()) {
-            this.renderNow();
-            return { consume: true };
-          }
-          this.hideOverlay();
-          return { consume: true };
-        }
-        if (action) {
-          const handled = this.onAction?.({
-            action,
-            mode: "main",
-            scope,
-            rawInput: data,
-          });
-          if (handled) {
-            return { consume: true };
-          }
-          if (action === "palette.open") {
-            this.openCommandPalette();
-            return { consume: true };
-          }
-          if (action === "checkpoint.open") {
-            this.openCheckpointModal();
-            return { consume: true };
-          }
-        }
-        if (isCtrlM(data)) {
-          this.openModelSwitcher();
-          return { consume: true };
-        }
-        if (isCtrlR(data)) {
-          this.openRoleSwitcher();
-          return { consume: true };
-        }
-        if (isCtrlW(data)) {
-          this.hideOverlay();
-          this.openWorkflowDashboard();
-          return { consume: true };
-        }
-        if (isCtrlA(data)) {
-          this.hideOverlay();
-          this.openAgentsDashboard();
-          return { consume: true };
-        }
-        return undefined;
-      }
-
-      if (scope === "editor" && data === "?" && this.editorBar.getText() === "" && !this.editorBar.isAutocompleteOpen()) {
-        this.openHelp();
-        return { consume: true };
-      }
-      if (!this.editorBar.isAutocompleteOpen() && action === "cycleRole") {
-        const roles = ["developer", "scout", "reviewer"];
-        const role = roles[(roles.indexOf(this.status.role) + 1) % roles.length]!;
-        this.status = { ...this.status, role };
-        this.transcript.addNotice(`Role -> ${role}`);
-        this.syncComponents();
+  private handlePreScopeDomainKey(
+    action: HarsiKeyAction | null | undefined,
+  ): true | void {
+    if (!this.editorBar.isAutocompleteOpen() && action === "cycleRole") {
+      const roles = ["developer", "scout", "reviewer"];
+      const role = roles[(roles.indexOf(this.status.role) + 1) % roles.length]!;
+      this.status = { ...this.status, role };
+      this.transcript.addNotice(`Role -> ${role}`);
+      this.syncComponents();
+      this.renderNow();
+      void this.hostClient?.switchRole(role).catch((error: unknown) => {
+        this.transcript.addNotice(`Failed to switch role: ${String(error)}`);
         this.renderNow();
-        void this.hostClient?.switchRole(role).catch((error: unknown) => {
-          this.transcript.addNotice(`Failed to switch role: ${String(error)}`);
-          this.renderNow();
-        });
-        return { consume: true };
-      }
-      if (!this.editorBar.isAutocompleteOpen() && action === "cycleReasoning") {
-        const levels = ["off", "low", "medium", "high", "xhigh"] as const;
-        const level = levels[(levels.findIndex((item) => item === (this.status.thinkingLevel ?? "off")) + 1) % levels.length]!;
-        this.status = { ...this.status, thinkingLevel: level };
-        this.transcript.addNotice(`Reasoning -> ${level}`);
-        this.syncComponents();
-        this.renderNow();
-        void this.hostClient?.setThinkingLevel?.(level).catch((error: unknown) => {
-          this.transcript.addNotice(`Failed to set reasoning: ${String(error)}`);
-          this.renderNow();
-        });
-        return { consume: true };
-      }
-
-      if (scope === "replCard") {
-        if (action) {
-          const handled = this.onAction?.({
-            action,
-            mode: "main",
-            scope,
-            rawInput: data,
-          });
-          if (handled) {
-            return { consume: true };
-          }
-        }
-        if (action === "repl.togglePython" || data === "\r" || data === "\n") {
-          if (this.transcript.toggleFocusedCardMode("python")) {
-            this.renderNow();
-          }
-          return { consume: true };
-        }
-        if (action === "repl.toggleDiff") {
-          if (this.transcript.toggleFocusedCardMode("diff")) {
-            this.renderNow();
-          }
-          return { consume: true };
-        }
-        if (action === "repl.toggleSpillover") {
-          if (this.transcript.toggleFocusedCardMode("spillover")) {
-            this.renderNow();
-          }
-          return { consume: true };
-        }
-        if (data === "\x1b" || action === "overlay.dismiss") {
-          this.focusEditor();
-          return { consume: true };
-        }
-        if (data === "\x1b[A" || data === "k") {
-          this.transcript.focusPreviousCard();
-          this.renderNow();
-          return { consume: true };
-        }
-        if (data === "\x1b[B" || data === "j") {
-          this.transcript.focusNextCard();
-          this.renderNow();
-          return { consume: true };
-        }
-        if (action === "palette.open") {
-          this.openCommandPalette();
-          return { consume: true };
-        }
-        if (action === "checkpoint.open") {
-          this.openCheckpointModal();
-          return { consume: true };
-        }
-        if (action === "toggleTelemetryRail") {
-          this.toggleTelemetryRail();
-          return { consume: true };
-        }
-        if (isCtrlM(data)) {
-          this.openModelSwitcher();
-          return { consume: true };
-        }
-        if (isCtrlR(data)) {
-          this.openRoleSwitcher();
-          return { consume: true };
-        }
-        if (isCtrlW(data)) {
-          this.openWorkflowDashboard();
-          return { consume: true };
-        }
-        if (isCtrlA(data)) {
-          this.openAgentsDashboard();
-          return { consume: true };
-        }
-        return undefined;
-      }
-
-      if (
-        isEscapeKey(data) &&
-        !this.editorBar.isAutocompleteOpen() &&
-        this.conversation?.isWorking
-      ) {
-        this.transcript.addNotice("Stopping agent…");
-        this.renderNow();
-        if (this.hostClient?.abortActiveRun) {
-          void this.hostClient.abortActiveRun().catch(() => undefined);
-        }
-        return { consume: true };
-      }
-
-      if (action) {
-        const handled = this.onAction?.({
-          action,
-          mode: "main",
-          scope,
-          rawInput: data,
-        });
-        if (handled) {
-          return { consume: true };
-        }
-      }
-      if (action === "palette.open") {
-        this.openCommandPalette();
-        return { consume: true };
-      }
-      if (action === "checkpoint.open") {
-        this.openCheckpointModal();
-        return { consume: true };
-      }
-      if (action === "toggleTelemetryRail") {
-        this.toggleTelemetryRail();
-        return { consume: true };
-      }
-      if (isCtrlM(data)) {
-        this.openModelSwitcher();
-        return { consume: true };
-      }
-      if (isCtrlR(data)) {
-        this.openRoleSwitcher();
-        return { consume: true };
-      }
-      if (isCtrlW(data)) {
-        this.openWorkflowDashboard();
-        return { consume: true };
-      }
-      if (isCtrlA(data)) {
-        this.openAgentsDashboard();
-        return { consume: true };
-      }
-      return undefined;
-    });
-
-    this.unsubAltInput = this.altScreen.addInputListener((data) => {
-      if (isCtrlC(data) && this.onExitCallback) {
-        this.onExitCallback();
-        return { consume: true };
-      }
-      const scope: KeyScope = "dashboard";
-      const action = this.keymapManager.resolveAction(data, scope);
-      if (action === "overlay.dismiss" || isEscapeKey(data)) {
-        if (this.activeDashboard?.handleEscape?.()) {
-          this.renderNow();
-          return { consume: true };
-        }
-        this.exitAltScreen();
-        return { consume: true };
-      }
-      if (isCtrlW(data)) {
-        this.openWorkflowDashboard();
-        return { consume: true };
-      }
-      if (isCtrlA(data)) {
-        this.openAgentsDashboard();
-        return { consume: true };
-      }
-      if (!action) {
-        return undefined;
-      }
-      const handled = this.onAction?.({
-        action,
-        mode: "alt",
-        scope,
-        rawInput: data,
       });
-      return handled ? { consume: true } : undefined;
-    });
+      return true;
+    }
+    if (!this.editorBar.isAutocompleteOpen() && action === "cycleReasoning") {
+      const levels = ["off", "low", "medium", "high", "xhigh"] as const;
+      const level = levels[(levels.findIndex((item) => item === (this.status.thinkingLevel ?? "off")) + 1) % levels.length]!;
+      this.status = { ...this.status, thinkingLevel: level };
+      this.transcript.addNotice(`Reasoning -> ${level}`);
+      this.syncComponents();
+      this.renderNow();
+      void this.hostClient?.setThinkingLevel?.(level).catch((error: unknown) => {
+        this.transcript.addNotice(`Failed to set reasoning: ${String(error)}`);
+        this.renderNow();
+      });
+      return true;
+    }
+  }
+
+  private handleReplCardDomainKey(
+    data: string,
+    action: HarsiKeyAction | null | undefined,
+  ): true | void {
+    if (action === "repl.togglePython" || data === "\r" || data === "\n") {
+      this.transcript.toggleFocusedCardMode("python");
+      this.renderNow();
+      return true;
+    }
+    if (action === "repl.toggleDiff") {
+      this.transcript.toggleFocusedCardMode("diff");
+      this.renderNow();
+      return true;
+    }
+    if (action === "repl.toggleSpillover") {
+      this.transcript.toggleFocusedCardMode("spillover");
+      this.renderNow();
+      return true;
+    }
+    if (data === "\x1b[A" || data === "k") {
+      this.transcript.focusPreviousCard();
+      this.renderNow();
+      return true;
+    }
+    if (data === "\x1b[B" || data === "j") {
+      this.transcript.focusNextCard();
+      this.renderNow();
+      return true;
+    }
+  }
+
+  private handleEditorDomainKey(data: string): true | void {
+    if (
+      isEscapeKey(data) &&
+      !this.editorBar.isAutocompleteOpen() &&
+      this.conversation?.isWorking
+    ) {
+      this.transcript.addNotice("Stopping agent…");
+      this.renderNow();
+      if (this.hostClient?.abortActiveRun) {
+        void this.hostClient.abortActiveRun().catch(() => undefined);
+      }
+      return true;
+    }
   }
 }

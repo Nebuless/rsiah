@@ -31,6 +31,7 @@ describe("theme and help overlays", () => {
       terminal.sendInput("\x1b[B");
       expect(app.getTheme().name).toBe("catppuccin-mocha");
       terminal.sendInput("\x1b");
+      app.flushPendingInput();
       expect(app.getTheme().name).toBe("tokyo-dusk");
       await app.submitInput("/theme");
       terminal.sendInput("\x1b[B");
@@ -44,10 +45,12 @@ describe("theme and help overlays", () => {
       for (const ch of "ctrl+p") terminal.sendInput(ch);
       expect(terminal.getVisibleText().toLowerCase()).toContain("ctrl+p");
       terminal.sendInput("\x1b");
+      app.flushPendingInput();
       app.getEditorBar().setText("");
       terminal.sendInput("?");
       expect(app.getActiveOverlayKind()).toBe("help");
       terminal.sendInput("\x1b");
+      app.flushPendingInput();
       app.getEditorBar().setText("hello");
       terminal.sendInput("?");
       expect(app.getActiveOverlayKind()).toBeUndefined();

@@ -6,7 +6,7 @@ Builds the live host from the other packages, renders the terminal UI on `@earen
 
 ## Ownership
 
-`main.ts` (argument parsing, `CliRunResult`), `live-runtime.ts` (`bootLiveHarsiHost`), `app.ts` + `components/`/`overlays/`/`drawers/`/`dashboards/`/`keymap/`/`theme/`/`slots/` (TUI), `commands/` (parser + handlers), `doctor.ts`, `replay.ts`, `model-commands.ts`, `tui-adapter.ts`, `register-local.ts`. `PI-TUI-API-NOTES.md` records verified pi-tui facts.
+`main.ts` (argument parsing, `CliRunResult`), `live-runtime.ts` (`bootLiveHarsiHost`), `app.ts` + `app-input-lifecycle.ts` + `components/`/`overlays/`/`drawers/`/`dashboards/`/`keymap/`/`theme/`/`slots/` (TUI), `commands/` (parser + handlers), `doctor.ts`, `replay.ts`, `model-commands.ts`, `tui-adapter.ts`, `register-local.ts`. `PI-TUI-API-NOTES.md` records verified pi-tui facts.
 
 ## Local Contracts
 

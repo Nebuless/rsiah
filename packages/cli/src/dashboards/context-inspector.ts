@@ -4,6 +4,7 @@ import type {
   HarsiHostClient,
   HostStatusSnapshot,
 } from "@harsi/core";
+import { NonTextPasteAdapter } from "../overlays/menu-input-adapter.js";
 import { isDownKey, isUpKey } from "../overlays/overlay-frame.js";
 import type { ResolvedTheme } from "../theme/loader.js";
 import { truncateToWidth } from "../tui-adapter.js";
@@ -46,6 +47,11 @@ export class ContextInspectorDashboard implements DashboardComponent {
   private loadError: string | undefined;
   private scrollOffset = 0;
   private disposed = false;
+  private readonly inputAdapter = new NonTextPasteAdapter({
+    onKey: (key) => {
+      this.handleKeyInput(key);
+    },
+  });
 
   constructor(options: ContextInspectorDashboardOptions) {
     this.hostClient = options.hostClient;
@@ -98,6 +104,7 @@ export class ContextInspectorDashboard implements DashboardComponent {
 
   dispose(): void {
     this.disposed = true;
+    this.inputAdapter.dispose();
   }
 
   invalidate(): void {
@@ -105,6 +112,10 @@ export class ContextInspectorDashboard implements DashboardComponent {
   }
 
   handleInput(data: string): void {
+    this.inputAdapter.push(data);
+  }
+
+  private handleKeyInput(data: string): void {
     if (isUpKey(data)) {
       this.scrollOffset = Math.max(0, this.scrollOffset - 1);
       this.onInvalidate?.();

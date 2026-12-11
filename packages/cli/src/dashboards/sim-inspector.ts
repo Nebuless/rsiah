@@ -3,6 +3,7 @@ import type {
   HostStatusSnapshot,
   SimRecordSummary,
 } from "@harsi/core";
+import { NonTextPasteAdapter } from "../overlays/menu-input-adapter.js";
 import { isDownKey, isUpKey } from "../overlays/overlay-frame.js";
 import type { ResolvedTheme } from "../theme/loader.js";
 import { truncateToWidth } from "../tui-adapter.js";
@@ -79,6 +80,11 @@ export class SimInspectorDashboard implements DashboardComponent {
   private feedbackMessage: string | undefined;
   private scrollOffset = 0;
   private disposed = false;
+  private readonly inputAdapter = new NonTextPasteAdapter({
+    onKey: (key) => {
+      this.handleKeyInput(key);
+    },
+  });
 
   constructor(options: SimInspectorDashboardOptions) {
     this.hostClient = options.hostClient;
@@ -137,6 +143,7 @@ export class SimInspectorDashboard implements DashboardComponent {
 
   dispose(): void {
     this.disposed = true;
+    this.inputAdapter.dispose();
   }
 
   invalidate(): void {
@@ -144,6 +151,10 @@ export class SimInspectorDashboard implements DashboardComponent {
   }
 
   handleInput(data: string): void {
+    this.inputAdapter.push(data);
+  }
+
+  private handleKeyInput(data: string): void {
     if (isUpKey(data)) {
       this.scrollOffset = Math.max(0, this.scrollOffset - 1);
       this.onInvalidate?.();

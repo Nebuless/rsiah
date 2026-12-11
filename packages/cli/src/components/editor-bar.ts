@@ -1,5 +1,6 @@
 import type { ModelThinkingLevel } from "@harsi/core";
 import { countPipelineStages } from "../commands/parser.js";
+import { EditorPasteAdapter } from "../overlays/menu-input-adapter.js";
 import type { ResolvedTheme } from "../theme/loader.js";
 import {
   fitWidthExact,
@@ -51,9 +52,6 @@ export interface EditorBarDockState {
 }
 
 const DEFAULT_MAX_VISIBLE_SUGGESTIONS = 6;
-
-const BRACKETED_PASTE_START = "\x1b[200~";
-const BRACKETED_PASTE_END = "\x1b[201~";
 
 function buildEditorTheme(theme: ResolvedTheme): EditorTheme {
   return {
@@ -109,7 +107,13 @@ export class EditorBar implements Component, Focusable {
   private autocompleteResult: AutocompleteQueryResult | null = null;
   private autocompleteList: SelectList | null = null;
   private autocompleteMode: "live" | "argument" | null = null;
-  private inBracketedPaste = false;
+  private readonly inputAdapter = new EditorPasteAdapter({
+    hasAutocomplete: () => this.hasAutocompleteOpen(),
+    closeAutocomplete: () => this.closeAutocomplete(),
+    forwardWrappedPaste: (wrapped) => this.forwardWrappedEditorPaste(wrapped),
+    requestRender: () => this.requestEditorRender(),
+    onKey: (key) => this.handleKeyInput(key),
+  });
   private history: string[];
   private historyIndex: number;
   private historyDraft = "";
@@ -265,6 +269,18 @@ export class EditorBar implements Component, Focusable {
     return line.slice(0, cursor.col);
   }
 
+  private hasAutocompleteOpen(): boolean {
+    return this.autocompleteList !== null;
+  }
+
+  private forwardWrappedEditorPaste(wrapped: string): void {
+    this.editor.handleInput(wrapped);
+  }
+
+  private requestEditorRender(): void {
+    this.tui.requestRender();
+  }
+
   private closeAutocomplete(): void {
     this.autocompleteResult = null;
     this.autocompleteList = null;
@@ -399,48 +415,23 @@ export class EditorBar implements Component, Focusable {
     return true;
   }
 
-  private updatePasteState(data: string): void {
-    let idx = 0;
-    while (idx < data.length) {
-      if (!this.inBracketedPaste) {
-        const start = data.indexOf(BRACKETED_PASTE_START, idx);
-        if (start === -1) {
-          break;
-        }
-        this.inBracketedPaste = true;
-        idx = start + BRACKETED_PASTE_START.length;
-      } else {
-        const end = data.indexOf(BRACKETED_PASTE_END, idx);
-        if (end === -1) {
-          break;
-        }
-        this.inBracketedPaste = false;
-        idx = end + BRACKETED_PASTE_END.length;
-      }
-    }
+  dispose(): void {
+    this.inputAdapter.dispose();
+  }
+
+  flushPendingInput(): void {
+    this.inputAdapter.flush();
   }
 
   handleInput(data: string): void {
-    // Preserve Bracketed Paste payloads verbatim without triggering popup navigation.
-    if (this.inBracketedPaste || data.includes(BRACKETED_PASTE_START)) {
-      this.closeAutocomplete();
-      this.updatePasteState(data);
-      this.editor.handleInput(data);
-      this.tui.requestRender();
-      return;
-    }
+    this.inputAdapter.push(data);
+  }
 
+  private handleKeyInput(data: string): void {
     const isTab = data === "\t" || piMatchesKey(data, "tab");
-    const isEsc = data === "\x1b" || piMatchesKey(data, "escape");
     const isEnter = data === "\r" || piMatchesKey(data, "enter");
 
     if (this.autocompleteList) {
-      if (isEsc) {
-        this.closeAutocomplete();
-        this.tui.requestRender();
-        return;
-      }
-
       if (
         data === "\x1b[A" ||
         data === "\x1b[B" ||

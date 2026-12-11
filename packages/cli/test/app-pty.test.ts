@@ -229,6 +229,7 @@ describe("HarsiTuiApp virtual-terminal PTY integration", () => {
       // Send Esc key via virtual terminal input -> should exit AltScreen and return to Main Chat
       terminal.clearOutput();
       terminal.sendInput("\x1b");
+      app.flushPendingInput();
       expect(app.getMode()).toBe("main");
 
       const exitOutput = terminal.getOutput();

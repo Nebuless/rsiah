@@ -5,13 +5,13 @@ import type {
   HostTaskGraphSnapshot,
   WatchHandle,
 } from "@harsi/core";
+import { SingleLineTextInputAdapter } from "../overlays/menu-input-adapter.js";
 import {
-  decodePrintableText,
-  isBackspaceKey,
   isDownKey,
   isEnterKey,
   isEscapeKey,
   isUpKey,
+  popLastCodePoint,
 } from "../overlays/overlay-frame.js";
 import type { ResolvedTheme } from "../theme/loader.js";
 import { truncateToWidth } from "../tui-adapter.js";
@@ -58,6 +58,18 @@ export class AgentsDashboard implements DashboardComponent {
   private steerBuffer = "";
   private feedbackMessage: string | undefined;
   private graphWatch: WatchHandle<HostTaskGraphSnapshot> | null = null;
+  private readonly inputAdapter = new SingleLineTextInputAdapter({
+    isTextActive: () => this.isTextInputActive(),
+    onAppendText: (text) => this.appendSteerText(text),
+    onBackspace: () => this.backspaceSteerText(),
+    onKey: (key) => {
+      if (this.steerMode) {
+        this.handleSteerInput(key);
+      } else {
+        this.handleDashboardInput(key);
+      }
+    },
+  });
 
   constructor(options: AgentsDashboardOptions) {
     this.hostClient = options.hostClient;
@@ -104,9 +116,26 @@ export class AgentsDashboard implements DashboardComponent {
   }
 
   dispose(): void {
+    this.inputAdapter.dispose();
     if (this.graphWatch) {
       void this.graphWatch.stop();
       this.graphWatch = null;
+    }
+  }
+
+  private isTextInputActive(): boolean {
+    return this.steerMode;
+  }
+
+  private appendSteerText(text: string): void {
+    this.steerBuffer += text;
+    this.onInvalidate?.();
+  }
+
+  private backspaceSteerText(): void {
+    if (this.steerBuffer.length > 0) {
+      this.steerBuffer = popLastCodePoint(this.steerBuffer);
+      this.onInvalidate?.();
     }
   }
 
@@ -115,10 +144,10 @@ export class AgentsDashboard implements DashboardComponent {
   }
 
   handleInput(data: string): void {
-    if (this.steerMode) {
-      this.handleSteerInput(data);
-      return;
-    }
+    this.inputAdapter.push(data);
+  }
+
+  private handleDashboardInput(data: string): void {
 
     if (isUpKey(data)) {
       if (this.selectedIndex > 0) {
@@ -189,13 +218,6 @@ export class AgentsDashboard implements DashboardComponent {
       this.onInvalidate?.();
       return;
     }
-    if (isBackspaceKey(data)) {
-      if (this.steerBuffer.length > 0) {
-        this.steerBuffer = this.steerBuffer.slice(0, -1);
-        this.onInvalidate?.();
-      }
-      return;
-    }
     if (isEnterKey(data)) {
       const selected = this.subagents[this.selectedIndex];
       const msg = this.steerBuffer.trim();
@@ -210,13 +232,6 @@ export class AgentsDashboard implements DashboardComponent {
         () => this.hostClient.steerSubagent(selected.id, msg),
         `Steered subagent ${selected.id}`,
       );
-      return;
-    }
-
-    const text = decodePrintableText(data);
-    if (text) {
-      this.steerBuffer += text;
-      this.onInvalidate?.();
     }
   }
 

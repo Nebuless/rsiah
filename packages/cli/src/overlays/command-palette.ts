@@ -7,14 +7,14 @@ import { scoreFuzzyCandidate } from "../components/autocomplete.js";
 import type { TuiSlotRegistry } from "../slots/registry.js";
 import type { ResolvedTheme } from "../theme/loader.js";
 import { truncateToWidth } from "../tui-adapter.js";
+import { SingleLineTextInputAdapter } from "./menu-input-adapter.js";
 import {
-  decodePrintableText,
-  isBackspaceKey,
   isDownKey,
   isEnterKey,
   isEscapeKey,
   isTabKey,
   isUpKey,
+  popLastCodePoint,
   renderBoxedFrame,
   type OverlayLifecycleComponent,
 } from "./overlay-frame.js";
@@ -272,6 +272,11 @@ export class CommandPaletteOverlay implements OverlayLifecycleComponent {
   private query: string;
   private selectedIndex = 0;
   private activeStageHint?: string;
+  private readonly inputAdapter = new SingleLineTextInputAdapter({
+    onAppendText: (text) => this.appendQueryText(text),
+    onBackspace: () => this.backspaceQueryText(),
+    onKey: (key) => this.handleKeyInput(key),
+  });
 
   constructor(options: CommandPaletteOverlayOptions) {
     this.theme = options.theme;
@@ -329,7 +334,33 @@ export class CommandPaletteOverlay implements OverlayLifecycleComponent {
     return false;
   }
 
+  dispose(): void {
+    this.inputAdapter.dispose();
+  }
+
+  flushPendingInput(): void {
+    this.inputAdapter.flush();
+  }
+
   handleInput(data: string): void {
+    this.inputAdapter.push(data);
+  }
+
+  private appendQueryText(text: string): void {
+    this.query += text;
+    this.refilter();
+    this.invalidate();
+  }
+
+  private backspaceQueryText(): void {
+    if (this.query.length > 0) {
+      this.query = popLastCodePoint(this.query);
+      this.refilter();
+      this.invalidate();
+    }
+  }
+
+  private handleKeyInput(data: string): void {
     if (isEscapeKey(data)) {
       this.onClose?.();
       return;
@@ -371,23 +402,6 @@ export class CommandPaletteOverlay implements OverlayLifecycleComponent {
       if (toRun) {
         void this.onExecute?.(toRun);
       }
-      return;
-    }
-
-    if (isBackspaceKey(data)) {
-      if (this.query.length > 0) {
-        this.query = this.query.slice(0, -1);
-        this.refilter();
-        this.invalidate();
-      }
-      return;
-    }
-
-    const text = decodePrintableText(data);
-    if (text !== undefined) {
-      this.query += text;
-      this.refilter();
-      this.invalidate();
     }
   }
 

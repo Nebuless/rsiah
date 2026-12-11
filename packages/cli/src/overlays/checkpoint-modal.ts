@@ -5,13 +5,13 @@ import type {
 } from "@harsi/core";
 import type { ResolvedTheme } from "../theme/loader.js";
 import { truncateToWidth, wrapTextWithAnsi } from "../tui-adapter.js";
+import { SingleLineTextInputAdapter } from "./menu-input-adapter.js";
 import {
-  decodePrintableText,
-  isBackspaceKey,
   isDownKey,
   isEnterKey,
   isEscapeKey,
   isUpKey,
+  popLastCodePoint,
   renderBoxedFrame,
   type OverlayLifecycleComponent,
 } from "./overlay-frame.js";
@@ -172,6 +172,12 @@ export class CheckpointModal implements OverlayLifecycleComponent {
   private mode: "decision" | "edit" = "decision";
   private editBuffer = "";
   private statusNote?: string;
+  private readonly inputAdapter = new SingleLineTextInputAdapter({
+    isTextActive: () => this.isTextInputActive(),
+    onAppendText: (text) => this.appendEditText(text),
+    onBackspace: () => this.backspaceEditText(),
+    onKey: (key) => this.handleKeyInput(key),
+  });
 
   constructor(options: CheckpointModalOptions) {
     this.theme = options.theme;
@@ -230,7 +236,31 @@ export class CheckpointModal implements OverlayLifecycleComponent {
     return false;
   }
 
+  dispose(): void {
+    this.inputAdapter.dispose();
+  }
+
   handleInput(data: string): void {
+    this.inputAdapter.push(data);
+  }
+
+  private isTextInputActive(): boolean {
+    return this.mode === "edit";
+  }
+
+  private appendEditText(text: string): void {
+    this.editBuffer += text;
+    this.invalidate();
+  }
+
+  private backspaceEditText(): void {
+    if (this.editBuffer.length > 0) {
+      this.editBuffer = popLastCodePoint(this.editBuffer);
+      this.invalidate();
+    }
+  }
+
+  private handleKeyInput(data: string): void {
     if (this.mode === "edit") {
       this.handleEditInput(data);
       return;
@@ -474,21 +504,6 @@ export class CheckpointModal implements OverlayLifecycleComponent {
       if (current) {
         this.submitDecision(current, "edit", { content: editedContent });
       }
-      return;
-    }
-
-    if (isBackspaceKey(data)) {
-      if (this.editBuffer.length > 0) {
-        this.editBuffer = this.editBuffer.slice(0, -1);
-        this.invalidate();
-      }
-      return;
-    }
-
-    const text = decodePrintableText(data);
-    if (text !== undefined) {
-      this.editBuffer += text;
-      this.invalidate();
     }
   }
 

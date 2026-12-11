@@ -412,6 +412,7 @@ describe("/reasoning command, Tab completion & crtxi-1 thinkingLevelMap", () => 
 
     // Pressing Esc while agent is working aborts the active run
     terminal.sendInput("\x1b");
+    app.flushPendingInput();
     expect(abortSpy).toHaveBeenCalledTimes(1);
     const afterEsc = stripAnsi(app.getTranscript().render(90).join("\n"));
     expect(afterEsc).toContain("Stopping agent…");

@@ -2,13 +2,19 @@ import type { HostSessionSummary } from "@harsi/core";
 import { scoreFuzzyCandidate } from "../components/autocomplete.js";
 import type { ResolvedTheme } from "../theme/loader.js";
 import { truncateToWidth } from "../tui-adapter.js";
-import { decodePrintableText, isBackspaceKey, isDownKey, isEnterKey, isEscapeKey, isUpKey, renderBoxedFrame, type OverlayLifecycleComponent } from "./overlay-frame.js";
+import { SingleLineTextInputAdapter } from "./menu-input-adapter.js";
+import { isDownKey, isEnterKey, isEscapeKey, isUpKey, popLastCodePoint, renderBoxedFrame, type OverlayLifecycleComponent } from "./overlay-frame.js";
 
 export class SessionsOverlay implements OverlayLifecycleComponent {
   private query = "";
   private selected = 0;
   private sessions: readonly HostSessionSummary[] = [];
   private error = "";
+  private readonly inputAdapter = new SingleLineTextInputAdapter({
+    onAppendText: (text) => this.appendQueryText(text),
+    onBackspace: () => this.backspaceQueryText(),
+    onKey: (key) => this.handleKeyInput(key),
+  });
   constructor(private readonly options: {
     theme: ResolvedTheme;
     list: () => Promise<readonly HostSessionSummary[]>;
@@ -30,7 +36,19 @@ export class SessionsOverlay implements OverlayLifecycleComponent {
     return this.sessions.map((session) => ({ session, score: scoreFuzzyCandidate(query, `${session.id} ${session.preview}`.toLowerCase(), 0) }))
       .filter((item) => Number.isFinite(item.score)).sort((a, b) => b.score - a.score).map((item) => item.session);
   }
-  handleInput(data: string): void {
+  dispose(): void { this.inputAdapter.dispose(); }
+  handleInput(data: string): void { this.inputAdapter.push(data); }
+  private appendQueryText(text: string): void {
+    this.query += text;
+    this.selected = 0;
+    this.invalidate();
+  }
+  private backspaceQueryText(): void {
+    this.query = popLastCodePoint(this.query);
+    this.selected = 0;
+    this.invalidate();
+  }
+  private handleKeyInput(data: string): void {
     const sessions = this.getFilteredSessions();
     if (isEscapeKey(data)) { this.options.onClose(); return; }
     if (isUpKey(data)) this.selected = (this.selected - 1 + sessions.length) % (sessions.length || 1);
@@ -38,8 +56,7 @@ export class SessionsOverlay implements OverlayLifecycleComponent {
     else if (isEnterKey(data)) {
       const session = sessions[this.selected];
       if (session) void this.options.onSelect(session).catch((error: unknown) => { this.error = error instanceof Error ? error.message : String(error); this.invalidate(); });
-    } else if (isBackspaceKey(data)) { this.query = this.query.slice(0, -1); this.selected = 0; }
-    else { const text = decodePrintableText(data); if (text !== undefined) { this.query += text; this.selected = 0; } }
+    }
     this.invalidate();
   }
   render(width: number): string[] {

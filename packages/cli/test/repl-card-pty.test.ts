@@ -244,6 +244,7 @@ describe("ReplCard & TranscriptView PTY integration", () => {
 
       // Press Esc -> returns focus to EditorBar
       terminal.sendInput("\x1b");
+      app.flushPendingInput();
       expect(app.getEditorBar().focused).toBe(true);
       expect(app.getTranscript().getFocusedCardIndex()).toBe(-1);
     } finally {

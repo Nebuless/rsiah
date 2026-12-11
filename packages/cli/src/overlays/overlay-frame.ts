@@ -1,7 +1,5 @@
 import type { ResolvedTheme } from "../theme/loader.js";
 import {
-  decodeKittyPrintable,
-  decodePrintableKey,
   piMatchesKey,
   truncateToWidth,
   visibleWidth,
@@ -108,27 +106,13 @@ export function isShiftTabKey(data: string): boolean {
   return data === "\x1b[Z" || piMatchesKey(data, "shift+tab");
 }
 
-/**
- * Decode a single printable character or pasted plain text chunk (without control bytes).
- */
-export function decodePrintableText(data: string): string | undefined {
-  if (data.length === 0) {
-    return undefined;
-  }
-  const kitty = decodeKittyPrintable(data);
-  if (kitty !== undefined && kitty.length > 0 && !/[\x00-\x1f\x7f]/.test(kitty)) {
-    return kitty;
-  }
-  const printable = decodePrintableKey(data);
-  if (
-    printable !== undefined &&
-    printable.length > 0 &&
-    !/[\x00-\x1f\x7f]/.test(printable)
-  ) {
-    return printable;
-  }
-  if (!data.startsWith("\x1b") && !/[\x00-\x1f\x7f]/.test(data)) {
-    return data;
-  }
-  return undefined;
-}
+export {
+  BRACKETED_PASTE_END,
+  BRACKETED_PASTE_START,
+  BracketedPasteBuffer,
+  decodePrintableText,
+  popLastCodePoint,
+  sanitizeSingleLinePaste,
+  type BracketedPasteBufferOptions,
+  type PasteStreamEvent,
+} from "./bracketed-paste.js";

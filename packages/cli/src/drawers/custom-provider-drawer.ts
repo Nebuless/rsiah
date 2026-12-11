@@ -7,9 +7,8 @@ import {
 } from "@harsi/providers";
 import type { ResolvedTheme } from "../theme/loader.js";
 import { piMatchesKey, truncateToWidth } from "../tui-adapter.js";
+import { SingleLineTextInputAdapter } from "../overlays/menu-input-adapter.js";
 import {
-  decodePrintableText,
-  isBackspaceKey,
   isDownKey,
   isEnterKey,
   isEscapeKey,
@@ -18,6 +17,7 @@ import {
   isShiftTabKey,
   isTabKey,
   isUpKey,
+  popLastCodePoint,
   renderBoxedFrame,
   type OverlayLifecycleComponent,
 } from "../overlays/overlay-frame.js";
@@ -248,6 +248,18 @@ export class CustomProviderDrawer implements OverlayLifecycleComponent {
   private formEnvVar = "";
   private formModels = "";
   private formCompat: Partial<Record<CustomCompatFlagKey, boolean>> = {};
+  private readonly inputAdapter = new SingleLineTextInputAdapter({
+    isTextActive: () => this.isTextInputActive(),
+    onAppendText: (text) => this.appendFormText(text),
+    onBackspace: () => this.backspaceFormText(),
+    onKey: (key) => {
+      if (this.mode === "form") {
+        this.handleFormInput(key);
+      } else {
+        this.handleListInput(key);
+      }
+    },
+  });
 
   constructor(options: CustomProviderDrawerOptions) {
     this.theme = options.theme;
@@ -322,15 +334,36 @@ export class CustomProviderDrawer implements OverlayLifecycleComponent {
   }
 
   dispose(): void {
+    this.inputAdapter.dispose();
     this.clearSecretBuffer();
   }
 
-  handleInput(data: string): void {
-    if (this.mode === "form") {
-      this.handleFormInput(data);
-      return;
+  private isTextInputActive(): boolean {
+    if (this.mode !== "form") {
+      return false;
     }
-    this.handleListInput(data);
+    const field = this.getFormField();
+    return (
+      field === "slug" ||
+      field === "baseUrl" ||
+      field === "apiKey" ||
+      field === "envVar" ||
+      field === "models"
+    );
+  }
+
+  private appendFormText(text: string): void {
+    this.applyTextEdit(this.getFormField(), "append", text);
+    this.invalidate();
+  }
+
+  private backspaceFormText(): void {
+    this.applyTextEdit(this.getFormField(), "backspace", "");
+    this.invalidate();
+  }
+
+  handleInput(data: string): void {
+    this.inputAdapter.push(data);
   }
 
   invalidate(): void {
@@ -732,19 +765,6 @@ export class CustomProviderDrawer implements OverlayLifecycleComponent {
         this.formFieldIndex + 1,
       );
       this.invalidate();
-      return;
-    }
-
-    if (isBackspaceKey(data)) {
-      this.applyTextEdit(field, "backspace", "");
-      this.invalidate();
-      return;
-    }
-
-    const text = decodePrintableText(data);
-    if (text !== undefined) {
-      this.applyTextEdit(field, "append", text);
-      this.invalidate();
     }
   }
 
@@ -754,7 +774,7 @@ export class CustomProviderDrawer implements OverlayLifecycleComponent {
     text: string,
   ): void {
     const update = (current: string): string =>
-      op === "backspace" ? current.slice(0, -1) : `${current}${text}`;
+      op === "backspace" ? popLastCodePoint(current) : `${current}${text}`;
 
     if (field === "slug") {
       this.formSlug = update(this.formSlug);

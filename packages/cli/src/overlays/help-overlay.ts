@@ -1,13 +1,19 @@
 import { BUILTIN_SLASH_COMMANDS } from "../commands/parser.js";
 import type { KeymapBindings } from "../keymap/loader.js";
 import type { ResolvedTheme } from "../theme/loader.js";
-import { decodePrintableText, isBackspaceKey, isDownKey, isEscapeKey, isUpKey, renderBoxedFrame, type OverlayLifecycleComponent } from "./overlay-frame.js";
+import { SingleLineTextInputAdapter } from "./menu-input-adapter.js";
+import { isDownKey, isEscapeKey, isUpKey, popLastCodePoint, renderBoxedFrame, type OverlayLifecycleComponent } from "./overlay-frame.js";
 
 export class HelpOverlay implements OverlayLifecycleComponent {
   private query = "";
   private offset = 0;
   private theme: ResolvedTheme;
   private readonly entries: string[];
+  private readonly inputAdapter = new SingleLineTextInputAdapter({
+    onAppendText: (text) => this.appendQueryText(text),
+    onBackspace: () => this.backspaceQueryText(),
+    onKey: (key) => this.handleKeyInput(key),
+  });
   constructor(private readonly options: { theme: ResolvedTheme; bindings: KeymapBindings; onClose: () => void; onInvalidate?: () => void }) {
     this.theme = options.theme;
     this.entries = [
@@ -19,17 +25,27 @@ export class HelpOverlay implements OverlayLifecycleComponent {
   setTheme(theme: ResolvedTheme): void { this.theme = theme; }
   invalidate(): void { this.options.onInvalidate?.(); }
   handleEscape(): boolean { this.options.onClose(); return true; }
-  handleInput(data: string): void {
+  dispose(): void { this.inputAdapter.dispose(); }
+  handleInput(data: string): void { this.inputAdapter.push(data); }
+  private appendQueryText(text: string): void {
+    this.query += text;
+    this.offset = 0;
+    this.invalidate();
+  }
+  private backspaceQueryText(): void {
+    this.query = popLastCodePoint(this.query);
+    this.offset = 0;
+    this.invalidate();
+  }
+  private handleKeyInput(data: string): void {
     if (isEscapeKey(data)) { this.handleEscape(); return; }
     if (isUpKey(data)) this.offset = Math.max(0, this.offset - 1);
     else if (isDownKey(data)) this.offset = Math.min(Math.max(0, this.filtered().length - 1), this.offset + 1);
-    else if (isBackspaceKey(data)) { this.query = this.query.slice(0, -1); this.offset = 0; }
-    else { const text = decodePrintableText(data); if (text) { this.query += text; this.offset = 0; } }
     this.invalidate();
   }
   private filtered(): string[] { return this.entries.filter((entry) => entry.toLowerCase().includes(this.query.toLowerCase())); }
   render(width: number): string[] {
     const lines = this.filtered().slice(this.offset, this.offset + 12);
-    return renderBoxedFrame({ title: "Help", width, theme: this.theme, bodyLines: [`Search: ${this.query}`, ...lines, ...(lines.length ? [] : ["No matches"])], footerHint: "Type to search · ↑/↓ Scroll · Esc Close" });
+    return renderBoxedFrame({ title: "Help", width, theme: this.theme, bodyLines: [`Search: ${this.query}▌`, ...lines, ...(lines.length ? [] : ["No matches"])], footerHint: "Type to search · ↑/↓ Scroll · Esc Close" });
   }
 }

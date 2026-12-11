@@ -434,6 +434,7 @@ describe("TUI-4 Dashboards & Transcript Hint", () => {
       expect(app.getMode()).toBe("alt");
       terminal.clearOutput();
       terminal.sendInput("\x1b");
+      app.flushPendingInput();
       expect(app.getMode()).toBe("main");
       expect(terminal.getOutput()).toContain(ALT_SCREEN_EXIT);
     } finally {
@@ -477,6 +478,7 @@ describe("TUI-4 Dashboards & Transcript Hint", () => {
       terminal.sendInput("s");
       expect(terminal.getVisibleText()).toContain("Steer message>");
       terminal.sendInput("\x1b");
+      app.flushPendingInput();
       expect(app.getMode()).toBe("alt");
       expect(terminal.getVisibleText()).toContain("Steer input cancelled.");
 
@@ -502,6 +504,7 @@ describe("TUI-4 Dashboards & Transcript Hint", () => {
 
       // Esc exits dashboard back to Main Chat
       terminal.sendInput("\x1b");
+      app.flushPendingInput();
       expect(app.getMode()).toBe("main");
 
       // `/subagents` command also opens AgentsDashboard
@@ -564,6 +567,7 @@ describe("TUI-4 Dashboards & Transcript Hint", () => {
 
       // Esc returns to Main Chat
       terminal.sendInput("\x1b");
+      app.flushPendingInput();
       expect(app.getMode()).toBe("main");
     } finally {
       app.stop();
@@ -641,6 +645,7 @@ describe("TUI-4 Dashboards & Transcript Hint", () => {
 
       // Esc returns to Main Chat, and `/harness diff` opens the same dashboard
       terminal.sendInput("\x1b");
+      app.flushPendingInput();
       expect(app.getMode()).toBe("main");
 
       await app.submitInput("/harness diff");

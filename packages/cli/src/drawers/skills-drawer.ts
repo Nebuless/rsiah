@@ -1,15 +1,15 @@
 import type { HarsiHostClient } from "@harsi/core";
 import type { ResolvedTheme } from "../theme/loader.js";
 import { piMatchesKey, truncateToWidth, wrapTextWithAnsi } from "../tui-adapter.js";
+import { SingleLineTextInputAdapter } from "../overlays/menu-input-adapter.js";
 import {
-  decodePrintableText,
-  isBackspaceKey,
   isDownKey,
   isEnterKey,
   isEscapeKey,
   isShiftTabKey,
   isTabKey,
   isUpKey,
+  popLastCodePoint,
   renderBoxedFrame,
   type OverlayLifecycleComponent,
 } from "../overlays/overlay-frame.js";
@@ -147,6 +147,20 @@ export class SkillsDrawer implements OverlayLifecycleComponent {
   private createTitle = "";
   private createDescription = "";
   private createContent = "";
+  private readonly inputAdapter = new SingleLineTextInputAdapter({
+    isTextActive: () => this.isTextInputActive(),
+    onAppendText: (text) => this.appendCreateText(text),
+    onBackspace: () => this.backspaceCreateText(),
+    onKey: (key) => {
+      if (this.mode === "preview") {
+        this.handlePreviewInput(key);
+      } else if (this.mode === "create") {
+        this.handleCreateInput(key);
+      } else {
+        this.handleListInput(key);
+      }
+    },
+  });
 
   constructor(options: SkillsDrawerOptions) {
     this.theme = options.theme;
@@ -230,16 +244,26 @@ export class SkillsDrawer implements OverlayLifecycleComponent {
     return false;
   }
 
+  dispose(): void {
+    this.inputAdapter.dispose();
+  }
+
+  private isTextInputActive(): boolean {
+    return this.mode === "create" && this.getCreateField() !== "save";
+  }
+
+  private appendCreateText(text: string): void {
+    this.applyCreateEdit(this.getCreateField(), "append", text);
+    this.invalidate();
+  }
+
+  private backspaceCreateText(): void {
+    this.applyCreateEdit(this.getCreateField(), "backspace", "");
+    this.invalidate();
+  }
+
   handleInput(data: string): void {
-    if (this.mode === "preview") {
-      this.handlePreviewInput(data);
-      return;
-    }
-    if (this.mode === "create") {
-      this.handleCreateInput(data);
-      return;
-    }
-    this.handleListInput(data);
+    this.inputAdapter.push(data);
   }
 
   invalidate(): void {
@@ -586,19 +610,6 @@ export class SkillsDrawer implements OverlayLifecycleComponent {
         this.createFieldIndex + 1,
       );
       this.invalidate();
-      return;
-    }
-
-    if (isBackspaceKey(data)) {
-      this.applyCreateEdit(field, "backspace", "");
-      this.invalidate();
-      return;
-    }
-
-    const text = decodePrintableText(data);
-    if (text !== undefined) {
-      this.applyCreateEdit(field, "append", text);
-      this.invalidate();
     }
   }
 
@@ -608,7 +619,7 @@ export class SkillsDrawer implements OverlayLifecycleComponent {
     text: string,
   ): void {
     const update = (current: string): string =>
-      op === "backspace" ? current.slice(0, -1) : `${current}${text}`;
+      op === "backspace" ? popLastCodePoint(current) : `${current}${text}`;
 
     if (field === "slug") {
       this.createSlug = update(this.createSlug);

@@ -210,6 +210,7 @@ describe("CommandPaletteOverlay", () => {
 
     // Press Esc to dismiss
     palette.handleInput("\x1b");
+    palette.flushPendingInput();
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 });
@@ -261,6 +262,7 @@ describe("ModelSwitcherOverlay", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
 
     switcher.handleInput("\x1b");
+    switcher.flushPendingInput();
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 });
@@ -300,6 +302,7 @@ describe("RoleSwitcherOverlay", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
 
     switcher.handleInput("\x1b");
+    switcher.flushPendingInput();
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 });

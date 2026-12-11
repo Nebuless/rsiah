@@ -45,6 +45,7 @@ describe("quick cycle hotkeys", () => {
       expect(switchRole).toHaveBeenCalledTimes(4);
       expect(setThinkingLevel).toHaveBeenCalledTimes(5);
       terminal.sendInput("\x1b");
+      app.flushPendingInput();
       app.getAutocomplete().setIndex({ ...app.getAutocomplete().getIndex(), commands: ["/reasoning"] });
       for (const char of "/reas") terminal.sendInput(char);
       expect(app.getEditorBar().isAutocompleteOpen()).toBe(true);

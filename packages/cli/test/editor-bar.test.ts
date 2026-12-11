@@ -185,6 +185,7 @@ describe("EditorBar", () => {
     sendKeys(editorBar, "@a");
     expect(editorBar.isAutocompleteOpen()).toBe(true);
     editorBar.handleInput("\x1b");
+    editorBar.flushPendingInput();
     expect(editorBar.isAutocompleteOpen()).toBe(false);
 
     // Contextual `Tab` after `/role ` opens argument SelectList

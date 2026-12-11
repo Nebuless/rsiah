@@ -1,5 +1,6 @@
 import { BUILTIN_THEME_NAMES, getBuiltinTheme } from "../theme/defaults.js";
 import { compileTheme, type ResolvedTheme } from "../theme/loader.js";
+import { NonTextPasteAdapter } from "./menu-input-adapter.js";
 import { isDownKey, isEnterKey, isEscapeKey, isUpKey, renderBoxedFrame, type OverlayLifecycleComponent } from "./overlay-frame.js";
 
 export interface ThemePickerOptions {
@@ -16,6 +17,11 @@ export class ThemePickerOverlay implements OverlayLifecycleComponent {
   private index: number;
   private committed = false;
   private error?: string;
+  private readonly inputAdapter = new NonTextPasteAdapter({
+    onKey: (key) => {
+      this.handleKeyInput(key);
+    },
+  });
   constructor(private readonly options: ThemePickerOptions) {
     this.theme = options.theme;
     this.index = Math.max(0, BUILTIN_THEME_NAMES.findIndex((name) => name === options.theme.name));
@@ -23,8 +29,14 @@ export class ThemePickerOverlay implements OverlayLifecycleComponent {
   setTheme(theme: ResolvedTheme): void { this.theme = theme; }
   invalidate(): void { this.options.onInvalidate?.(); }
   handleEscape(): boolean { this.options.onClose(); return true; }
-  dispose(): void { if (!this.committed) this.options.onCancel(this.options.theme); }
+  dispose(): void {
+    this.inputAdapter.dispose();
+    if (!this.committed) this.options.onCancel(this.options.theme);
+  }
   handleInput(data: string): void {
+    this.inputAdapter.push(data);
+  }
+  private handleKeyInput(data: string): void {
     if (isEscapeKey(data)) { this.handleEscape(); return; }
     if (isUpKey(data) || isDownKey(data)) {
       this.index = (this.index + (isUpKey(data) ? -1 : 1) + BUILTIN_THEME_NAMES.length) % BUILTIN_THEME_NAMES.length;

@@ -5,6 +5,7 @@ import type {
   HostTaskGraphSnapshot,
   WatchHandle,
 } from "@harsi/core";
+import { NonTextPasteAdapter } from "../overlays/menu-input-adapter.js";
 import { isDownKey, isEnterKey, isUpKey } from "../overlays/overlay-frame.js";
 import type { ResolvedTheme } from "../theme/loader.js";
 import { truncateToWidth } from "../tui-adapter.js";
@@ -141,6 +142,11 @@ export class WorkflowDashboard implements DashboardComponent {
   private scrollOffset = 0;
   private graphWatch: WatchHandle<HostTaskGraphSnapshot> | null = null;
   private feedbackMessage: string | undefined;
+  private readonly inputAdapter = new NonTextPasteAdapter({
+    onKey: (key) => {
+      this.handleKeyInput(key);
+    },
+  });
 
   constructor(options: WorkflowDashboardOptions) {
     this.hostClient = options.hostClient;
@@ -182,6 +188,7 @@ export class WorkflowDashboard implements DashboardComponent {
   }
 
   dispose(): void {
+    this.inputAdapter.dispose();
     if (this.graphWatch) {
       void this.graphWatch.stop();
       this.graphWatch = null;
@@ -193,6 +200,10 @@ export class WorkflowDashboard implements DashboardComponent {
   }
 
   handleInput(data: string): void {
+    this.inputAdapter.push(data);
+  }
+
+  private handleKeyInput(data: string): void {
     if (isUpKey(data)) {
       if (this.selectedIndex > 0) {
         this.selectedIndex -= 1;

@@ -348,6 +348,7 @@ describe("HarsiTuiApp overlays and drawers PTY integration", () => {
 
       // Esc dismisses ModelSwitcherOverlay
       terminal.sendInput("\x1b");
+      app.flushPendingInput();
       expect(app.getActiveOverlayKind()).toBeUndefined();
       expect(app.mainScreen.hasOverlay()).toBe(false);
 
@@ -557,17 +558,20 @@ describe("HarsiTuiApp overlays and drawers PTY integration", () => {
       await flushAsync();
       expect(app.getActiveOverlayKind()).toBe("model-switcher");
       terminal.sendInput("\x1b");
+      app.flushPendingInput();
 
       await app.submitInput("/role");
       await flushAsync();
       expect(app.getActiveOverlayKind()).toBe("role-switcher");
       terminal.sendInput("\x1b");
+      app.flushPendingInput();
 
       await app.submitInput("/custom-provider");
       await flushAsync();
       expect(app.getActiveOverlayKind()).toBe("custom-provider");
       expect(terminal.getVisibleText()).toContain("local-gw");
       terminal.sendInput("\x1b");
+      app.flushPendingInput();
 
       await app.submitInput("/skills");
       await flushAsync();
