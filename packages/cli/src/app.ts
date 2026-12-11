@@ -76,6 +76,7 @@ import {
   ModelSwitcherOverlay,
   buildBuiltinModelCatalog,
   extractCustomModelsFromHostPayload,
+  mergeModelSwitcherEntries,
   type ModelSwitcherEntry,
 } from "./overlays/model-switcher.js";
 import {
@@ -624,6 +625,9 @@ export class HarsiTuiApp {
 
     this.autocomplete = new AutocompleteEngine({
       slots: this.slots,
+      ...(options.initialModels !== undefined
+        ? { models: options.initialModels.map((m) => m.id) }
+        : {}),
       ...(options.initialAutocompleteIndex
         ? { index: options.initialAutocompleteIndex }
         : {}),
@@ -1438,7 +1442,15 @@ export class HarsiTuiApp {
       theme: this.themeManager.theme,
       ...(this.hostClient ? { hostClient: this.hostClient } : {}),
       currentModel: this.status.model,
-      ...(this.initialModels ? { models: this.initialModels } : {}),
+      ...(this.initialModels !== undefined
+        ? {
+            baseModels: this.initialModels,
+            models: mergeModelSwitcherEntries(
+              this.initialModels,
+              this.cachedCustomModels,
+            ),
+          }
+        : {}),
       onSelect: (entry) => {
         this.status = {
           ...this.status,

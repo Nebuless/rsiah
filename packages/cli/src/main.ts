@@ -73,7 +73,10 @@ export interface CliRunHooks {
   ) => Promise<Pick<
     LiveHarsiHostRuntime,
     "piHome" | "workspaceDir" | "sessionDbPath" | "conversationId" | "hostClient" | "dispose"
-  > & { readonly harness?: LiveHarsiHostRuntime["harness"] }>;
+  > & {
+    readonly harness?: LiveHarsiHostRuntime["harness"];
+    readonly configuredModels?: LiveHarsiHostRuntime["configuredModels"];
+  }>;
 }
 
 export const CLI_USAGE_LINES = [
@@ -544,6 +547,9 @@ async function runInteractiveTui(
     workspaceRoot: runtime.workspaceDir,
     hostClient: runtime.hostClient,
     conversationId: runtime.conversationId,
+    ...(runtime.configuredModels !== undefined
+      ? { initialModels: runtime.configuredModels }
+      : {}),
     onExit: () => finish(0),
   });
 

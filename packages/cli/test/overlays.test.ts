@@ -305,6 +305,53 @@ describe("ModelSwitcherOverlay", () => {
     expect(match?.contextWindow).toBe(32768);
     expect(match?.costInput).toBe(0.2);
   });
+
+  it("excludes unconfigured generic OpenAI/Anthropic models when baseModels is empty and renders pagination count", async () => {
+    const theme = compileTheme(BUILTIN_THEMES["harsi-midnight"], "truecolor");
+    const spy = createSpyHostClient();
+    const discoveredModels = Array.from({ length: 15 }, (_, idx) => ({
+      id: `crtx-model-${String(idx + 1).padStart(2, "0")}`,
+    }));
+    spy.client.manageCustomProviders = async () => ({
+      config: {
+        version: 1,
+        providers: [
+          {
+            slug: "crtxi",
+            protocol: "openai-completions",
+            baseUrl: "https://crtxi.example.test/v1",
+            authMode: "bearer",
+            models: [],
+          },
+        ],
+      },
+      syncState: {
+        version: 1,
+        providers: {
+          "custom.crtxi": {
+            syncedAt: Date.now(),
+            discoveredModels,
+          },
+        },
+      },
+    });
+
+    const switcher = new ModelSwitcherOverlay({
+      theme,
+      hostClient: spy.client,
+      baseModels: [],
+      models: [],
+    });
+    await switcher.refreshFromHost();
+    const ids = switcher.getEntries().map((e) => e.id);
+    expect(ids).toHaveLength(15);
+    expect(ids.every((id) => id.startsWith("custom.crtxi/"))).toBe(true);
+    expect(ids.some((id) => id.startsWith("anthropic/") || id.startsWith("openai/"))).toBe(false);
+
+    const rendered = switcher.render(100).join("\n");
+    expect(rendered).toContain("15 available");
+    expect(rendered).toContain("(1/15 models)");
+  });
 });
 
 describe("RoleSwitcherOverlay", () => {

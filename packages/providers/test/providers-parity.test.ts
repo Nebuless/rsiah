@@ -207,6 +207,33 @@ describe("Multi-provider parity (Synthetic, OpenAI, Google Gemini, OpenRouter)",
     expect(fallback.configuredProviders).toEqual(["synthetic"]);
   });
 
+  it("falls back to a ready custom provider when no built-in provider has credentials", async () => {
+    const piHome = await makeTempHome();
+    await upsertCustomProvider(
+      piHome,
+      {
+        slug: "crtxi",
+        name: "CRTXI",
+        protocol: "openai-completions",
+        baseUrl: "http://127.0.0.1:8080/v1",
+        models: [{ id: "gpt-6.2-sol" }],
+      },
+      { apiKey: "test-crtxi-key" },
+    );
+    const { models, credentials } = await createHarsiModels({ piHome });
+
+    const fallback = await selectAvailableDefaultModel({
+      models,
+      credentials,
+      manifest: DEFAULT_HARNESS_MANIFEST,
+      env: {},
+      piHome,
+    });
+    expect(fallback.fallbackApplied).toBe(true);
+    expect(fallback.target).toBe("custom.crtxi/gpt-6.2-sol");
+    expect(fallback.configuredProviders).toEqual(["custom.crtxi"]);
+  });
+
   it("gives reasoning models 2048 maxTokens in checkModelToolCall and classifies provider errors", async () => {
     const reasoningModel: Model<Api> = {
       id: "o3-mini",

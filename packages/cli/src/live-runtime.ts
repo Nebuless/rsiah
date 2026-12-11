@@ -1,12 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   BACKGROUND_CONTEXT,
   bootstrapHarsiHome,
+  classifyModelProfile,
   resolveDefaultHarsiHome,
   createRegistry,
   loadHarnessManifest,
@@ -26,11 +26,13 @@ import {
   createHarsiModels,
   FileCredentialStore,
   FileModelsStore,
+  inspectBuiltinProviderCredentials,
   resolveModelAlias,
   resolveOrRegisterModel,
   selectAvailableDefaultModel,
   syncCustomProvidersIntoModels,
 } from "@harsi/providers";
+import type { ModelSwitcherEntry } from "./overlays/model-switcher.js";
 import {
   createReplExtension,
   ensureKernelVenv,
@@ -79,6 +81,7 @@ export interface LiveHarsiHostRuntime {
   readonly conversationId: ConversationId;
   readonly harness: Harness;
   readonly models: MutableModels;
+  readonly configuredModels: readonly ModelSwitcherEntry[];
   readonly modelRef: ModelRef;
   readonly role: string;
   readonly dispose: () => Promise<void>;
@@ -178,6 +181,41 @@ export function resolveWorkspaceSessionDbPath(
   return path.join(path.resolve(piHome), "sessions", `${hash}.sqlite`);
 }
 
+async function collectConfiguredBuiltinModels(
+  models: MutableModels,
+  credentials: FileCredentialStore,
+  manifest: Awaited<ReturnType<typeof loadHarnessManifest>>,
+): Promise<ModelSwitcherEntry[]> {
+  const builtinStatuses = await inspectBuiltinProviderCredentials(credentials);
+  const aliasesByModelId = new Map<string, string[]>();
+  for (const [alias, target] of Object.entries(manifest.aliases)) {
+    const existing = aliasesByModelId.get(target) ?? [];
+    existing.push(alias);
+    aliasesByModelId.set(target, existing);
+  }
+  const configured: ModelSwitcherEntry[] = [];
+  for (const status of builtinStatuses) {
+    if (!status.configured) {
+      continue;
+    }
+    for (const m of models.getModels(status.providerId)) {
+      const fullId = `${m.provider}/${m.id}`;
+      const aliases = aliasesByModelId.get(fullId);
+      configured.push({
+        id: fullId,
+        provider: m.provider,
+        ...(aliases?.length ? { alias: aliases.join(",") } : {}),
+        profile: classifyModelProfile(fullId, manifest),
+        contextWindow: m.contextWindow,
+        costInput: m.cost.input,
+        costOutput: m.cost.output,
+        isCustom: false,
+      });
+    }
+  }
+  return configured;
+}
+
 function expandManifestAlias(
   target: string,
   aliases: Readonly<Record<string, string>>,
@@ -238,17 +276,23 @@ export async function bootLiveHarsiHost(
     repoDir: workspaceDir,
   });
 
+  const selectedDefault = await selectAvailableDefaultModel({
+    models,
+    credentials,
+    manifest,
+    piHome,
+  });
+  const configuredProvidersSet = new Set(selectedDefault.configuredProviders);
   let fallbackDefaultTarget: string | undefined;
-  if (!options.model && !roleResolution.role.model) {
-    const selected = await selectAvailableDefaultModel({
-      models,
-      credentials,
-      manifest,
-    });
-    if (selected.fallbackApplied) {
-      fallbackDefaultTarget = selected.target;
-    }
+  if (!options.model && !roleResolution.role.model && selectedDefault.fallbackApplied) {
+    fallbackDefaultTarget = selectedDefault.target;
   }
+
+  const configuredModels = await collectConfiguredBuiltinModels(
+    models,
+    credentials,
+    manifest,
+  );
 
   const initialAlias = resolveModelAlias({
     ...(options.model ? { perCallModel: options.model } : {}),
@@ -412,9 +456,9 @@ export async function bootLiveHarsiHost(
     ]);
 
     let activeConv =
-      options.conversationId !== undefined
-        ? await harness.conversation(options.conversationId, BACKGROUND_CONTEXT)
-        : undefined;
+      options.conversationId === undefined
+        ? undefined
+        : await harness.conversation(options.conversationId, BACKGROUND_CONTEXT);
 
     if (!activeConv && options.resume) {
       if (workspaceMeta.lastConversationId !== undefined) {
@@ -455,7 +499,12 @@ export async function bootLiveHarsiHost(
             }
           : undefined);
 
-      if (preferredModelRef) {
+      const ignoreStaleUnconfiguredPref =
+        !activeConv &&
+        preferredModelRef !== undefined &&
+        fallbackDefaultTarget !== undefined &&
+        !configuredProvidersSet.has(preferredModelRef.provider);
+      if (preferredModelRef && !ignoreStaleUnconfiguredPref) {
         const persistedTarget = `${preferredModelRef.provider}/${preferredModelRef.modelId}`;
         const existing = models.getModel(
           preferredModelRef.provider,
@@ -489,7 +538,22 @@ export async function bootLiveHarsiHost(
       globalPrefs.lastThinkingLevel ??
       persistedAgent?.thinkingLevel;
 
-    if (!activeConv) {
+    if (activeConv) {
+      await activeConv.configure(
+        {
+          model: effectiveModelRef,
+          cwd: workspaceDir,
+          modelTools: [repl.replExecTool, repl.bashTool],
+          ...(effectiveThinkingLevel
+            ? { thinkingLevel: effectiveThinkingLevel }
+            : {}),
+          ...(options.maxTurns === undefined
+            ? {}
+            : { maxTurns: options.maxTurns }),
+        },
+        BACKGROUND_CONTEXT,
+      );
+    } else {
       // Fresh session by default: create a brand-new ownerless conversation so
       // prior transcripts stay archived for `-r` / `harsi replay`, while memory
       // (Engram/FTS5 + STANDING.md + harness RSI) carries over.
@@ -503,25 +567,10 @@ export async function bootLiveHarsiHost(
             ...(effectiveThinkingLevel
               ? { thinkingLevel: effectiveThinkingLevel }
               : {}),
-            ...(options.maxTurns !== undefined
-              ? { maxTurns: options.maxTurns }
-              : {}),
+            ...(options.maxTurns === undefined
+              ? {}
+              : { maxTurns: options.maxTurns }),
           },
-        },
-        BACKGROUND_CONTEXT,
-      );
-    } else {
-      await activeConv.configure(
-        {
-          model: effectiveModelRef,
-          cwd: workspaceDir,
-          modelTools: [repl.replExecTool, repl.bashTool],
-          ...(effectiveThinkingLevel
-            ? { thinkingLevel: effectiveThinkingLevel }
-            : {}),
-          ...(options.maxTurns !== undefined
-            ? { maxTurns: options.maxTurns }
-            : {}),
         },
         BACKGROUND_CONTEXT,
       );
@@ -616,6 +665,7 @@ export async function bootLiveHarsiHost(
       conversationId: activeConv.id,
       harness,
       models,
+      configuredModels,
       modelRef: effectiveModelRef,
       role: requestedRole,
       dispose,

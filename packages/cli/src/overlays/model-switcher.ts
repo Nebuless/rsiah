@@ -34,10 +34,25 @@ export interface ModelSwitcherOverlayOptions {
   readonly hostClient?: HarsiHostClient;
   readonly currentModel?: string;
   readonly models?: readonly ModelSwitcherEntry[];
+  readonly baseModels?: readonly ModelSwitcherEntry[];
   readonly maxVisible?: number;
   readonly onSelect?: (entry: ModelSwitcherEntry) => void | Promise<void>;
   readonly onClose?: () => void;
   readonly onInvalidate?: () => void;
+}
+
+export function mergeModelSwitcherEntries(
+  baseModels: readonly ModelSwitcherEntry[],
+  extraModels?: readonly ModelSwitcherEntry[],
+): ModelSwitcherEntry[] {
+  const byId = new Map<string, ModelSwitcherEntry>();
+  for (const item of baseModels) {
+    byId.set(item.id, item);
+  }
+  for (const item of extraModels ?? []) {
+    byId.set(item.id, item);
+  }
+  return [...byId.values()];
 }
 
 const KNOWN_MODEL_SPECS: Readonly<
@@ -247,6 +262,7 @@ export class ModelSwitcherOverlay implements OverlayLifecycleComponent {
   private readonly onClose?: () => void;
   private readonly onInvalidate?: () => void;
 
+  private readonly baseModels: readonly ModelSwitcherEntry[] | undefined;
   private currentModel?: string;
   private entries: ModelSwitcherEntry[];
   private filtered: ModelSwitcherEntry[] = [];
@@ -267,9 +283,21 @@ export class ModelSwitcherOverlay implements OverlayLifecycleComponent {
     this.onSelect = options.onSelect;
     this.onClose = options.onClose;
     this.onInvalidate = options.onInvalidate;
-    this.entries = options.models
-      ? [...options.models]
-      : buildBuiltinModelCatalog();
+    if (options.baseModels) {
+      this.baseModels = [...options.baseModels];
+    } else if (options.models) {
+      this.baseModels = [...options.models];
+    } else {
+      this.baseModels = undefined;
+    }
+
+    if (options.models) {
+      this.entries = [...options.models];
+    } else if (this.baseModels) {
+      this.entries = [...this.baseModels];
+    } else {
+      this.entries = buildBuiltinModelCatalog();
+    }
     this.refilter();
     this.selectCurrentModel();
   }
@@ -283,7 +311,10 @@ export class ModelSwitcherOverlay implements OverlayLifecycleComponent {
         action: "list",
       });
       const customModels = extractCustomModelsFromHostPayload(res);
-      this.entries = buildBuiltinModelCatalog(customModels);
+      this.entries =
+        this.baseModels !== undefined
+          ? mergeModelSwitcherEntries(this.baseModels, customModels)
+          : buildBuiltinModelCatalog(customModels);
       this.refilter();
       this.selectCurrentModel();
       this.invalidate();
@@ -456,11 +487,20 @@ export class ModelSwitcherOverlay implements OverlayLifecycleComponent {
           ),
         );
       }
+
+      if (this.filtered.length > this.maxVisible) {
+        bodyLines.push(
+          this.theme.fg(
+            "footerText",
+            `  (${this.selectedIndex + 1}/${this.filtered.length} models)`,
+          ),
+        );
+      }
     }
 
     return renderBoxedFrame({
       title: "Switch Model [Ctrl+M]",
-      subtitle: `Active: ${this.currentModel ?? "(none)"} · built-in & custom.* models`,
+      subtitle: `Active: ${this.currentModel ?? "(none)"} · ${this.entries.length} available`,
       bodyLines,
       footerHint: "Type to filter · ↑/↓ select · Enter switch model · Esc close",
       width,

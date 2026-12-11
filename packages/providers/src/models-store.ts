@@ -30,7 +30,9 @@ import {
 import {
   ensureCustomProviderModel,
   readCustomProvidersAuth,
+  readCustomProvidersConfig,
   syncCustomProvidersIntoModels,
+  toCustomProviderId,
 } from "./better-custom-bridge.js";
 import {
   FileCredentialStore,
@@ -571,24 +573,68 @@ const PROVIDER_FALLBACK_DEFAULTS: readonly {
  * provider has no credentials configured. Returns `manifest.defaultModel` if its
  * provider is already configured or if no built-in provider has credentials.
  */
+async function findReadyCustomProviderIds(
+  models: Models,
+  env: Readonly<Record<string, string | undefined>>,
+  piHome?: string,
+): Promise<string[]> {
+  if (!piHome) {
+    return models
+      .getProviders()
+      .filter((p) => p.id.startsWith("custom.") && models.getModels(p.id).length > 0)
+      .map((p) => p.id);
+  }
+  let providers: readonly { slug: string; authMode?: string; envVar?: string }[] = [];
+  let customAuth: Record<string, { apiKey?: string }> = {};
+  try {
+    const cfg = await readCustomProvidersConfig(piHome);
+    providers = cfg.providers;
+  } catch {
+    providers = [];
+  }
+  try {
+    customAuth = (await readCustomProvidersAuth(piHome)) as Record<string, { apiKey?: string }>;
+  } catch {
+    customAuth = {};
+  }
+  const ready: string[] = [];
+  for (const entry of providers) {
+    const pid = toCustomProviderId(entry.slug);
+    const hasSecret = Boolean(customAuth[pid]?.apiKey);
+    const hasEnv = Boolean(entry.envVar && env[entry.envVar]?.trim());
+    if (entry.authMode === "none" || hasSecret || hasEnv) {
+      ready.push(pid);
+    }
+  }
+  return ready;
+}
+
 export async function selectAvailableDefaultModel(options: {
   readonly models: Models;
   readonly credentials: Pick<FileCredentialStore, "list">;
   readonly manifest: HarnessManifest;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly piHome?: string;
 }): Promise<{
   readonly target: string;
   readonly fallbackApplied: boolean;
   readonly configuredProviders: readonly string[];
 }> {
+  const env = options.env ?? process.env;
   const statuses = await inspectBuiltinProviderCredentials(
     options.credentials,
-    options.env,
+    env,
   );
   const configuredSet = new Set(
     statuses.filter((s) => s.configured).map((s) => s.providerId as string),
   );
-  const configuredProviders = [...configuredSet];
+  const readyCustomIds = await findReadyCustomProviderIds(
+    options.models,
+    env,
+    options.piHome,
+  );
+
+  const configuredProviders = [...configuredSet, ...readyCustomIds];
 
   const resolvedDefault = resolveModelAlias({
     manifest: options.manifest,
@@ -596,6 +642,7 @@ export async function selectAvailableDefaultModel(options: {
   });
   if (
     configuredSet.has(resolvedDefault.providerId) ||
+    readyCustomIds.includes(resolvedDefault.providerId) ||
     configuredProviders.length === 0
   ) {
     return {
@@ -619,9 +666,21 @@ export async function selectAvailableDefaultModel(options: {
         };
       }
     }
-    if (available.length > 0) {
+    const firstBuiltin = available[0];
+    if (firstBuiltin) {
       return {
-        target: `${candidate.providerId}/${available[0]!.id}`,
+        target: `${candidate.providerId}/${firstBuiltin.id}`,
+        fallbackApplied: true,
+        configuredProviders,
+      };
+    }
+  }
+
+  for (const customProviderId of readyCustomIds) {
+    const firstCustom = options.models.getModels(customProviderId)[0];
+    if (firstCustom) {
+      return {
+        target: `${customProviderId}/${firstCustom.id}`,
         fallbackApplied: true,
         configuredProviders,
       };
