@@ -3,7 +3,9 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  type AgentThinkingLevel,
   DivergentWorkflowReplayError,
+  type SubagentRecord,
   type WorkflowRunRecord,
   type WorkflowRunStatus,
   type WorkflowStepRecord,
@@ -80,6 +82,70 @@ interface RawStepRow {
   tokens_used: number;
   created_at: number;
   updated_at: number;
+}
+
+interface RawSubagentRow {
+  agent_id: string;
+  parent_conv_id: string | null;
+  conv_id: string | null;
+  role: string;
+  model: string | null;
+  thinking_level: string | null;
+  prompt: string;
+  workspace: string;
+  worktree_path: string | null;
+  branch: string | null;
+  depth: number | null;
+  status: string;
+  output: string | null;
+  structured_output_json: string | null;
+  error: string | null;
+  cost_usd: number;
+  tokens_used: number;
+  max_turns: number | null;
+  max_cost_usd: number | null;
+  timeout_ms: number | null;
+  wake_parent: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+function mapSubagentRow(row: RawSubagentRow): SubagentRecord {
+  let structuredOutput: unknown = undefined;
+  if (row.structured_output_json !== null) {
+    try {
+      structuredOutput = JSON.parse(row.structured_output_json);
+    } catch {
+      structuredOutput = row.structured_output_json;
+    }
+  }
+  return {
+    agentId: row.agent_id,
+    ...(row.parent_conv_id !== null ? { parentConvId: row.parent_conv_id } : {}),
+    ...(row.conv_id !== null ? { convId: row.conv_id } : {}),
+    role: row.role,
+    ...(row.model !== null ? { model: row.model } : {}),
+    ...(row.thinking_level !== null
+      ? { thinkingLevel: row.thinking_level as AgentThinkingLevel }
+      : {}),
+    prompt: row.prompt,
+    workspace: row.workspace as "inherit" | "share" | "branch",
+    ...(row.worktree_path !== null ? { worktreePath: row.worktree_path } : {}),
+    ...(row.branch !== null ? { branch: row.branch } : {}),
+    ...(row.depth !== null ? { depth: Number(row.depth) } : {}),
+    status: row.status as SubagentRecord["status"],
+    ...(row.output !== null ? { output: row.output } : {}),
+    ...(structuredOutput !== undefined ? { structuredOutput } : {}),
+    ...(row.error !== null ? { error: row.error } : {}),
+    costUsd: Number(row.cost_usd ?? 0),
+    tokensUsed: Number(row.tokens_used ?? 0),
+    ...(row.max_turns !== null ? { maxTurns: Number(row.max_turns) } : {}),
+    ...(row.max_cost_usd !== null ? { maxCostUsd: Number(row.max_cost_usd) } : {}),
+    ...(row.timeout_ms !== null ? { timeoutMs: Number(row.timeout_ms) } : {}),
+    ...(row.wake_parent !== null ? { wakeParent: Boolean(row.wake_parent) } : {}),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
 }
 
 function mapRunRow(row: RawRunRow): WorkflowRunRecord {
@@ -168,6 +234,32 @@ export class WorkflowJournal {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (run_id, step_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS subagents (
+        agent_id TEXT PRIMARY KEY,
+        parent_conv_id TEXT,
+        conv_id TEXT,
+        role TEXT NOT NULL,
+        model TEXT,
+        thinking_level TEXT,
+        prompt TEXT NOT NULL,
+        workspace TEXT NOT NULL,
+        worktree_path TEXT,
+        branch TEXT,
+        depth INTEGER DEFAULT 1,
+        status TEXT NOT NULL,
+        output TEXT,
+        structured_output_json TEXT,
+        error TEXT,
+        cost_usd REAL DEFAULT 0,
+        tokens_used INTEGER DEFAULT 0,
+        max_turns INTEGER,
+        max_cost_usd REAL,
+        timeout_ms INTEGER,
+        wake_parent INTEGER DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
       );
     `);
   }
@@ -443,6 +535,94 @@ export class WorkflowJournal {
       }
       throw err;
     }
+  }
+
+  upsertSubagent(record: SubagentRecord): void {
+    const structuredJson =
+      record.structuredOutput !== undefined
+        ? JSON.stringify(record.structuredOutput)
+        : null;
+    this.db
+      .prepare(
+        `INSERT INTO subagents (
+          agent_id, parent_conv_id, conv_id, role, model, thinking_level, prompt,
+          workspace, worktree_path, branch, depth, status, output, structured_output_json,
+          error, cost_usd, tokens_used, max_turns, max_cost_usd, timeout_ms,
+          wake_parent, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(agent_id) DO UPDATE SET
+          parent_conv_id = excluded.parent_conv_id,
+          conv_id = excluded.conv_id,
+          role = excluded.role,
+          model = excluded.model,
+          thinking_level = excluded.thinking_level,
+          prompt = excluded.prompt,
+          workspace = excluded.workspace,
+          worktree_path = excluded.worktree_path,
+          branch = excluded.branch,
+          depth = excluded.depth,
+          status = excluded.status,
+          output = excluded.output,
+          structured_output_json = excluded.structured_output_json,
+          error = excluded.error,
+          cost_usd = excluded.cost_usd,
+          tokens_used = excluded.tokens_used,
+          max_turns = excluded.max_turns,
+          max_cost_usd = excluded.max_cost_usd,
+          timeout_ms = excluded.timeout_ms,
+          wake_parent = excluded.wake_parent,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.agentId,
+        record.parentConvId ?? null,
+        record.convId !== undefined ? String(record.convId) : null,
+        record.role,
+        record.model ?? null,
+        record.thinkingLevel ?? null,
+        record.prompt,
+        record.workspace,
+        record.worktreePath ?? null,
+        record.branch ?? null,
+        record.depth ?? 1,
+        record.status,
+        record.output ?? null,
+        structuredJson,
+        record.error ?? null,
+        record.costUsd ?? 0,
+        record.tokensUsed ?? 0,
+        record.maxTurns ?? null,
+        record.maxCostUsd ?? null,
+        record.timeoutMs ?? null,
+        record.wakeParent ? 1 : 0,
+        record.createdAt,
+        record.updatedAt,
+      );
+  }
+
+  getSubagent(agentId: string): SubagentRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM subagents WHERE agent_id = ?")
+      .get(agentId) as RawSubagentRow | undefined;
+    return row ? mapSubagentRow(row) : undefined;
+  }
+
+  listSubagents(): SubagentRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM subagents ORDER BY created_at ASC")
+      .all() as unknown as RawSubagentRow[];
+    return rows.map(mapSubagentRow);
+  }
+
+  markStaleRunningSubagents(reason = "Interrupted by process restart"): number {
+    const result = this.db
+      .prepare(
+        `UPDATE subagents
+         SET status = 'failed', error = COALESCE(error, ?), updated_at = ?
+         WHERE status = 'running'`,
+      )
+      .run(reason, Date.now());
+    return Number(result.changes ?? 0);
   }
 
   close(): void {

@@ -75,6 +75,7 @@ export interface WorkerConfigureParams {
   readonly guidanceDir?: string;
   readonly spillDir?: string;
   readonly wfResults?: Record<string, unknown>;
+  readonly subagentResults?: Record<string, unknown>;
   readonly readOnly?: boolean;
 }
 
@@ -535,11 +536,21 @@ export class ReplSupervisor {
     if (isRespawn) {
       this.respawnCountValue += 1;
       await this.restoreLatestOnRespawn();
-      if (this.currentConfig.wfResults) {
-        await this.callRpc("configure", { wfResults: this.currentConfig.wfResults });
+      if (this.currentConfig.wfResults || this.currentConfig.subagentResults) {
+        await this.callRpc("configure", {
+          ...(this.currentConfig.wfResults ? { wfResults: this.currentConfig.wfResults } : {}),
+          ...(this.currentConfig.subagentResults
+            ? { subagentResults: this.currentConfig.subagentResults }
+            : {}),
+        });
       }
-    } else if (this.currentConfig.wfResults) {
-      await this.callRpc("configure", { wfResults: this.currentConfig.wfResults });
+    } else if (this.currentConfig.wfResults || this.currentConfig.subagentResults) {
+      await this.callRpc("configure", {
+        ...(this.currentConfig.wfResults ? { wfResults: this.currentConfig.wfResults } : {}),
+        ...(this.currentConfig.subagentResults
+          ? { subagentResults: this.currentConfig.subagentResults }
+          : {}),
+      });
     }
   }
 
@@ -811,11 +822,21 @@ export class ReplSupervisor {
             ...(patch.wfResults ?? {}),
           }
         : undefined;
+    const mergedSubagentResults =
+      patch.subagentResults || this.currentConfig.subagentResults
+        ? {
+            ...(this.currentConfig.subagentResults ?? {}),
+            ...(patch.subagentResults ?? {}),
+          }
+        : undefined;
     const { readOnly: nextReadOnly, ...rpcPatch } = patch;
     this.currentConfig = {
       ...this.currentConfig,
       ...rpcPatch,
       ...(mergedWfResults !== undefined ? { wfResults: mergedWfResults } : {}),
+      ...(mergedSubagentResults !== undefined
+        ? { subagentResults: mergedSubagentResults }
+        : {}),
     };
     const readOnlyChanged =
       nextReadOnly !== undefined && nextReadOnly !== this.currentReadOnly;

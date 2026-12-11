@@ -113,6 +113,7 @@ def build_namespaces(
     from harsi_kernel.namespaces.wf import WfNamespace
 
     user_ns.setdefault("_wf_results", {})
+    user_ns.setdefault("_subagent_results", {})
 
     return {
         "fs": FsNamespace(rpc),

@@ -162,13 +162,18 @@ export interface WorkflowStepRecord {
   readonly updatedAt: number;
 }
 
+export type AgentThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+
 export interface WorkflowAgentOptions {
   readonly stepKey?: string;
   readonly role?: string;
   readonly schema?: Schema;
   readonly model?: string;
+  readonly thinkingLevel?: AgentThinkingLevel;
   readonly cwd?: string;
   readonly maxTurns?: number;
+  readonly maxCostUsd?: number;
+  readonly timeoutMs?: number;
   readonly maxRepairTurns?: number;
   readonly parentCeiling?: RoleParentCeiling;
 }
@@ -311,17 +316,44 @@ export interface ReviewLoopOutput {
 
 export interface SubagentRecord {
   readonly agentId: string;
+  readonly parentConvId?: string;
   readonly convId?: ConversationId | string;
   readonly role: string;
   readonly model?: string;
+  readonly thinkingLevel?: AgentThinkingLevel;
   readonly prompt: string;
   readonly workspace: "inherit" | "share" | "branch";
   readonly worktreePath?: string;
+  readonly branch?: string;
+  readonly depth?: number;
   readonly status: "running" | "completed" | "failed" | "stopped";
   readonly output?: string;
+  readonly structuredOutput?: unknown;
   readonly error?: string;
   readonly costUsd?: number;
   readonly tokensUsed?: number;
+  readonly maxTurns?: number;
+  readonly maxCostUsd?: number;
+  readonly timeoutMs?: number;
+  readonly wakeParent?: boolean;
   readonly createdAt: number;
   readonly updatedAt: number;
+}
+
+export interface SubagentDiffResult {
+  readonly agentId: string;
+  readonly workspace: "inherit" | "share" | "branch";
+  readonly worktreePath?: string;
+  readonly branch?: string;
+  readonly status: string;
+  readonly diff: string;
+  readonly changedFiles: readonly string[];
+}
+
+export interface SubagentWaitResult {
+  readonly mode: "all" | "any";
+  readonly timedOut: boolean;
+  readonly completed: readonly string[];
+  readonly pending: readonly string[];
+  readonly results: Record<string, SubagentRecord>;
 }

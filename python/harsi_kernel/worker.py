@@ -134,6 +134,7 @@ class ReplWorker:
         for name, obj in self._namespaces.items():
             self._shell.user_ns[name] = obj
         self._shell.user_ns.setdefault("_wf_results", {})
+        self._shell.user_ns.setdefault("_subagent_results", {})
 
         self._cell_counter = 0
         self._last_used_cell: dict[str, int] = {}
@@ -364,6 +365,12 @@ class ReplWorker:
                 wf_results = {}
                 self._shell.user_ns["_wf_results"] = wf_results
             wf_results.update(params["wfResults"])
+        if "subagentResults" in params and isinstance(params["subagentResults"], dict):
+            sa_results = self._shell.user_ns.setdefault("_subagent_results", {})
+            if not isinstance(sa_results, dict):
+                sa_results = {}
+                self._shell.user_ns["_subagent_results"] = sa_results
+            sa_results.update(params["subagentResults"])
         return {"ok": True, "modelProfile": self._model_profile}
 
     def _send_response(self, req_id: Any, result: Any = None, error: dict[str, Any] | None = None) -> None:
