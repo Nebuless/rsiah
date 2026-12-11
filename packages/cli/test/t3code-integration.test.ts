@@ -5,6 +5,7 @@ import type {
   HarsiHostClient,
   HostConversationUpdate,
   HostTaskGraphSnapshot,
+  WatchEnd,
 } from "@harsi/core";
 import { runCli } from "../src/main.js";
 
@@ -26,11 +27,11 @@ function createMockRuntime() {
     },
     watchConversation(_id, onUpdate) {
       convListener = onUpdate;
-      return { value: { conversationId: convId, entries: [], nestedTools: [] }, start() {}, closed: false, stop() {} };
+      return { value: { conversationId: convId, entries: [], nestedTools: [] }, start() {}, closed: Promise.resolve(undefined as unknown as WatchEnd), async stop() { return undefined as unknown as WatchEnd; } };
     },
     watchTaskGraph(onUpdate) {
       graphListener = onUpdate;
-      return { value: { nodes: [] }, start() {}, closed: false, stop() {} };
+      return { value: { nodes: [] }, start() {}, closed: Promise.resolve(undefined as unknown as WatchEnd), async stop() { return undefined as unknown as WatchEnd; } };
     },
     watchStatus() {
       return {
@@ -47,7 +48,7 @@ function createMockRuntime() {
           contextTokens: 100,
           diagnostics: [],
         },
-        start() {}, closed: false, stop() {},
+        start() {}, closed: Promise.resolve(undefined as unknown as WatchEnd), async stop() { return undefined as unknown as WatchEnd; },
       };
     },
     async submitPrompt(rawInput) {
