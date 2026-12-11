@@ -123,7 +123,7 @@ export async function runReplay(options: ReplayOptions): Promise<ReplayResult> {
   const entryIdNum = parsePositiveIntId(options.fromEntryId, "entry id");
 
   const piHome = path.resolve(
-    options.piHome ?? process.env["PI_HOME"] ?? path.join(os.homedir(), ".pi"),
+    options.piHome ?? process.env["HARSI_HOME"] ?? path.join(os.homedir(), ".harsi"),
   );
   const workspaceDir = path.resolve(options.workspaceDir ?? process.cwd());
   const sessionDbPath = path.resolve(

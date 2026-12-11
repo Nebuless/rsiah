@@ -644,7 +644,7 @@ export class HarsiTuiApp {
   private unsubAltInput: (() => void) | undefined;
 
   constructor(options: HarsiTuiAppOptions = {}) {
-    this.piHome = options.piHome ?? path.join(os.homedir(), ".pi");
+    this.piHome = options.piHome ?? process.env["HARSI_HOME"] ?? path.join(os.homedir(), ".harsi");
     this.workspaceRoot = options.workspaceRoot ?? process.cwd();
     this.launchExternalEditor = options.launchExternalEditor ?? launchExternalEditor;
     this.hostClient = options.hostClient;

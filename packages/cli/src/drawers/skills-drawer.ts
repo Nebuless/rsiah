@@ -258,7 +258,7 @@ export class SkillsDrawer implements OverlayLifecycleComponent {
       footerHint = "[I]nsert into editor · [T]oggle enable · Esc back to list";
     } else if (this.mode === "create") {
       bodyLines = this.renderCreateLines(innerWidth);
-      subtitle = "Create synthesized global skill in ~/.pi/harness/skills/";
+      subtitle = "Create synthesized global skill in ~/.harsi/harness/skills/";
       footerHint = "↑/↓/Tab field · Ctrl+S save · Esc back to list";
     } else {
       bodyLines = this.renderListLines(innerWidth);

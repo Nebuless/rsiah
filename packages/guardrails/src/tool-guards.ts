@@ -268,7 +268,7 @@ const DANGEROUS_COMMAND_PATTERNS: readonly {
     code: "CREDENTIAL_EXFIL",
     reason: "Blocked command referencing credential or trust store files",
     pattern:
-      /(?:credentials\/auth\.json|credentials\/custom-providers-auth\.json|~\/\.pi\/credentials|\.pi\/credentials|trusted-projects\.json|~\/\.ssh\/id_)/i,
+      /(?:credentials\/auth\.json|credentials\/custom-providers-auth\.json|~\/\.harsi\/credentials|\.harsi\/credentials|~\/\.pi\/credentials|\.pi\/credentials|trusted-projects\.json|~\/\.ssh\/id_)/i,
   },
   {
     code: "PATH_TRAVERSAL_CMD",

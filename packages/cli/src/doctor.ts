@@ -669,7 +669,7 @@ export async function runDoctor(
   options: DoctorOptions = {},
 ): Promise<DoctorReport> {
   const piHome = path.resolve(
-    options.piHome ?? process.env["PI_HOME"] ?? path.join(os.homedir(), ".pi"),
+    options.piHome ?? process.env["HARSI_HOME"] ?? path.join(os.homedir(), ".harsi"),
   );
   const fix = options.fix ?? false;
   const noSandbox = options.noSandbox ?? false;

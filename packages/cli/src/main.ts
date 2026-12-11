@@ -235,7 +235,7 @@ export function parseInteractiveCliArgs(
       }
       thinkingLevel = normalized as ModelThinkingLevel;
       if (val.consumedNext) i += 1;
-    } else if (arg === "--pi-home") {
+    } else if (arg === "--pi-home" || arg === "--harsi-home") {
       const val = takeValue("--pi-home");
       if (!val.ok) {
         return { ok: false, stderr: val.stderr };
@@ -598,7 +598,7 @@ async function runDoctorCommand(rest: readonly string[]): Promise<CliRunResult> 
       json = true;
     } else if (arg === "--no-sandbox") {
       noSandbox = true;
-    } else if (arg === "--pi-home") {
+    } else if (arg === "--pi-home" || arg === "--harsi-home") {
       const val = readNextFlagValue(rest, i, "--pi-home");
       if (!val.ok) {
         return { exitCode: 1, stdout: "", stderr: val.stderr };
@@ -681,7 +681,7 @@ async function runReplayCommand(rest: readonly string[]): Promise<CliRunResult> 
       }
       role = val.value;
       i += 1;
-    } else if (arg === "--pi-home") {
+    } else if (arg === "--pi-home" || arg === "--harsi-home") {
       const val = readNextFlagValue(rest, i, "--pi-home");
       if (!val.ok) {
         return { exitCode: 1, stdout: "", stderr: val.stderr };
@@ -777,7 +777,7 @@ async function runAuthCommand(rest: readonly string[]): Promise<CliRunResult> {
     const arg = flags[i];
     if (arg === "--json") {
       json = true;
-    } else if (arg === "--pi-home") {
+    } else if (arg === "--pi-home" || arg === "--harsi-home") {
       const val = readNextFlagValue(flags, i, "--pi-home");
       if (!val.ok) {
         return { exitCode: 1, stdout: "", stderr: val.stderr };

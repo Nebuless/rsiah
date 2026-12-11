@@ -1165,8 +1165,7 @@ function resolveEvalPiHome(explicitPiHome?: string): string {
   const candidate =
     explicitPiHome?.trim() ||
     process.env.HARSI_HOME?.trim() ||
-    process.env.PI_HOME?.trim() ||
-    path.join(os.homedir(), ".pi");
+    path.join(os.homedir(), ".harsi");
   return path.resolve(candidate);
 }
 

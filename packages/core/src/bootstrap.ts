@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { DEFAULT_HARNESS_MANIFEST } from "./manifest.js";
@@ -9,6 +10,28 @@ import { BUILTIN_ORCHESTRATION_SKILLS } from "./orchestration-skills.js";
 const execFileAsync = promisify(execFile);
 
 export const HARSI_SEED_TAG = "v1.0.0-seed";
+
+export const DEFAULT_HARSI_DIR_NAME = ".harsi" as const;
+
+/**
+ * Resolve the canonical HARSI root directory (`--harsi-home` / `--pi-home`,
+ * `HARSI_HOME`, or `~/.harsi`). Kept strictly separate from Pi agent's `~/.pi`.
+ */
+export function resolveDefaultHarsiHome(
+  explicitHome?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  homeDir: string = os.homedir(),
+): string {
+  if (explicitHome && explicitHome.trim().length > 0) {
+    return path.resolve(explicitHome.trim());
+  }
+  const fromEnv = env.HARSI_HOME?.trim();
+  if (fromEnv && fromEnv.length > 0) {
+    return path.resolve(fromEnv);
+  }
+  return path.join(homeDir, DEFAULT_HARSI_DIR_NAME);
+}
+
 
 export interface BootstrapResult {
   readonly piHome: string;

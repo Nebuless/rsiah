@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   BACKGROUND_CONTEXT,
   bootstrapHarsiHome,
+  resolveDefaultHarsiHome,
   createRegistry,
   loadHarnessManifest,
   NodeExecutionEnv,
@@ -154,18 +155,14 @@ function parseProviderModelString(
 }
 
 /**
- * Resolve the default Harsi home directory (`--pi-home`, `HARSI_HOME`, `PI_HOME`, or `~/.pi`).
+ * Resolve the default Harsi home directory (`--harsi-home`/`--pi-home`, `HARSI_HOME`, or `~/.harsi`).
+ * Kept strictly separate from Pi agent's `~/.pi` directory.
  */
 export function resolveDefaultPiHome(explicitPiHome?: string): string {
-  if (explicitPiHome && explicitPiHome.trim().length > 0) {
-    return path.resolve(explicitPiHome.trim());
-  }
-  const fromEnv = process.env.HARSI_HOME ?? process.env.PI_HOME;
-  if (fromEnv && fromEnv.trim().length > 0) {
-    return path.resolve(fromEnv.trim());
-  }
-  return path.join(os.homedir(), ".pi");
+  return resolveDefaultHarsiHome(explicitPiHome);
 }
+
+export { resolveDefaultHarsiHome };
 
 /**
  * Derive a deterministic SQLite session database path for a workspace under `<piHome>/sessions/`.
