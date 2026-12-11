@@ -350,6 +350,8 @@ export async function bootLiveHarsiHost(
     repoDir: workspaceDir,
     agentsHome,
     defaultModel: modelRef,
+    maxSubagentDepth: manifest.budgets.maxSubagentDepth,
+    maxConcurrentAgents: manifest.budgets.maxConcurrentAgents,
     repl,
     roles: rolesResolver,
   });

@@ -202,6 +202,9 @@ export async function runWorkflowAgent<T = unknown>(
           model,
           cwd: effectiveCwd,
           ...(instructions !== undefined ? { instructions } : {}),
+          ...(opts.thinkingLevel !== undefined
+            ? { thinkingLevel: opts.thinkingLevel }
+            : {}),
           ...(opts.maxTurns !== undefined ? { maxTurns: opts.maxTurns } : {}),
           ...(schema !== undefined
             ? { modelTools: { add: [params.workflowResultTool] } }
@@ -259,7 +262,26 @@ export async function runWorkflowAgent<T = unknown>(
       },
       params.ctx,
     );
-    await conv.waitForIdle(params.ctx);
+    if (opts.timeoutMs !== undefined && opts.timeoutMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          conv.waitForIdle(params.ctx),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+              void conv.abort(params.ctx).catch(() => undefined);
+              reject(new Error(`Agent timed out after ${opts.timeoutMs}ms`));
+            }, opts.timeoutMs);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      }
+    } else {
+      await conv.waitForIdle(params.ctx);
+    }
 
     const view = await conv.context(params.ctx);
     const finalText = extractLastAssistantText(
@@ -270,6 +292,12 @@ export async function runWorkflowAgent<T = unknown>(
     const nextTotals = extractUsageTotals(nextUsage);
     const costUsd = Math.max(0, nextTotals.costUsd - prevTotals.costUsd);
     const tokensUsed = Math.max(0, nextTotals.tokensUsed - prevTotals.tokensUsed);
+
+    if (opts.maxCostUsd !== undefined && costUsd > opts.maxCostUsd) {
+      throw new Error(
+        `Agent exceeded maxCostUsd budget ($${costUsd.toFixed(4)} > $${opts.maxCostUsd.toFixed(4)})`,
+      );
+    }
 
     if (schemaState !== undefined) {
       if (schemaState.capturedResult === undefined) {

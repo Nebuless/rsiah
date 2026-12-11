@@ -205,9 +205,9 @@ export const BUILTIN_TOOL_GUIDANCE: readonly ToolGuidanceFile[] = [
     summary: "Child subagent lifecycle management.",
     tools: {
       "subagents.run": {
-        signature: 'subagents.run(role: str, prompt: str, workspace: str = "inherit") -> dict',
-        description: "Launch a child subagent in inherit, share, or branch workspace mode.",
-        example: 'subagents.run("research", "Map packages/core")',
+        signature: 'subagents.run(role: str, prompt: str, workspace: str = "inherit", model: str | None = None, thinking_level: str | None = None, max_turns: int | None = None, max_cost_usd: float | None = None, timeout_ms: int | None = None, schema: dict | None = None, wake_parent: bool = False) -> dict',
+        description: "Launch a durable child subagent with optional model, thinking level, turn/cost/timeout budgets, structured output schema, and parent wakeups into _subagent_results.",
+        example: 'subagents.run("research", "Map packages/core", workspace="inherit", max_turns=8)',
       },
       "subagents.list": {
         signature: "subagents.list() -> list[dict]",
@@ -218,6 +218,21 @@ export const BUILTIN_TOOL_GUIDANCE: readonly ToolGuidanceFile[] = [
         signature: "subagents.inspect(agent_id: str) -> dict",
         description: "Inspect one subagent's status and result.",
         example: 'subagents.inspect("sub_1")',
+      },
+      "subagents.wait": {
+        signature: 'subagents.wait(agent_ids: list[str], mode: str = "all", timeout_ms: int | None = None) -> dict',
+        description: "Wait for all or any listed subagents to finish without polling.",
+        example: 'subagents.wait(["sub_1", "sub_2"], mode="all", timeout_ms=60000)',
+      },
+      "subagents.diff": {
+        signature: "subagents.diff(agent_id: str) -> dict",
+        description: "Inspect git status and diff for a branch-isolated subagent worktree.",
+        example: 'subagents.diff("sub_1")',
+      },
+      "subagents.cleanup": {
+        signature: "subagents.cleanup(agent_id: str) -> dict",
+        description: "Remove a branch-isolated subagent's worktree and temporary branch.",
+        example: 'subagents.cleanup("sub_1")',
       },
       "subagents.steer": {
         signature: "subagents.steer(agent_id: str, message: str) -> dict",

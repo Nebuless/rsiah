@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
   arr,
   BACKGROUND_CONTEXT,
+  bool,
   type Context,
   type ConversationId,
   defineExtension,
@@ -20,8 +22,10 @@ import {
   type JsonValue,
   lit,
   type ModelRef,
+  num,
   obj,
   opt,
+  type Schema,
   str,
   type TaskId,
   type ToolExecutionApi,
@@ -29,6 +33,7 @@ import {
   ToolTask,
   union,
   unknown,
+  UsageDoc,
 } from "@harsi/core";
 import { guardToolCommand } from "@harsi/guardrails";
 import {
@@ -45,13 +50,16 @@ import {
   toJsonValue,
   validateWorkflowResultArgs,
 } from "./agent-runner.js";
-import { checkWorkflowBudgets } from "./budgets.js";
+import { checkWorkflowBudgets, extractUsageTotals } from "./budgets.js";
 import { computeInputDigest, WorkflowJournal } from "./journal.js";
 import { executeReviewLoop } from "./review-loop.js";
 import {
+  type AgentThinkingLevel,
   type CheckpointDecision,
   type ReviewLoopInput,
+  type SubagentDiffResult,
   type SubagentRecord,
+  type SubagentWaitResult,
   type WorkflowAgentOptions,
   type WorkflowAgentResult,
   type WorkflowBudgetConfig,
@@ -130,6 +138,8 @@ export interface WorkflowsEngineOptions {
   readonly journalDbPath?: string;
   readonly defaultModel: ModelRef;
   readonly defaultBudget?: WorkflowBudgetConfig;
+  readonly maxSubagentDepth?: number;
+  readonly maxConcurrentAgents?: number;
   readonly repl?: ReplExtensionController;
   readonly roles?: RolesResolverController;
   readonly harness?: Harness;
@@ -148,6 +158,8 @@ export interface StartWorkflowOptions {
 
 interface InternalSubagentEntry {
   record: SubagentRecord;
+  schema?: Schema;
+  parentCeiling?: RoleParentCeiling;
   worktreeCleanup?: () => Promise<void>;
   promise?: Promise<void>;
 }
@@ -214,6 +226,8 @@ export class WorkflowsEngine {
   private readonly agentsHome: string | undefined;
   private readonly defaultModel: ModelRef;
   private readonly defaultBudget: WorkflowBudgetConfig | undefined;
+  private readonly maxSubagentDepth: number;
+  private readonly maxConcurrentAgents: number;
   private readonly repl: ReplExtensionController | undefined;
   private readonly roles: RolesResolverController | undefined;
   private readonly onBudgetWarning:
@@ -274,10 +288,25 @@ export class WorkflowsEngine {
     this.journal = new WorkflowJournal(dbPath);
     this.defaultModel = options.defaultModel;
     this.defaultBudget = options.defaultBudget;
+    this.maxSubagentDepth = Math.max(1, options.maxSubagentDepth ?? 3);
+    this.maxConcurrentAgents = Math.max(1, options.maxConcurrentAgents ?? 6);
     this.repl = options.repl;
     this.roles = options.roles;
     this.harness = options.harness;
     this.onBudgetWarning = options.onBudgetWarning;
+
+    // Hydrate durable subagents from SQLite and recover sequence counter.
+    this.journal.markStaleRunningSubagents();
+    for (const persisted of this.journal.listSubagents()) {
+      this.subagents.set(persisted.agentId, { record: persisted });
+      const match = /^sub_(\d+)$/.exec(persisted.agentId);
+      if (match) {
+        const seq = Number(match[1]);
+        if (Number.isFinite(seq) && seq > this.subagentSeq) {
+          this.subagentSeq = seq;
+        }
+      }
+    }
 
     // Register built-in starter workflow functions
     this.registerBuiltins();
@@ -865,6 +894,107 @@ export class WorkflowsEngine {
       },
       BACKGROUND_CONTEXT,
     );
+  }
+
+  private persistSubagent(record: SubagentRecord): void {
+    try {
+      this.journal.upsertSubagent(record);
+    } catch {
+      // Ignore persistence errors if journal is already closed during shutdown
+    }
+    this.notifySubagentListeners();
+  }
+
+  private countActiveSubagents(): number {
+    let count = 0;
+    for (const entry of this.subagents.values()) {
+      if (entry.record.status === "running") {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private getSubagentDepth(parentConvId: string | undefined): number {
+    if (!parentConvId) {
+      return 1;
+    }
+    for (const entry of this.subagents.values()) {
+      if (
+        entry.record.convId !== undefined &&
+        String(entry.record.convId) === parentConvId
+      ) {
+        return (entry.record.depth ?? 1) + 1;
+      }
+    }
+    return 1;
+  }
+
+  private async resolveParentCeiling(
+    parentConvId: string | undefined,
+  ): Promise<RoleParentCeiling | undefined> {
+    if (!parentConvId) {
+      return undefined;
+    }
+    let parentRole = this.sharedState.conversationRoles.get(parentConvId);
+    if (!parentRole && this.roles) {
+      parentRole = await this.roles.getActiveRole(parentConvId).catch(() => undefined);
+    }
+    if (!parentRole) {
+      return undefined;
+    }
+    return {
+      tools: [...parentRole.allowedTools],
+      skills: [...parentRole.allowedSkills],
+      extensions: [...parentRole.allowedExtensions],
+      namespaces: [...parentRole.allowedNamespaces],
+    };
+  }
+
+  private async injectSubagentResult(record: SubagentRecord): Promise<void> {
+    if (!record.parentConvId || !this.repl) {
+      return;
+    }
+    try {
+      const sup = this.repl.getSupervisor(record.parentConvId);
+      await sup.configure({
+        subagentResults: {
+          [record.agentId]: toJsonValue(record),
+        },
+      });
+    } catch {
+      // Ignore REPL injection errors if parent supervisor is closed
+    }
+  }
+
+  private async wakeParentForSubagent(record: SubagentRecord): Promise<void> {
+    if (!record.wakeParent || !record.parentConvId || !this.harness) {
+      return;
+    }
+    try {
+      const conv = await this.harness.conversation(
+        toConvId(record.parentConvId),
+        BACKGROUND_CONTEXT,
+      );
+      if (!conv) {
+        return;
+      }
+      const statusText =
+        record.status === "completed"
+          ? `Subagent '${record.agentId}' (role: ${record.role}) completed. Result is available in \`_subagent_results[${JSON.stringify(record.agentId)}]\`.`
+          : `Subagent '${record.agentId}' (role: ${record.role}) ${record.status}${record.error ? `: ${record.error}` : ""}. Details are in \`_subagent_results[${JSON.stringify(record.agentId)}]\`.`;
+      await conv.submit(
+        {
+          type: "input",
+          content: [{ type: "text", text: statusText }],
+          whenBusy: "followUp",
+          onAbort: "keep",
+        },
+        BACKGROUND_CONTEXT,
+      );
+    } catch {
+      // Ignore wake errors if parent conversation is gone
+    }
   }
 
   private registerBuiltins(): void {
@@ -1714,7 +1844,13 @@ export class WorkflowsEngine {
         });
         cwd = wt.worktreePath;
         entry.worktreeCleanup = wt.cleanup;
-        entry.record = { ...entry.record, worktreePath: wt.worktreePath };
+        entry.record = {
+          ...entry.record,
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+          updatedAt: Date.now(),
+        };
+        this.persistSubagent(entry.record);
       }
 
       let resolveCreated!: () => void;
@@ -1725,6 +1861,8 @@ export class WorkflowsEngine {
       });
       let createdSettled = false;
 
+      const requestedModel = entry.record.model;
+
       entry.promise = (async () => {
         try {
           const res = await runWorkflowAgent({
@@ -1732,24 +1870,49 @@ export class WorkflowsEngine {
             ctx,
             piHome: this.piHome,
             repoDir: this.repoDir,
+            ...(this.agentsHome !== undefined ? { agentsHome: this.agentsHome } : {}),
             defaultCwd: cwd,
             defaultModel: this.defaultModel,
             workflowResultTool: this.workflowResultTool,
             sharedState: this.sharedState,
             prompt,
-            options: { role: entry.record.role, cwd },
+            options: {
+              role: entry.record.role,
+              cwd,
+              ...(requestedModel !== undefined ? { model: requestedModel } : {}),
+              ...(entry.record.thinkingLevel !== undefined
+                ? { thinkingLevel: entry.record.thinkingLevel }
+                : {}),
+              ...(entry.record.maxTurns !== undefined
+                ? { maxTurns: entry.record.maxTurns }
+                : {}),
+              ...(entry.record.maxCostUsd !== undefined
+                ? { maxCostUsd: entry.record.maxCostUsd }
+                : {}),
+              ...(entry.record.timeoutMs !== undefined
+                ? { timeoutMs: entry.record.timeoutMs }
+                : {}),
+              ...(entry.schema !== undefined ? { schema: entry.schema } : {}),
+              ...(entry.parentCeiling !== undefined
+                ? { parentCeiling: entry.parentCeiling }
+                : {}),
+            },
             ...(entry.record.convId !== undefined
               ? { existingConvId: toConvId(entry.record.convId) }
               : {}),
             onConversationCreated: (convId) => {
               const roleProfile = this.sharedState.conversationRoles.get(convId);
+              const resolvedModel =
+                requestedModel ??
+                roleProfile?.model ??
+                `${this.defaultModel.provider}/${this.defaultModel.modelId}`;
               entry.record = {
                 ...entry.record,
                 convId,
-                ...(roleProfile?.model ? { model: roleProfile.model } : {}),
+                model: resolvedModel,
                 updatedAt: Date.now(),
               };
-              this.notifySubagentListeners();
+              this.persistSubagent(entry.record);
               if (roleProfile && this.roles) {
                 this.roles.setConversationRole(convId, roleProfile);
               }
@@ -1774,11 +1937,14 @@ export class WorkflowsEngine {
               convId: res.convId,
               status: "completed",
               output: res.text,
-              costUsd: res.costUsd,
-              tokensUsed: res.tokensUsed,
+              ...(entry.schema !== undefined ? { structuredOutput: res.output } : {}),
+              costUsd: (entry.record.costUsd ?? 0) + res.costUsd,
+              tokensUsed: (entry.record.tokensUsed ?? 0) + res.tokensUsed,
               updatedAt: Date.now(),
             };
-            this.notifySubagentListeners();
+            this.persistSubagent(entry.record);
+            await this.injectSubagentResult(entry.record);
+            await this.wakeParentForSubagent(entry.record);
           }
         } catch (err) {
           if (!createdSettled) {
@@ -1792,7 +1958,9 @@ export class WorkflowsEngine {
               error: err instanceof Error ? err.message : String(err),
               updatedAt: Date.now(),
             };
-            this.notifySubagentListeners();
+            this.persistSubagent(entry.record);
+            await this.injectSubagentResult(entry.record);
+            await this.wakeParentForSubagent(entry.record);
           }
         }
       })();
@@ -1801,31 +1969,78 @@ export class WorkflowsEngine {
 
     const subagentsRunTool = defineTool({
       name: "subagents.run",
-      description: "Launch a managed subagent asynchronously.",
+      description:
+        "Launch a managed subagent asynchronously with optional model, thinking level, budget, timeout, structured schema, and parent wakeups.",
       parameters: obj({
         role: str({ minLength: 1 }),
         prompt: str({ minLength: 1 }),
         workspace: opt(union([lit("inherit"), lit("share"), lit("branch")])),
+        model: opt(str({ minLength: 1 })),
+        thinkingLevel: opt(
+          union([
+            lit("off"),
+            lit("minimal"),
+            lit("low"),
+            lit("medium"),
+            lit("high"),
+            lit("xhigh"),
+          ]),
+        ),
+        maxTurns: opt(int({ minimum: 1 })),
+        maxCostUsd: opt(num({ minimum: 0 })),
+        timeoutMs: opt(int({ minimum: 1 })),
+        schema: opt(obj({}, { open: true })),
+        wakeParent: opt(bool()),
       }),
       callers: ["tools"],
-      execute: async (args, _api, ctx) => {
+      execute: async (args, api, ctx) => {
+        const parentConvId =
+          api?.conversationId !== undefined ? String(api.conversationId) : undefined;
+        const depth = this.getSubagentDepth(parentConvId);
+        if (depth > this.maxSubagentDepth) {
+          throw new Error(
+            `Subagent nesting depth ${depth} exceeds maxSubagentDepth (${this.maxSubagentDepth})`,
+          );
+        }
+        const activeCount = this.countActiveSubagents();
+        if (activeCount >= this.maxConcurrentAgents) {
+          throw new Error(
+            `Active subagent limit reached (${activeCount}/${this.maxConcurrentAgents}); wait for or stop an existing subagent before launching another`,
+          );
+        }
+
+        const parentCeiling = await this.resolveParentCeiling(parentConvId);
+
         this.subagentSeq += 1;
         const agentId = `sub_${this.subagentSeq}`;
         const now = Date.now();
         const entry: InternalSubagentEntry = {
           record: {
             agentId,
+            ...(parentConvId !== undefined ? { parentConvId } : {}),
             role: args.role,
-            model: `${this.defaultModel.provider}/${this.defaultModel.modelId}`,
+            ...(args.model !== undefined ? { model: args.model } : {}),
+            ...(args.thinkingLevel !== undefined
+              ? { thinkingLevel: args.thinkingLevel as AgentThinkingLevel }
+              : {}),
             prompt: args.prompt,
             workspace: args.workspace ?? "inherit",
+            depth,
             status: "running",
+            costUsd: 0,
+            tokensUsed: 0,
+            ...(args.maxTurns !== undefined ? { maxTurns: args.maxTurns } : {}),
+            ...(args.maxCostUsd !== undefined ? { maxCostUsd: args.maxCostUsd } : {}),
+            ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+            ...(args.wakeParent !== undefined ? { wakeParent: args.wakeParent } : {}),
             createdAt: now,
             updatedAt: now,
           },
+          ...(args.schema !== undefined ? { schema: args.schema as unknown as Schema } : {}),
+          ...(parentCeiling !== undefined ? { parentCeiling } : {}),
         };
         this.subagents.set(agentId, entry);
-        this.notifySubagentListeners();
+        this.persistSubagent(entry.record);
         await launchSubagent(entry, args.prompt, ctx);
         const payload = toJsonValue(entry.record) as JsonObject;
         return {
@@ -1867,6 +2082,61 @@ export class WorkflowsEngine {
       },
     });
 
+    const subagentsWaitTool = defineTool({
+      name: "subagents.wait",
+      description:
+        "Wait for one or more subagents to finish (mode: 'all' or 'any') with an optional timeout.",
+      parameters: obj({
+        agentIds: arr(str({ minLength: 1 })),
+        mode: opt(union([lit("all"), lit("any")])),
+        timeoutMs: opt(int({ minimum: 1 })),
+      }),
+      callers: ["tools"],
+      execute: async (args) => {
+        const result = await this.waitForSubagents(args.agentIds, {
+          mode: args.mode ?? "all",
+          ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+        });
+        const payload = toJsonValue(result) as JsonObject;
+        return {
+          output: [{ type: "text", text: JSON.stringify(payload) }],
+          details: payload,
+        };
+      },
+    });
+
+    const subagentsDiffTool = defineTool({
+      name: "subagents.diff",
+      description:
+        "Inspect git status and diff for a branch-isolated subagent worktree.",
+      parameters: obj({ agentId: str({ minLength: 1 }) }),
+      callers: ["tools"],
+      execute: async (args) => {
+        const diffResult = await this.getSubagentDiff(args.agentId);
+        const payload = toJsonValue(diffResult) as JsonObject;
+        return {
+          output: [{ type: "text", text: JSON.stringify(payload) }],
+          details: payload,
+        };
+      },
+    });
+
+    const subagentsCleanupTool = defineTool({
+      name: "subagents.cleanup",
+      description:
+        "Remove a subagent's isolated git worktree and temporary branch.",
+      parameters: obj({ agentId: str({ minLength: 1 }) }),
+      callers: ["tools"],
+      execute: async (args) => {
+        const cleanupResult = await this.cleanupSubagent(args.agentId);
+        const payload = toJsonValue(cleanupResult) as JsonObject;
+        return {
+          output: [{ type: "text", text: JSON.stringify(payload) }],
+          details: payload,
+        };
+      },
+    });
+
     const subagentsSteerTool = defineTool({
       name: "subagents.steer",
       description: "Send a steering message to an active or idle subagent.",
@@ -1881,14 +2151,15 @@ export class WorkflowsEngine {
           throw new Error(`Subagent not active: ${args.agentId}`);
         }
         const harness = this.requireHarness();
-        const conv = await harness.conversation(
-          toConvId(entry.record.convId),
-          ctx,
-        );
+        const convId = toConvId(entry.record.convId);
+        const conv = await harness.conversation(convId, ctx);
         if (!conv) {
           throw new Error(`Subagent conversation not found: ${entry.record.convId}`);
         }
         const previousStatus = entry.record.status;
+        const prevUsage = await harness.snapshot(UsageDoc, convId, ctx);
+        const prevTotals = extractUsageTotals(prevUsage);
+
         await conv.submit(
           {
             type: "input",
@@ -1902,7 +2173,7 @@ export class WorkflowsEngine {
           status: "running",
           updatedAt: Date.now(),
         };
-        this.notifySubagentListeners();
+        this.persistSubagent(entry.record);
         if (previousStatus !== "running") {
           entry.promise = (async () => {
             try {
@@ -1929,14 +2200,29 @@ export class WorkflowsEngine {
                   break;
                 }
               }
+              const nextUsage = await harness.snapshot(
+                UsageDoc,
+                convId,
+                BACKGROUND_CONTEXT,
+              );
+              const nextTotals = extractUsageTotals(nextUsage);
+              const deltaCost = Math.max(0, nextTotals.costUsd - prevTotals.costUsd);
+              const deltaTokens = Math.max(
+                0,
+                nextTotals.tokensUsed - prevTotals.tokensUsed,
+              );
               if (entry.record.status !== "stopped") {
                 entry.record = {
                   ...entry.record,
                   status: "completed",
                   output: latestText,
+                  costUsd: (entry.record.costUsd ?? 0) + deltaCost,
+                  tokensUsed: (entry.record.tokensUsed ?? 0) + deltaTokens,
                   updatedAt: Date.now(),
                 };
-                this.notifySubagentListeners();
+                this.persistSubagent(entry.record);
+                await this.injectSubagentResult(entry.record);
+                await this.wakeParentForSubagent(entry.record);
               }
             } catch (err) {
               if (entry.record.status !== "stopped") {
@@ -1946,7 +2232,9 @@ export class WorkflowsEngine {
                   error: err instanceof Error ? err.message : String(err),
                   updatedAt: Date.now(),
                 };
-                this.notifySubagentListeners();
+                this.persistSubagent(entry.record);
+                await this.injectSubagentResult(entry.record);
+                await this.wakeParentForSubagent(entry.record);
               }
             }
           })();
@@ -1978,7 +2266,7 @@ export class WorkflowsEngine {
           status: "stopped",
           updatedAt: Date.now(),
         };
-        this.notifySubagentListeners();
+        this.persistSubagent(entry.record);
         if (entry.record.convId && this.harness) {
           const conv = await this.harness.conversation(
             toConvId(entry.record.convId),
@@ -2006,7 +2294,7 @@ export class WorkflowsEngine {
 
     const subagentsRetryTool = defineTool({
       name: "subagents.retry",
-      description: "Retry a subagent with its original role and prompt.",
+      description: "Retry a subagent in a fresh conversation with its original role and prompt.",
       parameters: obj({ agentId: str({ minLength: 1 }) }),
       callers: ["tools"],
       execute: async (args, _api, ctx) => {
@@ -2014,12 +2302,33 @@ export class WorkflowsEngine {
         if (!entry) {
           throw new Error(`Unknown subagent: ${args.agentId}`);
         }
+        if (entry.record.status !== "running") {
+          const activeCount = this.countActiveSubagents();
+          if (activeCount >= this.maxConcurrentAgents) {
+            throw new Error(
+              `Active subagent limit reached (${activeCount}/${this.maxConcurrentAgents}); cannot retry ${args.agentId}`,
+            );
+          }
+        }
+        if (entry.worktreeCleanup) {
+          await entry.worktreeCleanup().catch(() => undefined);
+          delete entry.worktreeCleanup;
+        }
+        const {
+          convId: _oldConvId,
+          output: _oldOutput,
+          structuredOutput: _oldStructured,
+          error: _oldError,
+          worktreePath: _oldWt,
+          branch: _oldBranch,
+          ...baseRecord
+        } = entry.record;
         entry.record = {
-          ...entry.record,
+          ...baseRecord,
           status: "running",
           updatedAt: Date.now(),
         };
-        this.notifySubagentListeners();
+        this.persistSubagent(entry.record);
         await launchSubagent(entry, entry.record.prompt, ctx);
         const payload = {
           agentId: args.agentId,
@@ -2046,13 +2355,16 @@ export class WorkflowsEngine {
       subagentsRunTool,
       subagentsListTool,
       subagentsInspectTool,
+      subagentsWaitTool,
+      subagentsDiffTool,
+      subagentsCleanupTool,
       subagentsSteerTool,
       subagentsStopTool,
       subagentsRetryTool,
     ];
   }
 
-  /** Wait for an async subagent to finish (useful in tests and callers). */
+  /** Wait for a single async subagent to finish (useful in tests and callers). */
   async waitForSubagent(agentId: string): Promise<SubagentRecord> {
     const entry = this.subagents.get(agentId);
     if (!entry) {
@@ -2062,6 +2374,180 @@ export class WorkflowsEngine {
       await entry.promise;
     }
     return entry.record;
+  }
+
+  /** Wait for multiple subagents (`mode: "all" | "any"`) with an optional timeout. */
+  async waitForSubagents(
+    agentIds: readonly string[],
+    options: { readonly mode?: "all" | "any"; readonly timeoutMs?: number } = {},
+  ): Promise<SubagentWaitResult> {
+    const mode = options.mode ?? "all";
+    const uniqueIds = [...new Set(agentIds)];
+    for (const id of uniqueIds) {
+      if (!this.subagents.has(id)) {
+        throw new Error(`Unknown subagent: ${id}`);
+      }
+    }
+
+    const buildSnapshot = (timedOut: boolean): SubagentWaitResult => {
+      const completed: string[] = [];
+      const pending: string[] = [];
+      const results: Record<string, SubagentRecord> = {};
+      for (const id of uniqueIds) {
+        const rec = this.subagents.get(id)!.record;
+        results[id] = rec;
+        if (rec.status === "running") {
+          pending.push(id);
+        } else {
+          completed.push(id);
+        }
+      }
+      return { mode, timedOut, completed, pending, results };
+    };
+
+    if (uniqueIds.length === 0) {
+      return buildSnapshot(false);
+    }
+
+    const alreadyDone = uniqueIds.filter(
+      (id) => this.subagents.get(id)!.record.status !== "running",
+    );
+    if (
+      (mode === "any" && alreadyDone.length > 0) ||
+      (mode === "all" && alreadyDone.length === uniqueIds.length)
+    ) {
+      return buildSnapshot(false);
+    }
+
+    const pendingPromises = uniqueIds
+      .map((id) => this.subagents.get(id)!)
+      .filter((e) => e.record.status === "running" && e.promise !== undefined)
+      .map((e) => e.promise!);
+
+    if (pendingPromises.length === 0) {
+      return buildSnapshot(false);
+    }
+
+    const waitPromise =
+      mode === "any"
+        ? Promise.race(pendingPromises).then(() => false)
+        : Promise.all(pendingPromises).then(() => false);
+
+    if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timedOut = await Promise.race([
+          waitPromise,
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(true), options.timeoutMs);
+          }),
+        ]);
+        return buildSnapshot(timedOut);
+      } finally {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+        }
+      }
+    }
+
+    await waitPromise;
+    return buildSnapshot(false);
+  }
+
+  /** Inspect git status and diff for a branch-isolated subagent worktree. */
+  async getSubagentDiff(agentId: string): Promise<SubagentDiffResult> {
+    const entry = this.subagents.get(agentId);
+    if (!entry) {
+      throw new Error(`Unknown subagent: ${agentId}`);
+    }
+    const { workspace, worktreePath, branch } = entry.record;
+    if (!worktreePath) {
+      return {
+        agentId,
+        workspace,
+        ...(branch !== undefined ? { branch } : {}),
+        status: "",
+        diff: "",
+        changedFiles: [],
+      };
+    }
+
+    const statusRes = await execFileAsync(
+      "git",
+      ["status", "--short"],
+      { cwd: worktreePath },
+    ).catch(() => ({ stdout: "", stderr: "" }));
+    const diffRes = await execFileAsync(
+      "git",
+      ["diff", "HEAD"],
+      { cwd: worktreePath, maxBuffer: 4 * 1024 * 1024 },
+    ).catch(() => ({ stdout: "", stderr: "" }));
+
+    const statusText = statusRes.stdout.trim();
+    const changedFiles = statusText
+      ? statusText
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0)
+          .map((line) => line.replace(/^[^\s]+\s+/, ""))
+      : [];
+
+    return {
+      agentId,
+      workspace,
+      worktreePath,
+      ...(branch !== undefined ? { branch } : {}),
+      status: statusText,
+      diff: diffRes.stdout,
+      changedFiles,
+    };
+  }
+
+  /** Remove a subagent's isolated git worktree and branch (works even after restart). */
+  async cleanupSubagent(agentId: string): Promise<{
+    readonly agentId: string;
+    readonly cleaned: boolean;
+    readonly worktreePath?: string;
+    readonly branch?: string;
+  }> {
+    const entry = this.subagents.get(agentId);
+    if (!entry) {
+      throw new Error(`Unknown subagent: ${agentId}`);
+    }
+    const { worktreePath, branch } = entry.record;
+    if (entry.worktreeCleanup) {
+      await entry.worktreeCleanup().catch(() => undefined);
+      delete entry.worktreeCleanup;
+    } else if (worktreePath) {
+      await execFileAsync(
+        "git",
+        ["worktree", "remove", "--force", worktreePath],
+        { cwd: this.repoDir },
+      ).catch(() => undefined);
+      await rm(worktreePath, { recursive: true, force: true }).catch(() => undefined);
+      await execFileAsync("git", ["worktree", "prune"], {
+        cwd: this.repoDir,
+      }).catch(() => undefined);
+      if (branch) {
+        await execFileAsync("git", ["branch", "-D", branch], {
+          cwd: this.repoDir,
+        }).catch(() => undefined);
+      }
+    }
+
+    const { worktreePath: _wt, branch: _br, ...rest } = entry.record;
+    entry.record = {
+      ...rest,
+      updatedAt: Date.now(),
+    };
+    this.persistSubagent(entry.record);
+
+    return {
+      agentId,
+      cleaned: Boolean(worktreePath || branch),
+      ...(worktreePath !== undefined ? { worktreePath } : {}),
+      ...(branch !== undefined ? { branch } : {}),
+    };
   }
 }
 
