@@ -13,6 +13,13 @@ import {
 import { createHarsiAcpBackend } from "./acp/host-adapter.js";
 import { AcpServer } from "./acp/server.js";
 import { buildT3CodeIntegrationConfig, formatT3CodeIntegrationGuide } from "./acp/t3code-integration.js";
+import {
+  buildHarsiHcTemplate,
+  buildHerdrAppModSnippet,
+  detectHerdrEnvironment,
+  formatHerdrIntegrationGuide,
+  installHarsiHcTemplate,
+} from "./herdr/bridge.js";
 import { HarsiTuiApp } from "./app.js";
 import { formatDoctorReport, runDoctor } from "./doctor.js";
 import {
@@ -75,6 +82,7 @@ export const CLI_USAGE_LINES = [
   ...MODEL_USAGE,
   "  harsi acp [--pi-home <dir>] [--workspace <dir>] [--model <id>] [--role <name>] [--no-sandbox]",
   "  harsi integrations t3code [--json]",
+  "  harsi integrations herdr [--json] [--install-template] [--templates-dir <dir>]",
   "  harsi auth status [--pi-home <dir>] [--json]",
   "  harsi doctor [--fix] [--json] [--pi-home <path>] [--no-sandbox] [--engram-url <url>]",
   "  harsi replay <convId> --from <entryId> [--model <alias>] [--role <role>] [--dry-run] [--pi-home <dir>] [--workspace <dir>] [--session-db <path>] [--prompt <text>] [--json]",
@@ -876,7 +884,7 @@ async function runAcpCommand(
   return { exitCode: 0, stdout: "", stderr: "" };
 }
 
-function runIntegrationsCommand(args: readonly string[]): CliRunResult {
+async function runIntegrationsCommand(args: readonly string[]): Promise<CliRunResult> {
   const [target, ...rest] = args;
   const asJson = rest.includes("--json");
   if (target === "t3code") {
@@ -887,10 +895,38 @@ function runIntegrationsCommand(args: readonly string[]): CliRunResult {
       stderr: "",
     };
   }
+  if (target === "herdr") {
+    const envInfo = detectHerdrEnvironment();
+    const install = rest.includes("--install-template");
+    const dirIdx = rest.indexOf("--templates-dir");
+    const templatesDir = dirIdx >= 0 ? rest[dirIdx + 1] : undefined;
+    let installedTemplatePath: string | undefined;
+    if (install) {
+      installedTemplatePath = await installHarsiHcTemplate(templatesDir);
+    }
+    if (asJson) {
+      return {
+        exitCode: 0,
+        stdout: `${JSON.stringify({
+          ...envInfo,
+          ...(installedTemplatePath ? { installedTemplatePath } : {}),
+          template: buildHarsiHcTemplate(),
+          herdrAppModSnippet: buildHerdrAppModSnippet(),
+        }, null, 2)}\n`,
+        stderr: "",
+      };
+    }
+    const extra = installedTemplatePath ? `\nInstalled herdr-core template: ${installedTemplatePath}` : "";
+    return {
+      exitCode: 0,
+      stdout: `${formatHerdrIntegrationGuide(envInfo)}${extra}\n`,
+      stderr: "",
+    };
+  }
   return {
     exitCode: 1,
     stdout: "",
-    stderr: "Usage: harsi integrations <t3code> [--json]\n",
+    stderr: "Usage: harsi integrations <t3code|herdr> [--json]\n",
   };
 }
 
@@ -912,7 +948,7 @@ export async function runCli(
   }
 
   if (subcommand === "acp") return await runAcpCommand(rest, hooks);
-  if (subcommand === "integrations") return runIntegrationsCommand(rest);
+  if (subcommand === "integrations") return await runIntegrationsCommand(rest);
   if (subcommand === "models") return runModelsCommand(rest);
   if (subcommand === "auth") return await runAuthCommand(rest);
   if (subcommand === "doctor") {
