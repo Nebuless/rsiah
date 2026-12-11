@@ -40,3 +40,4 @@ export * from "./acp/server.js";
 export * from "./acp/host-adapter.js";
 export * from "./acp/t3code-integration.js";
 export * from "./herdr/status.js";
+export * from "./herdr/bridge.js";
