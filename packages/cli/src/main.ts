@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { realpathSync } from "node:fs";
+import type { Readable, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import {
   isModelProfile,
@@ -9,6 +10,9 @@ import {
   type ModelThinkingLevel,
   type ModelProfileTier,
 } from "@harsi/core";
+import { createHarsiAcpBackend } from "./acp/host-adapter.js";
+import { AcpServer } from "./acp/server.js";
+import { buildT3CodeIntegrationConfig, formatT3CodeIntegrationGuide } from "./acp/t3code-integration.js";
 import { HarsiTuiApp } from "./app.js";
 import { formatDoctorReport, runDoctor } from "./doctor.js";
 import {
@@ -55,6 +59,8 @@ export interface InteractiveCliOptions {
 export interface CliRunHooks {
   readonly terminal?: Terminal;
   readonly stdinText?: string;
+  readonly acpInput?: Readable;
+  readonly acpOutput?: Writable;
   readonly bootRuntime?: (
     options: LiveHarsiHostOptions,
   ) => Promise<Pick<
@@ -67,6 +73,8 @@ export const CLI_USAGE_LINES = [
   "Usage:",
   "  harsi [-r|--resume] [--model <id>] [--role <name>] [--profile <small|frontier>] [--reasoning <level>] [--pi-home <dir>] [--workspace <dir>] [--no-sandbox] [--prompt <text|->] [--print] [--json|--stream-json] [--max-turns <n>] [--session-db <path>] [--engram-url <url>]",
   ...MODEL_USAGE,
+  "  harsi acp [--pi-home <dir>] [--workspace <dir>] [--model <id>] [--role <name>] [--no-sandbox]",
+  "  harsi integrations t3code [--json]",
   "  harsi auth status [--pi-home <dir>] [--json]",
   "  harsi doctor [--fix] [--json] [--pi-home <path>] [--no-sandbox] [--engram-url <url>]",
   "  harsi replay <convId> --from <entryId> [--model <alias>] [--role <role>] [--dry-run] [--pi-home <dir>] [--workspace <dir>] [--session-db <path>] [--prompt <text>] [--json]",
@@ -843,6 +851,49 @@ async function runAuthCommand(rest: readonly string[]): Promise<CliRunResult> {
   };
 }
 
+async function runAcpCommand(
+  args: readonly string[],
+  hooks?: CliRunHooks,
+): Promise<CliRunResult> {
+  const parsed = parseInteractiveCliArgs(args);
+  if (!parsed.ok) {
+    return { exitCode: 1, stdout: "", stderr: parsed.stderr };
+  }
+  const backend = createHarsiAcpBackend({
+    piHome: parsed.options.piHome,
+    workspaceDir: parsed.options.workspaceDir,
+    model: parsed.options.model,
+    role: parsed.options.role,
+    noSandbox: parsed.options.noSandbox,
+    bootRuntime: hooks?.bootRuntime,
+  });
+  const server = new AcpServer({
+    backend,
+    input: hooks?.acpInput ?? process.stdin,
+    output: hooks?.acpOutput ?? process.stdout,
+  });
+  await server.run();
+  return { exitCode: 0, stdout: "", stderr: "" };
+}
+
+function runIntegrationsCommand(args: readonly string[]): CliRunResult {
+  const [target, ...rest] = args;
+  const asJson = rest.includes("--json");
+  if (target === "t3code") {
+    const config = buildT3CodeIntegrationConfig();
+    return {
+      exitCode: 0,
+      stdout: asJson ? `${JSON.stringify(config, null, 2)}\n` : `${formatT3CodeIntegrationGuide(config)}\n`,
+      stderr: "",
+    };
+  }
+  return {
+    exitCode: 1,
+    stdout: "",
+    stderr: "Usage: harsi integrations <t3code> [--json]\n",
+  };
+}
+
 export async function runCli(
   argv: readonly string[],
   hooks?: CliRunHooks,
@@ -860,6 +911,8 @@ export async function runCli(
     };
   }
 
+  if (subcommand === "acp") return await runAcpCommand(rest, hooks);
+  if (subcommand === "integrations") return runIntegrationsCommand(rest);
   if (subcommand === "models") return runModelsCommand(rest);
   if (subcommand === "auth") return await runAuthCommand(rest);
   if (subcommand === "doctor") {
