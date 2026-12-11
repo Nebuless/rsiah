@@ -309,5 +309,5 @@ export function createFreehandBashTool(
 }
 
 export function getFreehandBashOutputsRoot(piHome: string): string {
-  return path.join(piHome || path.join(os.homedir(), ".pi"), "sessions", "bash-outputs");
+  return path.join(piHome || process.env.HARSI_HOME || path.join(os.homedir(), ".harsi"), "sessions", "bash-outputs");
 }

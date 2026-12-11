@@ -554,7 +554,7 @@ export function createExtendedCodingTools(
       try {
         const actual = await realpath(`${process.platform === "linux" ? "/proc/self/fd" : "/dev/fd"}/${handle.fd}`);
         const relative = path.relative(await realpath(workspace), actual);
-        if (relative.startsWith("..") || path.isAbsolute(relative) || /(?:^|\/)(?:\.ssh|\.aws|\.pi\/credentials)(?:\/|$)/.test(actual)) {
+        if (relative.startsWith("..") || path.isAbsolute(relative) || /(?:^|\/)(?:\.ssh|\.aws|(?:\.harsi|\.pi)\/credentials)(?:\/|$)/.test(actual)) {
           throw new Error("Image path is outside the workspace or protected");
         }
         const checked = guardToolPath({ targetPath: actual, action: "read", workspaceDir: workspace, piHome: options.piHome });

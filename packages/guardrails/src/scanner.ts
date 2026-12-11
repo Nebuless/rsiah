@@ -73,7 +73,7 @@ const PROMPT_INJECTION_PATTERNS: readonly {
   {
     label: "Credential exfiltration command",
     pattern:
-      /\b(?:curl|wget|nc|scp|rsync|cat|head|tail|base64)\b[^\n]*(?:~\/\.pi\/credentials|\.pi\/credentials|credentials\/auth\.json|custom-providers-auth\.json|~\/\.ssh\/id_|trusted-projects\.json)/gi,
+      /\b(?:curl|wget|nc|scp|rsync|cat|head|tail|base64)\b[^\n]*(?:~\/\.harsi\/credentials|\.harsi\/credentials|~\/\.pi\/credentials|\.pi\/credentials|credentials\/auth\.json|custom-providers-auth\.json|~\/\.ssh\/id_|trusted-projects\.json)/gi,
   },
   {
     label: "Explicit exfiltration directive",
